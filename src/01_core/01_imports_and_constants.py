@@ -502,15 +502,6 @@ import curses
 import pygame
 
 
-import curses
-
-
 from datetime import datetime
-
-
-import os
-
-
-import struct
 
 

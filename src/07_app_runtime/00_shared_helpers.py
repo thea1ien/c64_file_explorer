@@ -807,7 +807,8 @@ def main_orchestration_loop(stdscr):
 				if cur_track < 42.5:
 					ctx["track"] = cur_track + 0.5
 					if active_handler and hasattr(active_handler, "get_raw_gcr_track_stream"):
-						ctx["raw_stream"] = bytearray(active_handler.get_raw_gcr_track_stream(ctx["track"]))
+						track_data, _ = active_handler.get_raw_gcr_track_stream(ctx["track"])
+						ctx["raw_stream"] = bytearray(track_data)
 					ctx["scroll_offset"] = 0
 				continue
 
@@ -816,7 +817,8 @@ def main_orchestration_loop(stdscr):
 				if cur_track > 1.0:
 					ctx["track"] = cur_track - 0.5
 					if active_handler and hasattr(active_handler, "get_raw_gcr_track_stream"):
-						ctx["raw_stream"] = bytearray(active_handler.get_raw_gcr_track_stream(ctx["track"]))
+						track_data, _ = active_handler.get_raw_gcr_track_stream(ctx["track"])
+						ctx["raw_stream"] = bytearray(track_data)
 					ctx["scroll_offset"] = 0
 				continue
 
@@ -1167,9 +1169,31 @@ def main_orchestration_loop(stdscr):
 							app_state["menu_mode"] = "NORMAL"
 							continue
 				# =========================================================================
-
+						elif (m_idx == 0 or m_idx == 4) and i_idx == 3:	 # View GCR Stream Viewer chosen
+							target_side = "left" if m_idx == 0 else "right"
+							menu_panel = app_state[target_side]
+							handler_instance = menu_panel.get("vfs_handler")
+							
+							if menu_panel.get("is_in_container") and getattr(handler_instance, "format_type", "") == "G64":
+								# Capture raw binary track 18 data stream immediately upon entry
+								start_track = 18
+								if hasattr(handler_instance, "get_raw_gcr_track_stream"):
+									track_data, _ = handler_instance.get_raw_gcr_track_stream(start_track)
+									raw_bytes = bytearray(track_data)
+								else:
+									raw_bytes = bytearray()
+								
+								app_state["gcr_viewer_state"] = {
+									"archive_name": menu_panel["current_path"].split("//")[-1],
+									"track": start_track,
+									"scroll_offset": 0,
+									"raw_stream": raw_bytes,
+									"vfs_handler": handler_instance
+								}
+								app_state["menu_mode"] = "GCR_VIEWER"
+								continue
 						else:
-							app_state["command_buffer"] = f"CRITICAL: Cannot open editor. The {target_side.upper()} panel has no disk mounted."
+							app_state["command_buffer"] = f"CRITICAL: Cannot open editor. The {target_side.upper()} panel has NO disk mounted."
 							continue
 					elif (m_idx == 0 or m_idx == 4) and i_idx == 2:	 # View BAM Editor action chosen
 						target_side = "left" if m_idx == 0 else "right"
@@ -1207,29 +1231,6 @@ def main_orchestration_loop(stdscr):
 							continue
 						else:
 							app_state["command_buffer"] = f"CRITICAL: Cannot open BAM editor. The {target_side.upper()} panel has no disk mounted."
-							continue
-					elif (m_idx == 0 or m_idx == 4) and i_idx == 3:	 # View GCR Stream Viewer chosen
-						target_side = "left" if m_idx == 0 else "right"
-						menu_panel = app_state[target_side]
-						handler_instance = menu_panel.get("vfs_handler")
-						
-						if menu_panel.get("is_in_container") and getattr(handler_instance, "format_type", "") == "G64":
-							# Capture raw binary track 18 data stream immediately upon entry
-							start_track = 18
-							if hasattr(handler_instance, "get_raw_gcr_track_stream"):
-								track_data, _ = handler_instance.get_raw_gcr_track_stream(start_track)
-								raw_bytes = bytearray(track_data)
-							else:
-								raw_bytes = bytearray()
-							
-							app_state["gcr_viewer_state"] = {
-								"archive_name": menu_panel["current_path"].split("//")[-1],
-								"track": start_track,
-								"scroll_offset": 0,
-								"raw_stream": raw_bytes,
-								"vfs_handler": handler_instance
-							}
-							app_state["menu_mode"] = "GCR_VIEWER"
 							continue
 
 					# COLUMN SELECTION MATRIX PASS 2: File Operations (View File Viewer HUD)

@@ -199,6 +199,7 @@
 #### Class: `TUIDropDownMenu`
   - **`draw_menu_card()`** [STANDARD/TERM ONLY] *(Bound to `TUIDropDownMenu` instance)*: Params: (stdscr, menu_idx, active_item_idx, panel_state, global_tui_state)
   - **`show_settings_popup()`** [STANDARD/TERM ONLY] *(Bound to `TUIDropDownMenu` instance)*: Params: (stdscr, global_tui_state)
+  - **`show_dev_mode_popup()`** [STANDARD/TERM ONLY] *(Bound to `TUIDropDownMenu` instance)*: Interactive live state inspector & boolean flag toggler for left/right panels.
   - **`show_credits_popup()`** [STANDARD/TERM ONLY] *(Bound to `TUIDropDownMenu` instance)*: Params: (stdscr)
 
 ---

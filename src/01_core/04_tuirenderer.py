@@ -147,12 +147,12 @@ class TUIRenderer:
 		if len(free_msg) < width - 4:
 			stdscr.addstr(panel_bottom_row, start_col + width - len(free_msg) - 2, free_msg)
 		stdscr.attroff(theme)
+		
 	@staticmethod
 	def draw_footer_hotkeys(stdscr, max_rows, max_cols):
-		"""Paints system command function buttons across the last screen row."""
 		footer_y = max_rows - 1
-		stdscr.move(footer_y, 0)
-		stdscr.clrtoeol()
+		if footer_y < 0 or max_cols <= 1:
+			return
 		hotkeys = [
 			("1", "Help"), ("2", "Menu"), ("3", "View"), ("4", "Edit"),
 			("5", "Copy"), ("6", "RenMov"), ("7", "Mkdir"), ("8", "Delete"),
@@ -160,12 +160,24 @@ class TUIRenderer:
 		]
 		current_col = 0
 		for num, label in hotkeys:
-			stdscr.addstr(footer_y, current_col, f" {num} ", curses.A_REVERSE)
-			current_col += len(num) + 2
-			stdscr.addstr(footer_y, current_col, f"{label} ")
-			current_col += len(label) + 1
-			if current_col >= max_cols:
+			num_str = f" {num} "
+			if current_col + len(num_str) >= max_cols:
 				break
+			try:
+				stdscr.addstr(footer_y, current_col, num_str, curses.A_REVERSE)
+			except curses.error:
+				pass
+			current_col += len(num_str)
+
+			lbl_str = f"{label:<6}"
+			avail = (max_cols - 1) - current_col
+			if avail <= 0:
+				break
+			try:
+				stdscr.addstr(footer_y, current_col, lbl_str[:avail], curses.color_pair(2))
+			except curses.error:
+				pass
+			current_col += len(lbl_str)
 
 	@staticmethod
 	def paint_complete_screen(stdscr, tui_state):

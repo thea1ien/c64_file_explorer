@@ -269,28 +269,57 @@ def main_orchestration_loop(stdscr):
 			sys.stdout.write("-" * (w - 1) + "\n")
 			sys.stdout.flush()
 			
-			import msvcrt
-			ch = msvcrt.getch()
-			if ch in (b'\x00', b'\xe0'):
-				ch2 = msvcrt.getch()
-				if ch2 == b'H' and current_top_row > 0: v_ctx["scroll_row"] = current_top_row - 1
-				elif ch2 == b'P' and current_top_row + 20 < total_rows: v_ctx["scroll_row"] = current_top_row + 1
-			else:
-				# FIXED: Unified Windows msvcrt capture layer to accept both 'q' or the ESC byte (b'\x1b')
-				if ch == b'\x1b':
-					key_char = 'q'
+			if sys.platform == "win32":
+				import msvcrt
+				ch = msvcrt.getch()
+				if ch in (b'\x00', b'\xe0'):
+					ch2 = msvcrt.getch()
+					if ch2 == b'H' and current_top_row > 0:
+						v_ctx["scroll_row"] = current_top_row - 1
+					elif ch2 == b'P' and current_top_row + 20 < total_rows:
+						v_ctx["scroll_row"] = current_top_row + 1
 				else:
-					key_char = ch.decode('latin-1', errors='ignore').lower()
+					if ch == b'\x1b':
+						key_char = 'q'
+					else:
+						key_char = ch.decode('latin-1', errors='ignore').lower()
 
-				if key_char == 'q':
-					stdscr.refresh()
-					curses.reset_prog_mode()
-					app_state["menu_mode"] = "PANELS"
-				elif key_char == 'c':
-					# FIXED: Invert the live toggle key state directly inside the context dictionary!
-					v_ctx["lowercase_toggle"] = not v_ctx.get("lowercase_toggle", True)
-			continue
-
+					if key_char == 'q':
+						stdscr.refresh()
+						curses.reset_prog_mode()
+						app_state["menu_mode"] = "PANELS"
+					elif key_char == 'c':
+						v_ctx["lowercase_toggle"] = not v_ctx.get("lowercase_toggle", True)
+				continue
+			else:
+				import tty
+				import termios
+				fd = sys.stdin.fileno()
+				old_settings = termios.tcgetattr(fd)
+				try:
+					tty.setraw(fd)
+					ch = sys.stdin.read(1)
+					if ch == '\x1b':
+						seq = sys.stdin.read(2)
+						if seq == '[A' and current_top_row > 0:
+							v_ctx["scroll_row"] = current_top_row - 1
+						elif seq == '[B' and current_top_row + 20 < total_rows:
+							v_ctx["scroll_row"] = current_top_row + 1
+						else:
+							stdscr.refresh()
+							curses.reset_prog_mode()
+							app_state["menu_mode"] = "PANELS"
+					else:
+						key_char = ch.lower()
+						if key_char == 'q':
+							stdscr.refresh()
+							curses.reset_prog_mode()
+							app_state["menu_mode"] = "PANELS"
+						elif key_char == 'c':
+							v_ctx["lowercase_toggle"] = not v_ctx.get("lowercase_toggle", True)
+				finally:
+					termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+				continue
 
 		
 		# --- IF NOT IN VIEWER, THE STANDARD CODES RESUME DOWN BELOW ---

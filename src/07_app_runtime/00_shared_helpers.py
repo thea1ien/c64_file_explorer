@@ -297,26 +297,43 @@ def main_orchestration_loop(stdscr):
 			else:
 				import tty
 				import termios
+				import select
 				fd = sys.stdin.fileno()
 				old_settings = termios.tcgetattr(fd)
 				try:
 					tty.setraw(fd)
 					ch = sys.stdin.read(1)
 					if ch == '\x1b':
-						seq = sys.stdin.read(2)
-						if seq == '[A' and current_top_row > 0:
-							v_ctx["scroll_row"] = current_top_row - 1
-						elif seq == '[B' and current_top_row + 20 < total_rows:
-							v_ctx["scroll_row"] = current_top_row + 1
+						rlist, _, _ = select.select([sys.stdin], [], [], 0.05)
+						if rlist:
+							seq = sys.stdin.read(2)
+							if seq in ('[A', 'OA'):
+								if current_top_row > 0:
+									v_ctx["scroll_row"] = current_top_row - 1
+							elif seq in ('[B', 'OB'):
+								if current_top_row + 20 < total_rows:
+									v_ctx["scroll_row"] = current_top_row + 1
 						else:
+							if curses.isendwin():
+								curses.reset_prog_mode()
+							curses.noecho()
+							curses.cbreak()
+							stdscr.keypad(True)
+							curses.curs_set(0)
+							stdscr.clear()
 							stdscr.refresh()
-							if curses.isendwin(): curses.reset_prog_mode()
 							app_state["menu_mode"] = "PANELS"
 					else:
 						key_char = ch.lower()
 						if key_char == 'q':
+							if curses.isendwin():
+								curses.reset_prog_mode()
+							curses.noecho()
+							curses.cbreak()
+							stdscr.keypad(True)
+							curses.curs_set(0)
+							stdscr.clear()
 							stdscr.refresh()
-							if curses.isendwin(): curses.reset_prog_mode()
 							app_state["menu_mode"] = "PANELS"
 						elif key_char == 'c':
 							v_ctx["lowercase_toggle"] = not v_ctx.get("lowercase_toggle", True)

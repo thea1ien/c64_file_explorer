@@ -7003,10 +7003,15 @@ def main_orchestration_loop(stdscr):
 			# FIXED HIGH-RESOLUTION GLYPHS: Replaced thin corner wires with dense geometric blocks!
 			# This closes the padding gaps, wiping away the lowercase 'r' visual artifacts completely.
 			C64_UNICODE_FALLBACK_ROM = {
-				0x20: " ", 0xa0: "█", 0x60: "▄", 0x7c: "▌", 0x7b: "█", 0xbd: "▗", 0xbe: "▘", 0xb1: "▘", 
-				0xad: "▖", 0xae: "▝", 0xb2: "▄", 0xb3: "▀", 0xb4: "▐", 0xab: "▌", 0xbf: "▄", 0x7d: "▌",
-				0xa1: "▌", 0xa2: "▄", 0xa3: "▔", 0xa5: "▏", 0xa6: "▒", 0xa7: "▕", 0xb5: "▎", 0xb6: "▍",
-				0xb9: "▃", 0xba: "▄", 0xbb: "▅", 0x61: "♠", 0x6b: "♥", 0x70: "♣", 0x74: "♦", 0x62: "▞"
+				0x20: " ", 0xa0: "\u2588", 0x60: "\u2584", 0x7c: "\u258c", 0x7b: "\u2588",
+				0xbd: "\u2597", 0xbe: "\u2598", 0xb1: "\u2598", 0xad: "\u2596", 0xae: "\u259d",
+				0xb2: "\u2584", 0xb3: "\u2580", 0xb4: "\u2590", 0xab: "\u258c", 0xbf: "\u2584",
+				0x7d: "\u2502", 0xa1: "\u258c", 0xa2: "\u2584", 0xa3: "\u2580", 0xa4: "\u2584",
+				0xa5: "\u258c", 0xa6: "\u2591", 0xa7: "\u2590", 0xa8: "\u2580", 0xaf: "\u2584",
+				0xb5: "\u258c", 0xb6: "\u2590", 0xb9: "\u2584", 0xba: "\u2584", 0xbb: "\u2584",
+				0x63: "\u2500", 0x64: "\u2500", 0x66: "\u2500", 0x68: "\u2500", 0x69: "\u2500",
+				0x6f: "\u2500", 0x76: "\u2500", 0x77: "\u2500", 0x78: "\u2500", 0x79: "\u2500",
+				0x61: "\u2660", 0x6b: "\u2665", 0x70: "\u2663", 0x74: "\u2666", 0x62: "\u259e"
 			}
 			
 			rendered_rows = []
@@ -7103,20 +7108,34 @@ def main_orchestration_loop(stdscr):
 							current_line_text += chr(q_base + sc)
 
 					else:
-						# FIXED HIGH-RESOLUTION UNICODE TRANSPILER: Removes trailing space distortion entirely!
-						if 0x40 <= b <= 0x5F: char_glyph = chr(b).upper() if lowercase_mode else chr(b).lower()
-						elif 0xC0 <= b <= 0xDF: char_glyph = chr(b - 0x40).upper() if lowercase_mode else chr(b - 0x40).lower()
-						else: char_glyph = C64_UNICODE_FALLBACK_ROM.get(b, chr(b) if 32 <= b <= 126 else " ")
-						
-						# Advanced solid cell bounding block injection for structural graphics stability
-						if b == 0x20 and reverse_mode:
-							current_line_text += f"\x1b[0;48;5;{current_fg};38;5;{current_fg}m█"
+						if 0x40 <= b <= 0x5F:
+							char_glyph = chr(b).upper() if lowercase_mode else chr(b).lower()
+						elif 0xC0 <= b <= 0xDF:
+							char_glyph = chr(b - 0x40).upper() if lowercase_mode else chr(b - 0x40).lower()
 						else:
-							# FIXED INDENTATION: Aligned at level 32 spaces to clear the indentation error!
-							if reverse_mode:
-								current_line_text += f"\x1b[0;48;5;{current_fg};38;5;0m" + char_glyph
-							else:
+							lookup_b = (b - 0x40) if (0xE0 <= b <= 0xFF) else b
+							char_glyph = C64_UNICODE_FALLBACK_ROM.get(lookup_b, chr(lookup_b) if 32 <= lookup_b <= 126 else " ")
+
+						# Invert block glyphs directly when reverse_mode is active so horizontal bars & spaces match C64 hardware
+						if reverse_mode:
+							invert_map = {
+								" ": "\u2588",
+								"\u2588": " ",
+								"\u2584": "\u2580",
+								"\u2580": "\u2584",
+								"\u258c": "\u2590",
+								"\u2590": "\u258c",
+								"\u2594": "\u2584",
+								"\u2583": "\u2580",
+								"\u2585": "\u2580",
+							}
+							if char_glyph in invert_map:
+								char_glyph = invert_map[char_glyph]
 								current_line_text += f"\x1b[0;48;5;0;38;5;{current_fg}m" + char_glyph
+							else:
+								current_line_text += f"\x1b[0;48;5;{current_fg};38;5;0m" + char_glyph
+						else:
+							current_line_text += f"\x1b[0;48;5;0;38;5;{current_fg}m" + char_glyph
 								
 					col_counter += 1
 					if col_counter == 40:
@@ -7138,118 +7157,182 @@ def main_orchestration_loop(stdscr):
 			if not rendered_rows: rendered_rows = ["--- EMPTY ---"]
 			
 			# --- VIEW DESIGN LAYER C: NATIVE CONSOLE INTERACTION BLITTING ---
-			if not curses.isendwin():
-					curses.def_prog_mode()
-					curses.endwin()
-
-			os.system('cls' if os.name == 'nt' else 'clear')
-			
 			total_rows = len(rendered_rows)
 			current_top_row = v_ctx.get("scroll_row", 0)
-			
-			# FIXED HEADER TELEMETRY: Dynamically adjusts display panel string text descriptions
+
 			if disp_m == "HEX_DUMP":
 				status_str = "HEXADECIMAL: BINARY"
 				mode_lbl = "HEX BUF VIEW"
 			else:
 				status_str = "LOWERCASE: TEXT" if lowercase_mode else "UPPERCASE: GRAPHICS"
 				mode_lbl = disp_m
-				
-			filename = v_ctx.get("file_name", "UNKNOWN")
-		
-			# FIXED: Dynamic column scaling adapts cleanly to wide monitor environments to prevent label wrapping
-			line1 = f" Casing Status: {status_str:<20} | Total Rows: {total_rows:<5}".ljust(w - 1)
-			
-			if disp_m == "HEX_DUMP":
-				line2 = f" [Q] or [ESC] : Return to Menu Layout panes ".ljust(w - 1)
-			else:
-				line2 = f" [C]: Toggle Active Casing Mode  │  [Q] or [ESC] : Return to Menu Panels ".ljust(w - 1)
-				
-			line3 = f" [ARROWS]: Scroll View Up/Down  │	 Viewing Virtual File: '{filename.upper()}' ({mode_lbl})".ljust(w - 1)
-			
-			# FIXED: Synchronize direct console outputs to cleanly flush dashboard text headers
-			sys.stdout.write("\033[H\033[7m" + line1 + "\033[0m\n")
-			sys.stdout.write("\033[7m" + line2 + "\033[0m\n")
-			sys.stdout.write("\033[7m" + line3 + "\033[0m\n")
-			
-			display_end = min(current_top_row + 20, total_rows)
-			for r in range(current_top_row, display_end):
-				sys.stdout.write(f" {rendered_rows[r]}\n")
-			if (display_end - current_top_row) < 20:
-				for _ in range(20 - (display_end - current_top_row)):
-					sys.stdout.write(" " * 45 + "\n")
-			# FIXED: Dynamically match the terminal window width to prevent NameError template crashes
-			sys.stdout.write("-" * (w - 1) + "\n")
-			sys.stdout.flush()
-			
-			if sys.platform == "win32":
-				import msvcrt
-				ch = msvcrt.getch()
-				if ch in (b'\x00', b'\xe0'):
-					ch2 = msvcrt.getch()
-					if ch2 == b'H' and current_top_row > 0:
-						v_ctx["scroll_row"] = current_top_row - 1
-					elif ch2 == b'P' and current_top_row + 20 < total_rows:
-						v_ctx["scroll_row"] = current_top_row + 1
-				else:
-					if ch == b'\x1b':
-						key_char = 'q'
-					else:
-						key_char = ch.decode('latin-1', errors='ignore').lower()
 
-					if key_char == 'q':
-						stdscr.refresh()
-						if curses.isendwin(): curses.reset_prog_mode()
-						app_state["menu_mode"] = "PANELS"
-					elif key_char == 'c':
-						v_ctx["lowercase_toggle"] = not v_ctx.get("lowercase_toggle", True)
-				continue
+			filename = v_ctx.get("file_name", "UNKNOWN")
+			line1 = f" Casing Status: {status_str:<20} | Total Rows: {total_rows:<5}".ljust(w - 1)[:w - 1]
+			if disp_m == "HEX_DUMP":
+				line2 = " [Q] or [ESC] : Return to Menu Layout panes ".ljust(w - 1)[:w - 1]
 			else:
-				import tty
-				import termios
-				import select
-				fd = sys.stdin.fileno()
-				old_settings = termios.tcgetattr(fd)
-				try:
-					tty.setraw(fd)
-					ch = sys.stdin.read(1)
-					if ch == '\x1b':
-						rlist, _, _ = select.select([sys.stdin], [], [], 0.05)
-						if rlist:
-							seq = sys.stdin.read(2)
-							if seq in ('[A', 'OA'):
-								if current_top_row > 0:
-									v_ctx["scroll_row"] = current_top_row - 1
-							elif seq in ('[B', 'OB'):
-								if current_top_row + 20 < total_rows:
-									v_ctx["scroll_row"] = current_top_row + 1
-						else:
-							if curses.isendwin():
-								curses.reset_prog_mode()
-							curses.noecho()
-							curses.cbreak()
-							stdscr.keypad(True)
-							curses.curs_set(0)
-							stdscr.clear()
-							stdscr.refresh()
-							app_state["menu_mode"] = "PANELS"
+				line2 = " [C]: Toggle Active Casing Mode │ [Q] or [ESC] : Return to Menu Panels ".ljust(w - 1)[:w - 1]
+			line3 = f" [ARROWS]: Scroll View Up/Down │ Viewing Virtual File: '{filename.upper()}' ({mode_lbl})".ljust(w - 1)[:w - 1]
+
+			stdscr.erase()
+			try:
+				stdscr.addstr(0, 0, line1, curses.A_REVERSE)
+				stdscr.addstr(1, 0, line2, curses.A_REVERSE)
+				stdscr.addstr(2, 0, line3, curses.A_REVERSE)
+			except curses.error:
+				pass
+
+			# Initialize explicit, fixed pair IDs (10..17) independent of platform COLOR_* values
+			use_256 = getattr(curses, "COLORS", 8) >= 256
+			if use_256:
+				# Register exact 256-color C64 palette pairs (pairs 20..37)
+				c64_256_codes = [0, 15, 124, 87, 127, 34, 19, 220, 130, 94, 210, 240, 245, 121, 117, 250, 3, 14]
+				code_to_pair = {}
+				for idx_c, c_num in enumerate(c64_256_codes):
+					pid = 20 + idx_c
+					try:
+						curses.init_pair(pid, c_num, 0)
+						code_to_pair[str(c_num)] = (pid, False)
+					except Exception:
+						pass
+			else:
+				fixed_palette = [
+					(10, curses.COLOR_BLACK),
+					(11, curses.COLOR_RED),
+					(12, curses.COLOR_GREEN),
+					(13, curses.COLOR_YELLOW),
+					(14, curses.COLOR_BLUE),
+					(15, curses.COLOR_MAGENTA),
+					(16, curses.COLOR_CYAN),
+					(17, curses.COLOR_WHITE),
+				]
+				for pid, c_val in fixed_palette:
+					try:
+						curses.init_pair(pid, c_val, curses.COLOR_BLACK)
+					except Exception:
+						pass
+				code_to_pair = {
+					"0":   (10, False),
+					"15":  (17, True),
+					"124": (11, False),
+					"87":  (16, True),
+					"127": (15, False),
+					"34":  (12, False),
+					"19":  (14, False),
+					"220": (13, True),
+					"130": (13, False),
+					"94":  (11, False),
+					"210": (11, True),
+					"240": (17, False),
+					"245": (17, False),
+					"121": (12, True),
+					"117": (14, True),
+					"250": (17, False),
+					"3":   (13, True),
+					"14":  (16, True),
+				}
+
+			import re
+			ansi_token_re = re.compile(r'\x1b\[([0-9;]*)m')
+
+			view_height = max(5, h - 5)
+			display_end = min(current_top_row + view_height, total_rows)
+			for idx_r, r in enumerate(range(current_top_row, display_end)):
+				raw_line = rendered_rows[r]
+				parts = ansi_token_re.split(raw_line)
+				cur_col = 1
+				cur_attr = curses.color_pair(code_to_pair.get("15", (17, True))[0])
+				for p_idx, token in enumerate(parts):
+					if p_idx % 2 == 1:
+						codes = token.split(";")
+						fg_code = "15"
+						bg_code = "0"
+						for c_i in range(len(codes) - 2):
+							if codes[c_i] == "38" and codes[c_i + 1] == "5":
+								fg_code = codes[c_i + 2]
+							elif codes[c_i] == "48" and codes[c_i + 1] == "5":
+								bg_code = codes[c_i + 2]
+						# When reverse_mode is active (line 207), bg_code holds the C64 color and fg_code is "0"
+						active_c_code = bg_code if (bg_code != "0" and fg_code == "0") else fg_code
+						pid, is_bold = code_to_pair.get(active_c_code, (17, True))
+						cur_attr = curses.color_pair(pid)
+						if is_bold:
+							cur_attr |= curses.A_BOLD
+						if bg_code != "0" and bg_code != fg_code:
+							cur_attr |= curses.A_REVERSE
 					else:
-						key_char = ch.lower()
-						if key_char == 'q':
-							if curses.isendwin():
-								curses.reset_prog_mode()
-							curses.noecho()
-							curses.cbreak()
-							stdscr.keypad(True)
-							curses.curs_set(0)
-							stdscr.clear()
-							stdscr.refresh()
-							app_state["menu_mode"] = "PANELS"
-						elif key_char == 'c':
-							v_ctx["lowercase_toggle"] = not v_ctx.get("lowercase_toggle", True)
-				finally:
-					termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
-				continue
+						if not token:
+							continue
+						avail = (w - 2) - (cur_col - 1)
+						if avail <= 0:
+							break
+						seg = token[:avail]
+						if disp_m == "PUA_PETSCII":
+							safe_seg = seg
+						else:
+							cp437_map = {
+								"\u2598": "\u2580",	 # Upper-left quadrant (190 / 254) -> upper half block ▀
+								"\u259d": "\u2580",	 # Upper-right quadrant -> upper half block ▀
+								"\u2596": "\u2584",	 # Lower-left quadrant -> lower half block ▄
+								"\u2597": "\u2584",	 # Lower-right quadrant -> lower half block ▄
+								"\u2594": "\u2500",	 # Upper one-eighth block -> horizontal line
+								"\u2583": "\u2584",	 # Lower three-eighths block -> lower half block
+								"\u2585": "\u2584",	 # Lower five-eighths block -> lower half block
+								"\u258f": "\u258c",	 # Left one-eighth block -> left half block
+								"\u258e": "\u258c",	 # Left one-quarter block -> left half block
+								"\u258d": "\u258c",	 # Left three-eighths block -> left half block
+								"\u2595": "\u2590",	 # Right one-eighth block -> right half block
+								"\u2592": "\u2591",	 # Medium shade -> light shade
+							}
+							safe_seg = "".join(
+								ch if ch.encode("cp437", errors="ignore") else cp437_map.get(ch, "│")
+								for ch in seg
+							)
+						try:
+							stdscr.addstr(3 + idx_r, cur_col, safe_seg, cur_attr)
+						except curses.error:
+							pass
+						cur_col += len(seg)
+
+			try:
+				stdscr.addstr(3 + view_height, 0, "─" * max(1, w - 1))
+			except curses.error:
+				pass
+
+			stdscr.keypad(True)
+			stdscr.refresh()
+			stdscr.timeout(-1)
+
+			ch = stdscr.getch()
+			if ch in (0, 224):
+				ext = stdscr.getch()
+				if ext == 72:
+					ch = curses.KEY_UP
+				elif ext == 80:
+					ch = curses.KEY_DOWN
+				elif ext == 73:
+					ch = curses.KEY_PPAGE
+				elif ext == 81:
+					ch = curses.KEY_NPAGE
+
+			if ch in (curses.KEY_UP, getattr(curses, "KEY_A2", -1)):
+				if current_top_row > 0:
+					v_ctx["scroll_row"] = current_top_row - 1
+			elif ch in (curses.KEY_DOWN, getattr(curses, "KEY_C2", -1)):
+				if current_top_row + 1 < total_rows:
+					v_ctx["scroll_row"] = current_top_row + 1
+			elif ch == curses.KEY_PPAGE:
+				v_ctx["scroll_row"] = max(0, current_top_row - view_height)
+			elif ch == curses.KEY_NPAGE:
+				v_ctx["scroll_row"] = min(max(0, total_rows - 1), current_top_row + view_height)
+			elif ch in (27, ord('q'), ord('Q')):
+				stdscr.timeout(100)
+				stdscr.clear()
+				app_state["menu_mode"] = "PANELS"
+			elif ch in (ord('c'), ord('C')):
+				v_ctx["lowercase_toggle"] = not v_ctx.get("lowercase_toggle", True)
+			continue
 
 		
 		# --- IF NOT IN VIEWER, THE STANDARD CODES RESUME DOWN BELOW ---

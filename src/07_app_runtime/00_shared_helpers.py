@@ -228,7 +228,10 @@ def main_orchestration_loop(stdscr):
 			if not rendered_rows: rendered_rows = ["--- EMPTY ---"]
 			
 			# --- VIEW DESIGN LAYER C: NATIVE CONSOLE INTERACTION BLITTING ---
-			curses.def_prog_mode(); curses.endwin()
+			if not curses.isendwin():
+					curses.def_prog_mode()
+					curses.endwin()
+
 			os.system('cls' if os.name == 'nt' else 'clear')
 			
 			total_rows = len(rendered_rows)
@@ -286,7 +289,7 @@ def main_orchestration_loop(stdscr):
 
 					if key_char == 'q':
 						stdscr.refresh()
-						curses.reset_prog_mode()
+						if curses.isendwin(): curses.reset_prog_mode()
 						app_state["menu_mode"] = "PANELS"
 					elif key_char == 'c':
 						v_ctx["lowercase_toggle"] = not v_ctx.get("lowercase_toggle", True)
@@ -307,13 +310,13 @@ def main_orchestration_loop(stdscr):
 							v_ctx["scroll_row"] = current_top_row + 1
 						else:
 							stdscr.refresh()
-							curses.reset_prog_mode()
+							if curses.isendwin(): curses.reset_prog_mode()
 							app_state["menu_mode"] = "PANELS"
 					else:
 						key_char = ch.lower()
 						if key_char == 'q':
 							stdscr.refresh()
-							curses.reset_prog_mode()
+							if curses.isendwin(): curses.reset_prog_mode()
 							app_state["menu_mode"] = "PANELS"
 						elif key_char == 'c':
 							v_ctx["lowercase_toggle"] = not v_ctx.get("lowercase_toggle", True)

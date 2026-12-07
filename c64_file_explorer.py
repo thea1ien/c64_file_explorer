@@ -2591,6 +2591,8 @@ class PygameVisualEngine:
 									pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN))
 								else:
 									global_tui_state["command_buffer"] = "ALERT: Mount a disk image first to open Sector Editor."
+							elif 30 <= col_c < 37:							# 5 Copy
+								FileCopyEngine.execute_copy(global_tui_state)
 							elif 63 <= col_c < 74:							# 10 Quit
 								pygame.quit()
 								import sys
@@ -2843,6 +2845,9 @@ class PygameVisualEngine:
 
 
 					
+					elif event.key == pygame.K_F5:
+						FileCopyEngine.execute_copy(global_tui_state)
+						continue
 					elif event.key in [pygame.K_F2, pygame.K_F9, pygame.K_m]:
 						global_tui_state["menu_mode"] = "MENU"
 						global_tui_state["active_menu_header_idx"] = 0
@@ -2910,6 +2915,10 @@ class PygameVisualEngine:
 											global_tui_state["command_buffer"] = f"LOAD FAULT: {str(e)}"
 									else:
 										global_tui_state["menu_mode"] = "PANELS"
+							elif m_idx == 1 and i_idx == 1:
+									global_tui_state["menu_mode"] = "PANELS"
+									FileCopyEngine.execute_copy(global_tui_state)
+									continue
 					elif mm_mode == "PYGAME_VIEWER":
 						v_ctx = global_tui_state.get("viewer_runtime_context", {})
 						disp_m = v_ctx.get("display_mode", "PROMPT")
@@ -4017,10 +4026,14 @@ class D64FileSystemPlugin(BaseVFSHandler):
 					b_cnt = struct.unpack("<H", slot[28:30])[0]
 					t_lbl = "PRG" if act_t == 0x02 else "SEQ" if act_t == 0x01 else "DEL" if act_t == 0x00 else "???"
 					self.file_list.append({
-						"name": c_nm, "is_directory": False, "is_virtual_container": False,
-						"type_display": t_lbl, "size_display": f"{b_cnt}B",
-						"vfs_meta": {"track": tgt_t, "sector": tgt_s}
-					})
+							"name": c_nm, "is_directory": False, "is_virtual_container": False,
+							"type_display": t_lbl, "size_display": f"{b_cnt}B",
+							"vfs_meta": {
+								"track": tgt_t, "sector": tgt_s,
+								"dir_track": lt, "dir_sector": ls, "dir_offset": off,
+								"raw_slot": bytes(slot)
+							}
+						})
 				if nt == 0 or (nt == 0x00 and ns == 0xFF):
 					break
 				lt, ls = nt, ns
@@ -4174,7 +4187,181 @@ class D64FileSystemPlugin(BaseVFSHandler):
 					
 		# SINGLE EXPLICIT RETURN POINT AT THE END OF THE PASS
 		return True
+	def delete_virtual_file_by_meta(self, vfs_meta_node):
+			"""Frees a file's sector chain in the BAM and clears its 32-byte directory slot."""
+			if getattr(self, "read_only", False) or not vfs_meta_node:
+				return False
 
+			bam_mgr = BAMManager(self)
+			cur_t = int(vfs_meta_node.get("track", 0))
+			cur_s = int(vfs_meta_node.get("sector", 0))
+			visited = set()
+
+			while cur_t != 0 and (cur_t, cur_s) not in visited:
+				visited.add((cur_t, cur_s))
+				sec_bytes = self.read_virtual_sector(cur_t, cur_s)
+				bam_mgr.free_sector(cur_t, cur_s)
+				if not sec_bytes or len(sec_bytes) < 2:
+					break
+				nt, ns = int(sec_bytes[0]), int(sec_bytes[1])
+				if nt == 0:
+					break
+				cur_t, cur_s = nt, ns
+
+			bam_mgr.flush_bam_changes_to_media()
+
+			# Clear the 32-byte directory slot on Track 18
+			d_t = int(vfs_meta_node.get("dir_track", 0))
+			d_s = int(vfs_meta_node.get("dir_sector", 0))
+			d_off = int(vfs_meta_node.get("dir_offset", -1))
+			if d_t != 0 and d_off >= 2:
+				dir_buf = bytearray(self.read_virtual_sector(d_t, d_s))
+				dir_buf[d_off : d_off + 30] = b"\x00" * 30
+				self.write_virtual_sector(d_t, d_s, bytes(dir_buf))
+
+			self.mount()
+			return True
+
+	def write_file(self, filename, raw_bytes, file_type="PRG"):
+		"""Writes a flat CBM file (PRG/SEQ/USR) into the D64 image with interleave + fallback."""
+		if getattr(self, "read_only", False):
+			return (False, "ERROR: Target D64 image is read-only.")
+
+		data = bytes(raw_bytes) if raw_bytes else b""
+		blocks_needed = max(1, (len(data) + 253) // 254)
+
+		bam_mgr = BAMManager(self)
+		free_blocks = bam_mgr.count_free_blocks()
+		if free_blocks < blocks_needed:
+			return (False, f"ERROR: Disk full ({blocks_needed} blocks needed, {free_blocks} free).")
+
+		# 1. Find or allocate a free 32-byte directory slot on Track 18
+		target_dir_t, target_dir_s, target_dir_off = 0, 0, -1
+		lt, ls = 18, 1
+		visited_dir = set()
+		last_dir_t, last_dir_s = 18, 1
+
+		while lt != 0 and (lt, ls) not in visited_dir:
+			visited_dir.add((lt, ls))
+			last_dir_t, last_dir_s = lt, ls
+			sec_data = self.read_virtual_sector(lt, ls)
+			if not sec_data:
+				break
+			for off in range(2, 256, 32):
+				if sec_data[off] == 0x00:
+					target_dir_t, target_dir_s, target_dir_off = lt, ls, off
+					break
+			if target_dir_off != -1:
+				break
+			nt, ns = int(sec_data[0]), int(sec_data[1])
+			if nt == 0:
+				break
+			lt, ls = nt, ns
+
+		# If existing Track 18 directory sectors are full, allocate the next free sector on Track 18
+		if target_dir_off == -1:
+			new_dir_s = -1
+			for cand_s in range(1, 19):
+				if (18, cand_s) not in visited_dir and bam_mgr.check_sector_status(18, cand_s):
+					new_dir_s = cand_s
+					break
+			if new_dir_s == -1:
+				return (False, "ERROR: Max file names reached.")
+
+			# Link previous last directory sector to new directory sector
+			prev_dir_buf = bytearray(self.read_virtual_sector(last_dir_t, last_dir_s))
+			prev_dir_buf[0] = 18
+			prev_dir_buf[1] = new_dir_s
+			self.write_virtual_sector(last_dir_t, last_dir_s, bytes(prev_dir_buf))
+
+			# Initialize new directory sector
+			new_dir_buf = bytearray(256)
+			new_dir_buf[0] = 0x00
+			new_dir_buf[1] = 0xFF
+			self.write_virtual_sector(18, new_dir_s, bytes(new_dir_buf))
+			bam_mgr.allocate_sector(18, new_dir_s)
+			target_dir_t, target_dir_s, target_dir_off = 18, new_dir_s, 2
+
+		# 2. Allocate data sectors using 10-sector interleave with full fallback across free tracks
+		allocated_chain = []
+		used_set = set()
+		interleave = 10
+
+		# Order tracks outward from Track 18 (17, 19, 16, 20...) like standard 1541 DOS
+		track_order = []
+		for delta in range(1, 35):
+			if 18 - delta >= 1:
+				track_order.append(18 - delta)
+			if 18 + delta <= 35:
+				track_order.append(18 + delta)
+
+		cur_t_idx = 0
+		cur_s = 0
+		while len(allocated_chain) < blocks_needed and cur_t_idx < len(track_order):
+			cand_t = track_order[cur_t_idx]
+			max_s = ImageGeometryRegistry.get_sectors_in_track("D64", cand_t)
+			found_on_track = False
+
+			# Try preferred interleave first, then step +1 around the same track
+			for step in range(max_s):
+				test_s = (cur_s + (interleave if step == 0 else step)) % max_s
+				if (cand_t, test_s) not in used_set and bam_mgr.check_sector_status(cand_t, test_s):
+					allocated_chain.append((cand_t, test_s))
+					used_set.add((cand_t, test_s))
+					cur_s = test_s
+					found_on_track = True
+					break
+
+			if not found_on_track:
+				cur_t_idx += 1
+				cur_s = 0
+
+		if len(allocated_chain) < blocks_needed:
+			return (False, f"ERROR: Disk full ({blocks_needed} blocks needed, {len(allocated_chain)} available).")
+
+		# 3. Write chained data sectors & mark allocated in BAM
+		for idx, (blk_t, blk_s) in enumerate(allocated_chain):
+			chunk = data[idx * 254 : (idx + 1) * 254]
+			sec_buf = bytearray(256)
+			if idx < len(allocated_chain) - 1:
+				nxt_t, nxt_s = allocated_chain[idx + 1]
+				sec_buf[0] = nxt_t
+				sec_buf[1] = nxt_s
+				sec_buf[2 : 2 + len(chunk)] = chunk
+			else:
+				sec_buf[0] = 0x00
+				sec_buf[1] = len(chunk) + 1
+				sec_buf[2 : 2 + len(chunk)] = chunk
+			self.write_virtual_sector(blk_t, blk_s, bytes(sec_buf))
+			bam_mgr.allocate_sector(blk_t, blk_s)
+
+		bam_mgr.flush_bam_changes_to_media()
+
+		# 4. Write 32-byte directory entry on Track 18
+		type_map = {"SEQ": 0x81, "PRG": 0x82, "USR": 0x83, "REL": 0x84}
+		ft_byte = type_map.get(str(file_type).upper(), 0x82)
+
+		clean_cbm = str(filename).upper()[:16]
+		pet_bytes = bytearray(16)
+		for i in range(16):
+			if i < len(clean_cbm):
+				ch_ord = ord(clean_cbm[i])
+				pet_bytes[i] = ch_ord if 32 <= ch_ord <= 126 else 0x3F
+			else:
+				pet_bytes[i] = 0xA0
+
+		dir_sector_buf = bytearray(self.read_virtual_sector(target_dir_t, target_dir_s))
+		dir_sector_buf[target_dir_off] = ft_byte
+		dir_sector_buf[target_dir_off + 1] = allocated_chain[0][0]
+		dir_sector_buf[target_dir_off + 2] = allocated_chain[0][1]
+		dir_sector_buf[target_dir_off + 3 : target_dir_off + 19] = pet_bytes
+		dir_sector_buf[target_dir_off + 19 : target_dir_off + 28] = b"\x00" * 9
+		dir_sector_buf[target_dir_off + 28] = blocks_needed & 0xFF
+		dir_sector_buf[target_dir_off + 29] = (blocks_needed >> 8) & 0xFF
+		self.write_virtual_sector(target_dir_t, target_dir_s, bytes(dir_sector_buf))
+
+		self.mount()
+		return (True, f"SUCCESS: Copied '{clean_cbm}' ({blocks_needed} blocks) to D64.")
 
 class D64FileSystemHandler(BaseContainerHandler):
 	"""Virtual 1541 DOS driver overlay."""
@@ -7091,6 +7278,26 @@ def verify_and_bootstrap_dependencies():
 			else:
 				sys.exit(1)
 
+def tui_prompt_overwrite(stdscr, filename):
+	max_y, max_x = stdscr.getmaxyx()
+	box_w, box_h = 56, 7
+	sx = max(0, (max_x - box_w) // 2)
+	sy = max(0, (max_y - box_h) // 2)
+	stdscr.attron(curses.color_pair(4))
+	for r in range(box_h):
+		stdscr.addstr(sy + r, sx, "│" + " " * (box_w - 2) + "│")
+	stdscr.addstr(sy, sx, "┌" + "─" * (box_w - 2) + "┐")
+	stdscr.addstr(sy + box_h - 1, sx, "└" + "─" * (box_w - 2) + "┘")
+	stdscr.addstr(sy + 1, sx + 2, f"DUPLICATE FILE: '{filename[:32]}'", curses.A_BOLD)
+	stdscr.addstr(sy + 3, sx + 2, "File already exists in destination panel.")
+	stdscr.addstr(sy + 5, sx + 2, " [R] Replace	  [S] Skip	 [ESC/C] Cancel ", curses.A_REVERSE)
+	stdscr.attroff(curses.color_pair(4))
+	stdscr.refresh()
+	while True:
+		k = stdscr.getch()
+		if k in (ord('r'), ord('R')): return "REPLACE"
+		if k in (ord('s'), ord('S')): return "SKIP"
+		if k in (27, ord('c'), ord('C')): return "CANCEL"
 
 def main_orchestration_loop(stdscr):
 	"""Main baseline launch controller coordinating curses events or handing off to Pygame."""
@@ -7711,6 +7918,8 @@ def main_orchestration_loop(stdscr):
 							app_state["active_menu_header_idx"] = 0 if app_state["active_side"] == "left" else 4
 							app_state["active_menu_item_idx"] = 1
 							key_stroke = 10
+						elif slot == 4:			# 5 Copy
+							key_stroke = curses.KEY_F0 + 5
 						elif slot == 9:			# 10 Quit
 							key_stroke = curses.KEY_F0 + 10
 						else:
@@ -8576,8 +8785,12 @@ def main_orchestration_loop(stdscr):
 									continue
 								except Exception as err:
 									app_state["command_buffer"] = f"LOAD FAULT: {str(err)}"
-							app_state["menu_mode"] = "PANELS"
-							continue
+									app_state["menu_mode"] = "PANELS"
+									continue
+							elif i_idx == 1: # "Copy File Out" selection executed
+									app_state["menu_mode"] = "PANELS"
+									FileCopyEngine.execute_copy(app_state, lambda fn: tui_prompt_overwrite(stdscr, fn))
+									continue
 
 			app_state["menu_mode"] = "PANELS"
 
@@ -8606,8 +8819,221 @@ def main_orchestration_loop(stdscr):
 			else:
 				# Fallback: flag an instant video track handoff if PETSCII mode is active
 				app_state["visual_mode"] = "PETSCII"
+		elif key_stroke == (curses.KEY_F0 + 5):
+				FileCopyEngine.execute_copy(app_state, lambda fn: tui_prompt_overwrite(stdscr, fn))
+				continue
 
 
+
+# ----------------------------------------------------------------------------
+# MODULE: src/07_app_runtime/01_file_copy_engine.py
+# ----------------------------------------------------------------------------
+
+import re
+
+class FileCopyEngine:
+	"""Cross-panel file copy orchestrator supporting Host <-> VFS and VFS <-> VFS."""
+
+	@staticmethod
+	def sanitize_for_host_os(cbm_name, file_type="PRG", respect_ext=True):
+		"""Converts a 16-char CBM filename into a Windows/Linux-safe host filename."""
+		clean = str(cbm_name).strip()
+		# Restore leading underscores back to spaces, then strip outer whitespace
+		clean = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", clean).strip()
+		if not clean:
+			clean = "UNTITLED"
+
+		ext_map = {"PRG": ".prg", "SEQ": ".seq", "USR": ".usr", "REL": ".rel"}
+		target_ext = ext_map.get(str(file_type).upper(), ".prg")
+		if respect_ext and not clean.lower().endswith(tuple(ext_map.values())):
+			clean += target_ext
+		return clean
+
+	@staticmethod
+	def sanitize_for_cbm_vfs(host_name, respect_ext=True, default_type="PRG"):
+		"""Converts a host filename into a 16-char PETSCII-safe CBM filename + file type."""
+		base = os.path.basename(str(host_name)).strip()
+		ftype = str(default_type).upper() if str(default_type).upper() in ("PRG", "SEQ", "USR") else "PRG"
+
+		lower_b = base.lower()
+		ext_types = {".prg": "PRG", ".seq": "SEQ", ".usr": "USR", ".rel": "REL"}
+		if respect_ext:
+			for ext, mapped_t in ext_types.items():
+				if lower_b.endswith(ext):
+					ftype = mapped_t
+					base = base[:-len(ext)]
+					break
+
+		# Convert underscores to spaces, replace double quotes with single quotes, clamp ASCII
+		base = base.replace("_", " ").replace('"', "'")
+		cbm_chars = []
+		for ch in base:
+			code = ord(ch)
+			if 32 <= code <= 126:
+				cbm_chars.append(ch.upper())
+			else:
+				cbm_chars.append("?")
+		cbm_name = "".join(cbm_chars)[:16] or "UNTITLED"
+		return cbm_name, ftype
+
+	@staticmethod
+	def is_geos_or_unsupported_file(item):
+		"""Checks if a VFS entry is a REL file or a GEOS USR file (Info Block / VLIR)."""
+		ftype = str(item.get("type_display", "")).upper()
+		if ftype == "REL":
+			return (True, "REL files require a container (.LNX/.WRA) and cannot be copied flat.")
+
+		vfs_meta = item.get("vfs_meta") or {}
+		raw_slot = vfs_meta.get("raw_slot")
+		if ftype == "USR" and raw_slot and len(raw_slot) >= 24:
+			# Directory slot bytes 21-22 = Info Block T/S, byte 23 = GEOS file structure (0=Seq, 1=VLIR), byte 24 = GEOS type
+			info_t, info_s = raw_slot[21], raw_slot[22]
+			geos_type = raw_slot[24]
+			if info_t != 0 and geos_type != 0:
+				return (True, "GEOS USR files require a container (.CVT/.WRA) to preserve Info/VLIR blocks.")
+		return (False, "")
+
+	@staticmethod
+	def _refresh_panel_view(panel_dict):
+		"""Refreshes the destination panel's file list and free space counter."""
+		if panel_dict.get("is_in_container") and panel_dict.get("vfs_handler"):
+			h = panel_dict["vfs_handler"]
+			panel_dict["file_list"] = h.list_directory()
+			panel_dict["free_sectors_count"] = getattr(h, "free_sectors_count", 0)
+			if panel_dict["file_list"]:
+				for node in panel_dict["file_list"]:
+					nm = node.get("name", "")
+					if nm.startswith(" "):
+						lead = len(nm) - len(nm.lstrip(" "))
+						node["name"] = "_" * lead + nm.lstrip(" ")
+		else:
+			c_path = panel_dict.get("current_path", os.getcwd())
+			panel_dict["file_list"] = HostSystemScanner.scan_directory(c_path)
+			panel_dict["free_space_msg"] = TUIController.get_host_free_space_string(c_path)
+
+	@staticmethod
+	def execute_copy(app_state, prompt_overwrite_fn=None):
+		"""Copies the highlighted/selected file(s) from the active panel to the opposite panel.
+		prompt_overwrite_fn(filename) should return 'REPLACE', 'SKIP', or 'CANCEL'.
+		"""
+		src_side = app_state.get("active_side", "left")
+		dst_side = "right" if src_side == "left" else "left"
+		src_panel = app_state[src_side]
+		dst_panel = app_state[dst_side]
+
+		files = src_panel.get("file_list", [])
+		h_idx = src_panel.get("highlight_index", 0)
+		if not files or h_idx >= len(files):
+			app_state["command_buffer"] = "ALERT: No file selected to copy."
+			return False
+
+		# Support multi-selected items if marked, otherwise copy current highlighted item
+		selected_items = [f for f in files if f.get("selected") and f.get("name") != ".."]
+		if not selected_items:
+			cand = files[h_idx]
+			if cand.get("name") == ".." or cand.get("is_directory"):
+				app_state["command_buffer"] = "ALERT: Select a file (not a directory) to copy."
+				return False
+			selected_items = [cand]
+
+		cfg = ConfigurationManager.load_application_settings()
+		respect_ext = cfg.get("respect_cbm_extensions", True)
+		default_type = cfg.get("default_cbm_filetype", "PRG")
+
+		src_is_vfs = bool(src_panel.get("is_in_container") and src_panel.get("vfs_handler"))
+		dst_is_vfs = bool(dst_panel.get("is_in_container") and dst_panel.get("vfs_handler"))
+		src_handler = src_panel.get("vfs_handler")
+		dst_handler = dst_panel.get("vfs_handler")
+
+		if dst_is_vfs:
+			if getattr(dst_handler, "read_only", False) or dst_panel.get("read_only_container", False):
+				app_state["command_buffer"] = "ERROR: Destination disk/archive is read-only."
+				return False
+			if not hasattr(dst_handler, "write_file"):
+				fmt = getattr(dst_handler, "format_type", "UNKNOWN")
+				app_state["command_buffer"] = f"ALERT: Write support for {fmt} is coming in Phase 2."
+				return False
+
+		copied_count = 0
+		last_status = ""
+
+		for item in selected_items:
+			item_name = item.get("name", "UNTITLED")
+
+			# 1. Extract source bytes & file type
+			if src_is_vfs:
+				blocked, reason = FileCopyEngine.is_geos_or_unsupported_file(item)
+				if blocked:
+					last_status = f"SKIPPED '{item_name}': {reason}"
+					continue
+				try:
+					raw_bytes = src_handler.extract_file_bytes(item.get("vfs_meta", {}))
+				except Exception as err:
+					last_status = f"READ ERROR '{item_name}': {err}"
+					continue
+				src_ftype = str(item.get("type_display", "PRG")).upper()
+			else:
+				src_full_path = os.path.join(src_panel["current_path"], item_name)
+				if not os.path.isfile(src_full_path):
+					continue
+				try:
+					with open(src_full_path, "rb") as f_in:
+						raw_bytes = f_in.read()
+				except Exception as err:
+					last_status = f"READ ERROR '{item_name}': {err}"
+					continue
+				src_ftype = default_type
+
+			# 2. Write to Destination (VFS or Host OS)
+			if dst_is_vfs:
+				if src_is_vfs:
+					cbm_name, cbm_type = FileCopyEngine.sanitize_for_cbm_vfs(item_name, False, src_ftype)
+					cbm_type = src_ftype if src_ftype in ("PRG", "SEQ", "USR") else "PRG"
+				else:
+					cbm_name, cbm_type = FileCopyEngine.sanitize_for_cbm_vfs(item_name, respect_ext, default_type)
+
+				dup_check = dst_handler.check_target_for_duplicate_filename(cbm_name, force_replace=False)
+				if dup_check.get("exists"):
+					choice = prompt_overwrite_fn(cbm_name) if prompt_overwrite_fn else "SKIP"
+					if choice == "CANCEL":
+						last_status = "Copy operation cancelled by user."
+						break
+					elif choice == "SKIP":
+						last_status = f"Skipped existing file '{cbm_name}'."
+						continue
+					elif choice == "REPLACE":
+						dst_handler.check_target_for_duplicate_filename(cbm_name, force_replace=True)
+
+				ok, msg = dst_handler.write_file(cbm_name, raw_bytes, cbm_type)
+				last_status = msg
+				if ok:
+					copied_count += 1
+				else:
+					break
+			else:
+				host_out_name = FileCopyEngine.sanitize_for_host_os(item_name, src_ftype, respect_ext)
+				dst_full_path = os.path.join(dst_panel["current_path"], host_out_name)
+				if os.path.exists(dst_full_path):
+					choice = prompt_overwrite_fn(host_out_name) if prompt_overwrite_fn else "SKIP"
+					if choice == "CANCEL":
+						last_status = "Copy operation cancelled by user."
+						break
+					elif choice == "SKIP":
+						last_status = f"Skipped existing file '{host_out_name}'."
+						continue
+
+				try:
+					with open(dst_full_path, "wb") as f_out:
+						f_out.write(raw_bytes)
+					copied_count += 1
+					last_status = f"SUCCESS: Exported '{host_out_name}' ({len(raw_bytes)} bytes)."
+				except Exception as w_err:
+					last_status = f"WRITE ERROR '{host_out_name}': {w_err}"
+					break
+
+		FileCopyEngine._refresh_panel_view(dst_panel)
+		app_state["command_buffer"] = last_status if len(selected_items) == 1 else f"Copied {copied_count}/{len(selected_items)} file(s). {last_status}"
+		return copied_count > 0
 
 # ----------------------------------------------------------------------------
 # MODULE: src/07_app_runtime/99_main_entry.py

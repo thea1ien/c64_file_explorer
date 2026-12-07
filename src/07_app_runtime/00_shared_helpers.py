@@ -22,6 +22,26 @@ def verify_and_bootstrap_dependencies():
 			else:
 				sys.exit(1)
 
+def tui_prompt_overwrite(stdscr, filename):
+	max_y, max_x = stdscr.getmaxyx()
+	box_w, box_h = 56, 7
+	sx = max(0, (max_x - box_w) // 2)
+	sy = max(0, (max_y - box_h) // 2)
+	stdscr.attron(curses.color_pair(4))
+	for r in range(box_h):
+		stdscr.addstr(sy + r, sx, "│" + " " * (box_w - 2) + "│")
+	stdscr.addstr(sy, sx, "┌" + "─" * (box_w - 2) + "┐")
+	stdscr.addstr(sy + box_h - 1, sx, "└" + "─" * (box_w - 2) + "┘")
+	stdscr.addstr(sy + 1, sx + 2, f"DUPLICATE FILE: '{filename[:32]}'", curses.A_BOLD)
+	stdscr.addstr(sy + 3, sx + 2, "File already exists in destination panel.")
+	stdscr.addstr(sy + 5, sx + 2, " [R] Replace	  [S] Skip	 [ESC/C] Cancel ", curses.A_REVERSE)
+	stdscr.attroff(curses.color_pair(4))
+	stdscr.refresh()
+	while True:
+		k = stdscr.getch()
+		if k in (ord('r'), ord('R')): return "REPLACE"
+		if k in (ord('s'), ord('S')): return "SKIP"
+		if k in (27, ord('c'), ord('C')): return "CANCEL"
 
 def main_orchestration_loop(stdscr):
 	"""Main baseline launch controller coordinating curses events or handing off to Pygame."""
@@ -642,6 +662,8 @@ def main_orchestration_loop(stdscr):
 							app_state["active_menu_header_idx"] = 0 if app_state["active_side"] == "left" else 4
 							app_state["active_menu_item_idx"] = 1
 							key_stroke = 10
+						elif slot == 4:			# 5 Copy
+							key_stroke = curses.KEY_F0 + 5
 						elif slot == 9:			# 10 Quit
 							key_stroke = curses.KEY_F0 + 10
 						else:
@@ -1507,8 +1529,12 @@ def main_orchestration_loop(stdscr):
 									continue
 								except Exception as err:
 									app_state["command_buffer"] = f"LOAD FAULT: {str(err)}"
-							app_state["menu_mode"] = "PANELS"
-							continue
+									app_state["menu_mode"] = "PANELS"
+									continue
+							elif i_idx == 1: # "Copy File Out" selection executed
+									app_state["menu_mode"] = "PANELS"
+									FileCopyEngine.execute_copy(app_state, lambda fn: tui_prompt_overwrite(stdscr, fn))
+									continue
 
 			app_state["menu_mode"] = "PANELS"
 
@@ -1537,5 +1563,8 @@ def main_orchestration_loop(stdscr):
 			else:
 				# Fallback: flag an instant video track handoff if PETSCII mode is active
 				app_state["visual_mode"] = "PETSCII"
+		elif key_stroke == (curses.KEY_F0 + 5):
+				FileCopyEngine.execute_copy(app_state, lambda fn: tui_prompt_overwrite(stdscr, fn))
+				continue
 
 

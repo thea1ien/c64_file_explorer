@@ -469,6 +469,8 @@ class PygameVisualEngine:
 									pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN))
 								else:
 									global_tui_state["command_buffer"] = "ALERT: Mount a disk image first to open Sector Editor."
+							elif 30 <= col_c < 37:							# 5 Copy
+								FileCopyEngine.execute_copy(global_tui_state)
 							elif 63 <= col_c < 74:							# 10 Quit
 								pygame.quit()
 								import sys
@@ -721,6 +723,9 @@ class PygameVisualEngine:
 
 
 					
+					elif event.key == pygame.K_F5:
+						FileCopyEngine.execute_copy(global_tui_state)
+						continue
 					elif event.key in [pygame.K_F2, pygame.K_F9, pygame.K_m]:
 						global_tui_state["menu_mode"] = "MENU"
 						global_tui_state["active_menu_header_idx"] = 0
@@ -788,6 +793,10 @@ class PygameVisualEngine:
 											global_tui_state["command_buffer"] = f"LOAD FAULT: {str(e)}"
 									else:
 										global_tui_state["menu_mode"] = "PANELS"
+							elif m_idx == 1 and i_idx == 1:
+									global_tui_state["menu_mode"] = "PANELS"
+									FileCopyEngine.execute_copy(global_tui_state)
+									continue
 					elif mm_mode == "PYGAME_VIEWER":
 						v_ctx = global_tui_state.get("viewer_runtime_context", {})
 						disp_m = v_ctx.get("display_mode", "PROMPT")

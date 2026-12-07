@@ -498,6 +498,8 @@ FONT_STREAM_ROM = [
 
 import curses
 
+import warnings
+warnings.filterwarnings("ignore", category=RuntimeWarning, message=".*avx2.*")
 
 import pygame
 

@@ -1,6 +1,6 @@
 {
     "version": "1.9.0",
-    "visual_mode": "STANDARD",
+    "visual_mode": "PETSCII",
     "respect_cbm_extensions": true,
     "default_cbm_filetype": "PRG",
     "override_cmd_hd_max_size": false,

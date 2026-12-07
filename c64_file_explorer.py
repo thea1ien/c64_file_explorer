@@ -823,6 +823,8 @@ FONT_STREAM_ROM = [
 
 import curses
 
+import warnings
+warnings.filterwarnings("ignore", category=RuntimeWarning, message=".*avx2.*")
 
 import pygame
 
@@ -2523,39 +2525,30 @@ class PygameVisualEngine:
 			for event in pygame.event.get():
 				if event.type == pygame.QUIT:
 					running_mirror = False
-				elif event.type == pygame.MOUSEWHEEL and global_tui_state.get("menu_mode") == "PANELS":
-						mx_px, _ = pygame.mouse.get_pos()
-						wheel_side = "left" if (mx_px // char_w) < 40 else "right"
-						global_tui_state["active_side"] = wheel_side
-						direction = "UP" if event.y > 0 else "DOWN"
-						for _ in range(3):
-							TUIController.process_scrolling_movement(global_tui_state[wheel_side], direction, (24, 80))
-						continue
-
-				elif event.type == pygame.MOUSEMOTION and event.buttons[0] and global_tui_state.get("menu_mode") == "PANELS":
-						mx_px, my_px = event.pos
-						col_c = mx_px // char_w
-						row_c = my_px // char_h
-						if col_c in (38, 77) and 8 <= row_c < 24:
-							drag_side = "left" if col_c == 38 else "right"
-							global_tui_state["active_side"] = drag_side
-							p_dict = global_tui_state[drag_side]
-							files_len = len(p_dict.get("file_list", []))
-							if files_len > 0:
-								ratio = max(0.0, min(1.0, (row_c - 8) / 15.0))
-								target_idx = int(round(ratio * (files_len - 1)))
-								p_dict["highlight_index"] = target_idx
-								p_dict["top_visible_row"] = max(0, min(max(0, files_len - 16), target_idx - 8))
-						continue
-
 				elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
 						mx_px, my_px = event.pos
 						col_c = mx_px // char_w
 						row_c = my_px // char_h
-						mm_mode = global_tui_state.get("menu_mode")
+						cur_mm = global_tui_state.get("menu_mode", "PANELS")
+						is_panel_mode = cur_mm in ("PANELS", "PYGAME_PANELS", "NORMAL")
 
-						# 1. Top Menu Bar Clicks (Row 2)
-						if row_c == 2 and mm_mode not in ["PYGAME_VIEWER", "PYGAME_EDITOR"]:
+						# 1. Pygame Settings Popup Mouse Clicks (px=12, py=8, pw=56, ph=13)
+						if cur_mm == "PYGAME_SETTINGS":
+							settings_rows = {12: 0, 14: 1, 16: 2}
+							if 15 <= col_c < 65 and row_c in settings_rows:
+								global_tui_state["pygame_settings_row"] = settings_rows[row_c]
+								pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN))
+							elif row_c == 19 or not (12 <= col_c < 68 and 8 <= row_c < 21):
+								pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE))
+							continue
+
+						# 2. Pygame Credits Popup Click Anywhere to Close
+						if cur_mm == "PYGAME_CREDITS":
+							global_tui_state["menu_mode"] = "PANELS"
+							continue
+
+						# 3. Top Menu Bar Clicks (Row 2)
+						if row_c == 2 and cur_mm not in ["PYGAME_VIEWER", "PYGAME_EDITOR"]:
 							pg_headers = [(0, 2, 10), (1, 12, 20), (2, 22, 33), (3, 35, 46), (4, 48, 57)]
 							for h_id, c0, c1 in pg_headers:
 								if c0 <= col_c < c1:
@@ -2565,8 +2558,8 @@ class PygameVisualEngine:
 									break
 							continue
 
-						# 2. Dropdown Menu Item Clicks
-						if mm_mode == "MENU":
+						# 4. Dropdown Menu Item Clicks
+						if cur_mm == "MENU":
 							m_hdr = global_tui_state.get("active_menu_header_idx", 0)
 							menu_cols = {0: 2, 1: 12, 2: 22, 3: 35, 4: 48}
 							sx_c = menu_cols.get(m_hdr, 2)
@@ -2577,30 +2570,35 @@ class PygameVisualEngine:
 								global_tui_state["menu_mode"] = "PANELS"
 							continue
 
-						# 3. Bottom F1-F10 Bar Clicks (Row 27)
-						if row_c == 27 and mm_mode == "PANELS":
-							if 9 <= col_c < 17 or 64 <= col_c < 73:		 # 2 Menu / 9 PullDn
+						# 5. Bottom F1-F10 Bar Clicks (Row 27 — scaled to font_obj glyph width)
+						if row_c == 27 and is_panel_mode:
+							cur_side = global_tui_state.get("active_side", "left")
+							cur_p = global_tui_state[cur_side]
+							if (9 <= col_c < 16) or (55 <= col_c < 63):		# 2 Menu / 9 PullDn
 								global_tui_state["menu_mode"] = "MENU"
 								global_tui_state["active_menu_header_idx"] = 0
 								global_tui_state["active_menu_item_idx"] = 0
-							elif 17 <= col_c < 25:						  # 3 View
+							elif 16 <= col_c < 23:							# 3 View
 								global_tui_state["menu_mode"] = "MENU"
 								global_tui_state["active_menu_header_idx"] = 1
 								global_tui_state["active_menu_item_idx"] = 0
 								pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN))
-							elif 25 <= col_c < 33:						  # 4 Edit
-								global_tui_state["menu_mode"] = "MENU"
-								global_tui_state["active_menu_header_idx"] = 0 if global_tui_state["active_side"] == "left" else 4
-								global_tui_state["active_menu_item_idx"] = 1
-								pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN))
-							elif 73 <= col_c < 80:						  # 10 Quit
+							elif 23 <= col_c < 30:							# 4 Edit (only when disk mounted)
+								if cur_p.get("is_in_container") and not cur_p.get("no_sector_editor", False):
+									global_tui_state["menu_mode"] = "MENU"
+									global_tui_state["active_menu_header_idx"] = 0 if cur_side == "left" else 4
+									global_tui_state["active_menu_item_idx"] = 1
+									pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN))
+								else:
+									global_tui_state["command_buffer"] = "ALERT: Mount a disk image first to open Sector Editor."
+							elif 63 <= col_c < 74:							# 10 Quit
 								pygame.quit()
 								import sys
 								sys.exit(0)
 							continue
 
-						# 4. Left / Right Panel File Row Clicks (Rows 8..23)
-						if 8 <= row_c < 24 and mm_mode == "PANELS":
+						# 6. Left / Right Panel File Row Clicks (Rows 8..23)
+						if 8 <= row_c < 24 and is_panel_mode:
 							clicked_side = None
 							if 2 <= col_c < 39:
 								clicked_side = "left"
@@ -2616,7 +2614,35 @@ class PygameVisualEngine:
 									p_dict["highlight_index"] = clicked_idx
 									if already_sel:
 										SharedVFSController.execute_file_activation(global_tui_state, clicked_side)
-							continue	
+							continue
+
+				elif event.type == pygame.MOUSEWHEEL:
+					if global_tui_state.get("menu_mode", "PANELS") in ("PANELS", "PYGAME_PANELS", "NORMAL"):
+						mx_px, _ = pygame.mouse.get_pos()
+						wheel_side = "left" if (mx_px // char_w) < 40 else "right"
+						global_tui_state["active_side"] = wheel_side
+						direction = "UP" if event.y > 0 else "DOWN"
+						for _ in range(3):
+							TUIController.process_scrolling_movement(global_tui_state[wheel_side], direction, (24, 80))
+					continue
+
+				elif event.type == pygame.MOUSEMOTION and event.buttons[0]:
+					if global_tui_state.get("menu_mode", "PANELS") in ("PANELS", "PYGAME_PANELS", "NORMAL"):
+						mx_px, my_px = event.pos
+						col_c = mx_px // char_w
+						row_c = my_px // char_h
+						if col_c in (38, 77) and 8 <= row_c < 24:
+							drag_side = "left" if col_c == 38 else "right"
+							global_tui_state["active_side"] = drag_side
+							p_dict = global_tui_state[drag_side]
+							files_len = len(p_dict.get("file_list", []))
+							if files_len > 0:
+								ratio = max(0.0, min(1.0, (row_c - 8) / 15.0))
+								target_idx = int(round(ratio * (files_len - 1)))
+								p_dict["highlight_index"] = target_idx
+								p_dict["top_visible_row"] = max(0, min(max(0, files_len - 16), target_idx - 8))
+					continue
+	
 				elif event.type == pygame.KEYDOWN:
 					if event.key == pygame.K_F10:
 						pygame.quit()
@@ -2836,6 +2862,9 @@ class PygameVisualEngine:
 						elif event.key == pygame.K_DOWN:
 							global_tui_state["active_menu_item_idx"] = (i_idx + 1) % len(items)
 						elif event.key in [pygame.K_RETURN, pygame.K_SPACE]:
+							if i_idx < 0 or i_idx >= len(items):
+								global_tui_state["menu_mode"] = "PANELS"
+								continue
 							if "─────" in items[i_idx]:
 								continue
 							active_side_str = "left" if (m_idx == 0 or m_idx == 1 or m_idx == 2 or m_idx == 3) else "right"

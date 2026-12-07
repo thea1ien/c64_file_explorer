@@ -403,6 +403,100 @@ class PygameVisualEngine:
 			for event in pygame.event.get():
 				if event.type == pygame.QUIT:
 					running_mirror = False
+				elif event.type == pygame.MOUSEWHEEL and global_tui_state.get("menu_mode") == "PANELS":
+						mx_px, _ = pygame.mouse.get_pos()
+						wheel_side = "left" if (mx_px // char_w) < 40 else "right"
+						global_tui_state["active_side"] = wheel_side
+						direction = "UP" if event.y > 0 else "DOWN"
+						for _ in range(3):
+							TUIController.process_scrolling_movement(global_tui_state[wheel_side], direction, (24, 80))
+						continue
+
+				elif event.type == pygame.MOUSEMOTION and event.buttons[0] and global_tui_state.get("menu_mode") == "PANELS":
+						mx_px, my_px = event.pos
+						col_c = mx_px // char_w
+						row_c = my_px // char_h
+						if col_c in (38, 77) and 8 <= row_c < 24:
+							drag_side = "left" if col_c == 38 else "right"
+							global_tui_state["active_side"] = drag_side
+							p_dict = global_tui_state[drag_side]
+							files_len = len(p_dict.get("file_list", []))
+							if files_len > 0:
+								ratio = max(0.0, min(1.0, (row_c - 8) / 15.0))
+								target_idx = int(round(ratio * (files_len - 1)))
+								p_dict["highlight_index"] = target_idx
+								p_dict["top_visible_row"] = max(0, min(max(0, files_len - 16), target_idx - 8))
+						continue
+
+				elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+						mx_px, my_px = event.pos
+						col_c = mx_px // char_w
+						row_c = my_px // char_h
+						mm_mode = global_tui_state.get("menu_mode")
+
+						# 1. Top Menu Bar Clicks (Row 2)
+						if row_c == 2 and mm_mode not in ["PYGAME_VIEWER", "PYGAME_EDITOR"]:
+							pg_headers = [(0, 2, 10), (1, 12, 20), (2, 22, 33), (3, 35, 46), (4, 48, 57)]
+							for h_id, c0, c1 in pg_headers:
+								if c0 <= col_c < c1:
+									global_tui_state["menu_mode"] = "MENU"
+									global_tui_state["active_menu_header_idx"] = h_id
+									global_tui_state["active_menu_item_idx"] = 0
+									break
+							continue
+
+						# 2. Dropdown Menu Item Clicks
+						if mm_mode == "MENU":
+							m_hdr = global_tui_state.get("active_menu_header_idx", 0)
+							menu_cols = {0: 2, 1: 12, 2: 22, 3: 35, 4: 48}
+							sx_c = menu_cols.get(m_hdr, 2)
+							if sx_c <= col_c <= sx_c + 26 and 5 <= row_c <= 10:
+								global_tui_state["active_menu_item_idx"] = row_c - 5
+								pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN))
+							else:
+								global_tui_state["menu_mode"] = "PANELS"
+							continue
+
+						# 3. Bottom F1-F10 Bar Clicks (Row 27)
+						if row_c == 27 and mm_mode == "PANELS":
+							if 9 <= col_c < 17 or 64 <= col_c < 73:		 # 2 Menu / 9 PullDn
+								global_tui_state["menu_mode"] = "MENU"
+								global_tui_state["active_menu_header_idx"] = 0
+								global_tui_state["active_menu_item_idx"] = 0
+							elif 17 <= col_c < 25:						  # 3 View
+								global_tui_state["menu_mode"] = "MENU"
+								global_tui_state["active_menu_header_idx"] = 1
+								global_tui_state["active_menu_item_idx"] = 0
+								pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN))
+							elif 25 <= col_c < 33:						  # 4 Edit
+								global_tui_state["menu_mode"] = "MENU"
+								global_tui_state["active_menu_header_idx"] = 0 if global_tui_state["active_side"] == "left" else 4
+								global_tui_state["active_menu_item_idx"] = 1
+								pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN))
+							elif 73 <= col_c < 80:						  # 10 Quit
+								pygame.quit()
+								import sys
+								sys.exit(0)
+							continue
+
+						# 4. Left / Right Panel File Row Clicks (Rows 8..23)
+						if 8 <= row_c < 24 and mm_mode == "PANELS":
+							clicked_side = None
+							if 2 <= col_c < 39:
+								clicked_side = "left"
+							elif 41 <= col_c < 78:
+								clicked_side = "right"
+							if clicked_side:
+								was_same = (global_tui_state["active_side"] == clicked_side)
+								global_tui_state["active_side"] = clicked_side
+								p_dict = global_tui_state[clicked_side]
+								clicked_idx = p_dict.get("top_visible_row", 0) + (row_c - 8)
+								if 0 <= clicked_idx < len(p_dict.get("file_list", [])):
+									already_sel = was_same and (p_dict.get("highlight_index") == clicked_idx)
+									p_dict["highlight_index"] = clicked_idx
+									if already_sel:
+										SharedVFSController.execute_file_activation(global_tui_state, clicked_side)
+							continue	
 				elif event.type == pygame.KEYDOWN:
 					if event.key == pygame.K_F10:
 						pygame.quit()

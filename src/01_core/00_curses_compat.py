@@ -219,6 +219,18 @@ except ImportError:
 		KEY_END = 360
 		KEY_ENTER = 343
 		KEY_RESIZE = 410
+		KEY_MOUSE = 409
+		ALL_MOUSE_EVENTS = 0x0FFFFFFF
+		BUTTON1_CLICKED = 0x0004
+		BUTTON1_DOUBLE_CLICKED = 0x0008
+		_last_mouse = (0, 0, 0, 0, 0)
+
+		def mousemask(self, newmask):
+			return (newmask, 0)
+
+		def getmouse(self):
+			return self._last_mouse
+
 
 		error = Exception
 
@@ -278,13 +290,17 @@ except ImportError:
 				msvcrt.getwch()
 
 		def wrapper(self, func, *args, **kwargs):
-			# Enable Windows 10/11 Virtual Terminal Processing for ANSI colors & positioning
+			# Enable Windows 10/11 Virtual Terminal Processing + Mouse Input
 			if os.name == "nt":
 				kernel32 = ctypes.windll.kernel32
-				handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
-				mode = ctypes.c_ulong()
-				if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
-					kernel32.SetConsoleMode(handle, mode.value | 0x0004)
+				out_h = kernel32.GetStdHandle(-11)	# STD_OUTPUT_HANDLE
+				out_m = ctypes.c_ulong()
+				if kernel32.GetConsoleMode(out_h, ctypes.byref(out_m)):
+					kernel32.SetConsoleMode(out_h, out_m.value | 0x0004)
+				in_h = kernel32.GetStdHandle(-10)	# STD_INPUT_HANDLE
+				in_m = ctypes.c_ulong()
+				if kernel32.GetConsoleMode(in_h, ctypes.byref(in_m)):
+					kernel32.SetConsoleMode(in_h, (in_m.value | 0x0010 | 0x0080) & ~0x0040)
 			self.curs_set(0)
 			try:
 				return func(self._stdscr, *args, **kwargs)

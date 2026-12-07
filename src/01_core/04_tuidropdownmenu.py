@@ -159,6 +159,26 @@ class TUIDropDownMenu:
 			stdscr.refresh()
 
 			popup_key = stdscr.getch()
+			if popup_key == getattr(curses, "KEY_MOUSE", 409):
+				try:
+					_, mx, my, _, _ = curses.getmouse()
+					row_map = {
+						start_y + 4: 0,
+						start_y + 6: 1,
+						start_y + 8: 2,
+						start_y + 10: 3,
+						start_y + 11: 4,
+					}
+					if start_x <= mx < start_x + box_w and my in row_map:
+						active_row_idx = row_map[my]
+						popup_key = 10	# Synthesize Enter/Space to toggle the clicked checkbox
+					elif my == start_y + 16 or not (start_x <= mx < start_x + box_w and start_y <= my < start_y + box_h):
+						popup_key = 27	# Save & Exit
+					else:
+						continue
+				except Exception:
+					continue
+
 			if popup_key in [27, ord('q'), ord('Q')]:  # Safe commit sequence exit
 				global_tui_state["visual_mode"] = curr_mode
 				

@@ -28,6 +28,11 @@ def main_orchestration_loop(stdscr):
 	curses.curs_set(0)
 	stdscr.timeout(100)
 	TUIRenderer.initialize_colors()
+	stdscr.keypad(True)
+	try:
+		curses.mousemask(curses.ALL_MOUSE_EVENTS)
+	except Exception:
+		pass
 
 	initial_path = os.getcwd()
 	app_state = {
@@ -431,12 +436,21 @@ def main_orchestration_loop(stdscr):
 		# FIXED: Enforce a strict boundary preventing Pygame from hijacking 
 		# or overwriting native text viewports while an active file view track is running!
 		if app_state["visual_mode"] == "PETSCII" and app_state.get("menu_mode") not in ["VIEWER", "EDITOR", "PYGAME_VIEWER"]:
+			if not curses.isendwin():
+				curses.def_prog_mode()
+				curses.endwin()
 			app_state["menu_mode"] = "PYGAME_PANELS"
 			PygameVisualEngine.launch_graphical_mirror(app_state, stdscr)
+			if curses.isendwin():
+				curses.reset_prog_mode()
+			curses.noecho()
+			curses.cbreak()
+			stdscr.keypad(True)
+			curses.curs_set(0)
 			app_state["visual_mode"] = "STANDARD"
 			app_state["menu_mode"] = "PANELS"
 			stdscr.clear()
-			curses.curs_set(0)
+			stdscr.refresh()
 
 
 
@@ -573,6 +587,101 @@ def main_orchestration_loop(stdscr):
 			key_stroke = stdscr.getch()
 		except KeyboardInterrupt:
 			break
+		if key_stroke == getattr(curses, "KEY_MOUSE", 409):
+				try:
+					_, mx, my, _, bstate = curses.getmouse()
+					max_r, max_c = stdscr.getmaxyx()
+					mid_c = max_c // 2
+					
+					# 0. Mouse Wheel Scrolling (Up / Down) over Left or Right Panel
+					b4 = getattr(curses, "BUTTON4_PRESSED", 0x00010000)
+					b5 = getattr(curses, "BUTTON5_PRESSED", 0x00200000)
+					if (bstate & b4) or (bstate & b5):
+						wheel_side = "left" if mx < mid_c else "right"
+						app_state["active_side"] = wheel_side
+						direction = "UP" if (bstate & b4) else "DOWN"
+						for _ in range(3):
+							TUIController.process_scrolling_movement(app_state[wheel_side], direction, (max_r, max_c))
+						continue
+
+					# 1. Top Menu Bar Clicks (Row 0)
+					if my == 0:
+						header_ranges = [(0, 2, 9), (1, 10, 17), (2, 18, 28), (3, 29, 39), (4, 40, 48)]
+						for h_id, c_start, c_end in header_ranges:
+							if c_start <= mx < c_end:
+								app_state["menu_mode"] = "MENU"
+								app_state["active_menu_header_idx"] = h_id
+								app_state["active_menu_item_idx"] = 0
+								break
+						continue
+
+					# 2. Active Dropdown Menu Card Clicks
+					if app_state.get("menu_mode") == "MENU":
+						m_hdr = app_state.get("active_menu_header_idx", 0)
+						menu_cols = {0: 2, 1: 10, 2: 18, 3: 29, 4: 40}
+						sx = menu_cols.get(m_hdr, 2)
+						if sx <= mx <= sx + 28 and 2 <= my <= 8:
+							app_state["active_menu_item_idx"] = my - 2
+							key_stroke = 10	 # Trigger Enter on the clicked dropdown item
+						else:
+							app_state["menu_mode"] = "PANELS"
+							continue
+
+					# 3. Bottom Hotkey Bar Clicks (Row max_r - 1)
+					elif my == max_r - 1:
+						slot = mx // 9
+						if slot in (1, 8):		# 2 Menu / 9 PullDn
+							key_stroke = ord('m')
+						elif slot == 2:			# 3 View
+							app_state["menu_mode"] = "MENU"
+							app_state["active_menu_header_idx"] = 1
+							app_state["active_menu_item_idx"] = 0
+							key_stroke = 10
+						elif slot == 3:			# 4 Edit (Sector Editor)
+							app_state["menu_mode"] = "MENU"
+							app_state["active_menu_header_idx"] = 0 if app_state["active_side"] == "left" else 4
+							app_state["active_menu_item_idx"] = 1
+							key_stroke = 10
+						elif slot == 9:			# 10 Quit
+							key_stroke = curses.KEY_F0 + 10
+						else:
+							continue
+
+					# 4. Left / Right Panel File Row Clicks
+					elif 4 <= my < max_r - 4 and app_state.get("menu_mode") == "PANELS":
+						clicked_side = "left" if mx < mid_c else "right"
+						was_same_side = (app_state["active_side"] == clicked_side)
+						app_state["active_side"] = clicked_side
+						p_dict = app_state[clicked_side]
+						files_len = len(p_dict.get("file_list", []))
+						start_y = 5 if (p_dict["current_path"].startswith("VFS://") and p_dict.get("disk_label_msg")) else 4
+						track_h = max(1, (max_r - 4) - start_y)
+
+						# Midnight Commander style scrollbar click / drag on the panel's right border
+						border_col = (mid_c - 1) if clicked_side == "left" else (max_c - 1)
+						if mx == border_col and files_len > 0:
+							ratio = max(0.0, min(1.0, (my - start_y) / max(1, track_h - 1)))
+							target_idx = int(round(ratio * (files_len - 1)))
+							p_dict["highlight_index"] = target_idx
+							p_dict["top_visible_row"] = max(0, min(max(0, files_len - track_h), target_idx - (track_h // 2)))
+							continue
+
+						clicked_idx = p_dict.get("top_visible_row", 0) + (my - start_y)
+						if 0 <= clicked_idx < files_len:
+							is_double = bool(bstate & getattr(curses, "BUTTON1_DOUBLE_CLICKED", 0x0008))
+							already_selected = was_same_side and (p_dict.get("highlight_index") == clicked_idx)
+							p_dict["highlight_index"] = clicked_idx
+							if is_double or already_selected:
+								key_stroke = 10	 # Mount/enter file or directory
+							else:
+								continue
+						else:
+							continue
+					else:
+						continue
+				except Exception:
+					continue
+
 		# --- NATIVE FULLSCREEN CURSES SECTOR EDITOR INTERCEPT ROUTINE ---
 		if app_state.get("menu_mode") == "EDITOR":
 			# FIXED: Pulled tracking context uniformly out of our synchronized data register state

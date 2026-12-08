@@ -127,7 +127,191 @@ class DNPFileSystemPlugin(BaseVFSHandler):
 					pass
 			return True
 
+	def list_directory(self):
+		"""Refreshes the active directory listing and free block count for the current DNP directory."""
+		cur_t = getattr(self.dnp_h, "current_track", 1)
+		cur_s = getattr(self.dnp_h, "current_sector", 1)
+		self.file_list = TUIController.mine_dnp_entries(self.dnp_h, cur_t, cur_s)
+		bam_info = self.dnp_h.get_dnp_bam_matrix()
+		if bam_info and "blocks_free" in bam_info:
+			self.free_sectors_count = bam_info["blocks_free"]
+		return self.file_list
 
+	def delete_virtual_file_by_meta(self, vfs_meta_node):
+		"""Scratches a file on a CMD Native (.dnp) partition by freeing its BAM sector chain and setting slot byte 0 to 0x00."""
+		if getattr(self, "read_only", False) or not vfs_meta_node:
+			return False
+
+		bam_mgr = BAMManager(self)
+		cur_t = int(vfs_meta_node.get("track", 0))
+		cur_s = int(vfs_meta_node.get("sector", 0))
+		visited = set()
+
+		while cur_t > 0 and (cur_t, cur_s) not in visited:
+			visited.add((cur_t, cur_s))
+			sec_bytes = self.read_virtual_sector(cur_t, cur_s)
+			bam_mgr.free_sector(cur_t, cur_s)
+			if not sec_bytes or len(sec_bytes) < 2:
+				break
+			nt, ns = int(sec_bytes[0]), int(sec_bytes[1])
+			if nt == 0:
+				break
+			cur_t, cur_s = nt, ns
+
+		bam_mgr.flush_bam_changes_to_media()
+
+		d_t = int(vfs_meta_node.get("dir_track", 0))
+		d_s = int(vfs_meta_node.get("dir_sector", 0))
+		d_off = int(vfs_meta_node.get("dir_offset", -1))
+		if d_t != 0 and d_off >= 2:
+			dir_buf = bytearray(self.read_virtual_sector(d_t, d_s))
+			dir_buf[d_off] = 0x00
+			self.write_virtual_sector(d_t, d_s, bytes(dir_buf))
+
+		self.list_directory()
+		return True
+
+	def write_file(self, filename, raw_bytes, file_type="PRG"):
+		"""Writes a flat CBM file (PRG/SEQ/USR) into a CMD Native (.dnp) partition (root or subdirectory)."""
+		if getattr(self, "read_only", False):
+			return (False, "ERROR: Target DNP partition is read-only.")
+
+		data = bytes(raw_bytes) if raw_bytes else b""
+		blocks_needed = max(1, (len(data) + 253) // 254)
+
+		bam_mgr = BAMManager(self)
+		free_blocks = bam_mgr.count_free_blocks()
+		if free_blocks < blocks_needed:
+			return (False, f"ERROR: Partition full ({blocks_needed} blocks needed, {free_blocks} free).")
+
+		max_tracks = max(1, len(self.payload) // 65536)
+		hdr_t = getattr(self.dnp_h, "current_track", 1)
+		hdr_s = getattr(self.dnp_h, "current_sector", 1)
+
+		# 1. Scan the active directory chain (skipping the header sector at hdr_t, hdr_s) for a free 32-byte slot
+		target_dir_t, target_dir_s, target_dir_off = 0, 0, -1
+		lt, ls = hdr_t, hdr_s
+		visited_dir = set()
+		last_dir_t, last_dir_s = hdr_t, hdr_s
+
+		while lt != 0 and (lt, ls) not in visited_dir:
+			visited_dir.add((lt, ls))
+			last_dir_t, last_dir_s = lt, ls
+			sec_data = self.read_virtual_sector(lt, ls)
+			if not sec_data or len(sec_data) < 256:
+				break
+			if not (lt == hdr_t and ls == hdr_s):
+				for off in range(2, 256, 32):
+					if sec_data[off] == 0x00:
+						target_dir_t, target_dir_s, target_dir_off = lt, ls, off
+						break
+				if target_dir_off != -1:
+					break
+			nt, ns = int(sec_data[0]), int(sec_data[1])
+			if nt == 0 or (nt == 0x00 and ns == 0xFF):
+				break
+			lt, ls = nt, ns
+
+		# If existing directory sectors are full, allocate a new directory sector (preferring T1 S34..S63 at root, or any free block)
+		allocated_dir_block = None
+		if target_dir_off == -1:
+			new_dt, new_ds = 0, -1
+			if hdr_t == 1 and hdr_s == 1:
+				for cand_s in range(34, 64):
+					if (1, cand_s) not in visited_dir and bam_mgr.check_sector_status(1, cand_s):
+						new_dt, new_ds = 1, cand_s
+						break
+			if new_ds == -1:
+				for cand_t in range(1, max_tracks + 1):
+					for cand_s in range(256):
+						if cand_t == 1 and cand_s < 64:
+							continue
+						if (cand_t, cand_s) not in visited_dir and bam_mgr.check_sector_status(cand_t, cand_s):
+							new_dt, new_ds = cand_t, cand_s
+							break
+					if new_ds != -1:
+						break
+			if new_ds == -1:
+				return (False, "ERROR: Max file names reached (no free directory sectors).")
+
+			prev_dir_buf = bytearray(self.read_virtual_sector(last_dir_t, last_dir_s))
+			prev_dir_buf[0] = new_dt
+			prev_dir_buf[1] = new_ds
+			self.write_virtual_sector(last_dir_t, last_dir_s, bytes(prev_dir_buf))
+
+			new_dir_buf = bytearray(256)
+			new_dir_buf[0] = 0x00
+			new_dir_buf[1] = 0xFF
+			self.write_virtual_sector(new_dt, new_ds, bytes(new_dir_buf))
+			bam_mgr.allocate_sector(new_dt, new_ds)
+			allocated_dir_block = (new_dt, new_ds)
+			target_dir_t, target_dir_s, target_dir_off = new_dt, new_ds, 2
+
+		# 2. Allocate data sectors sequentially across Tracks 1..max_tracks (skipping T1 S0..S63) with fallback
+		allocated_chain = []
+		used_set = set()
+		if allocated_dir_block:
+			used_set.add(allocated_dir_block)
+
+		for cand_t in range(1, max_tracks + 1):
+			if len(allocated_chain) >= blocks_needed:
+				break
+			for cand_s in range(256):
+				if cand_t == 1 and cand_s < 64:
+					continue
+				if (cand_t, cand_s) not in used_set and bam_mgr.check_sector_status(cand_t, cand_s):
+					allocated_chain.append((cand_t, cand_s))
+					used_set.add((cand_t, cand_s))
+					if len(allocated_chain) >= blocks_needed:
+						break
+
+		if len(allocated_chain) < blocks_needed:
+			return (False, f"ERROR: Partition full ({blocks_needed} blocks needed, {len(allocated_chain)} available).")
+
+		# 3. Write chained data sectors & mark allocated in BAM
+		for idx, (blk_t, blk_s) in enumerate(allocated_chain):
+			chunk = data[idx * 254 : (idx + 1) * 254]
+			sec_buf = bytearray(256)
+			if idx < len(allocated_chain) - 1:
+				nxt_t, nxt_s = allocated_chain[idx + 1]
+				sec_buf[0] = nxt_t
+				sec_buf[1] = nxt_s
+				sec_buf[2 : 2 + len(chunk)] = chunk
+			else:
+				sec_buf[0] = 0x00
+				sec_buf[1] = len(chunk) + 1
+				sec_buf[2 : 2 + len(chunk)] = chunk
+			self.write_virtual_sector(blk_t, blk_s, bytes(sec_buf))
+			bam_mgr.allocate_sector(blk_t, blk_s)
+
+		bam_mgr.flush_bam_changes_to_media()
+
+		# 4. Write 32-byte directory entry
+		type_map = {"SEQ": 0x81, "PRG": 0x82, "USR": 0x83, "REL": 0x84}
+		ft_byte = type_map.get(str(file_type).upper(), 0x82)
+
+		clean_cbm = str(filename).upper()[:16]
+		pet_bytes = bytearray(16)
+		for i in range(16):
+			if i < len(clean_cbm):
+				ch_ord = ord(clean_cbm[i])
+				pet_bytes[i] = ch_ord if 32 <= ch_ord <= 126 else 0x3F
+			else:
+				pet_bytes[i] = 0xA0
+
+		dir_sector_buf = bytearray(self.read_virtual_sector(target_dir_t, target_dir_s))
+		dir_sector_buf[target_dir_off] = ft_byte
+		dir_sector_buf[target_dir_off + 1] = allocated_chain[0][0]
+		dir_sector_buf[target_dir_off + 2] = allocated_chain[0][1]
+		dir_sector_buf[target_dir_off + 3 : target_dir_off + 19] = pet_bytes
+		dir_sector_buf[target_dir_off + 19 : target_dir_off + 28] = b"\x00" * 9
+		dir_sector_buf[target_dir_off + 28] = blocks_needed & 0xFF
+		dir_sector_buf[target_dir_off + 29] = (blocks_needed >> 8) & 0xFF
+		self.write_virtual_sector(target_dir_t, target_dir_s, bytes(dir_sector_buf))
+
+		self.list_directory()
+		return (True, f"SUCCESS: Copied '{clean_cbm}' ({blocks_needed} blocks) to DNP.")
+		
 class DNPNativeHandler(BaseContainerHandler):
 	"""Virtual driver managing raw DNP Native Partition image operations."""
 	def __init__(self, vfs_stream, total_blocks=1024):
@@ -312,6 +496,7 @@ class DNPNativeHandler(BaseContainerHandler):
 				return True
 				
 		return False
+		
 
 	def list_directory_entries(self, track, sector):
 		entries = []
@@ -370,7 +555,11 @@ class DNPNativeHandler(BaseContainerHandler):
 				entries.append({
 					"name": c_nm, "is_directory": is_dir, "is_virtual_container": False,
 					"type_display": t_lbl, "size_display": s_lbl,
-					"vfs_meta": {"track": tgt_t, "sector": tgt_s}
+					"vfs_meta": {
+						"track": tgt_t, "sector": tgt_s,
+						"dir_track": lt, "dir_sector": ls, "dir_offset": off,
+						"raw_slot": bytes(slot)
+					}
 				})
 				
 			if next_t == 0 or (next_t == 0x00 and next_s == 0xFF):
@@ -394,4 +583,24 @@ class DNPNativeHandler(BaseContainerHandler):
 		self.current_track, self.current_sector, self.current_path = self.history_stack.pop()
 		return True
 
+	def delete_virtual_file_by_meta(self, vfs_meta_node):
+		plugin = DNPFileSystemPlugin(self.stream.buffer)
+		plugin.dnp_h = self
+		plugin.archive_name = getattr(self, "archive_name", "")
+		if hasattr(self, "parent_dhd_handler"):
+			plugin.parent_dhd_handler = self.parent_dhd_handler
+			plugin.parent_partition_id = getattr(self, "parent_partition_id", None)
+		return plugin.delete_virtual_file_by_meta(vfs_meta_node)
+
+	def write_file(self, filename, raw_bytes, file_type="PRG"):
+		plugin = DNPFileSystemPlugin(self.stream.buffer)
+		plugin.dnp_h = self
+		plugin.archive_name = getattr(self, "archive_name", "")
+		if hasattr(self, "parent_dhd_handler"):
+			plugin.parent_dhd_handler = self.parent_dhd_handler
+			plugin.parent_partition_id = getattr(self, "parent_partition_id", None)
+		ok, msg = plugin.write_file(filename, raw_bytes, file_type)
+		self.file_list = plugin.file_list
+		self.free_sectors_count = getattr(plugin, "free_sectors_count", 0)
+		return (ok, msg)
 

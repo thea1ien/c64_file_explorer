@@ -119,26 +119,25 @@ class D71FileSystemPlugin(BaseVFSHandler):
 		# --- DHD MULTI-PARTITION SAVE INTERCEPT HOOK ---
 		# Because self.payload is now actively updated, our parent flush loop will 
 		# effortlessly capture your modifications and commit them to the PC hard drive!
+		# SCENARIO A: Nested sub-partition inside a master .dhd / .d2m / .d4m container
 		if hasattr(self, "parent_dhd_handler") and self.parent_dhd_handler:
 			parent_dhd = self.parent_dhd_handler
 			part_id = getattr(self, "parent_partition_id", None)
 			part_info = parent_dhd.partitions_registry.get(part_id)
-			
+
 			if part_info:
 				b_start = part_info["byte_start"]
 				b_len = part_info["byte_length"]
-				
+
 				if isinstance(parent_dhd.payload, bytes):
 					parent_dhd.payload = bytearray(parent_dhd.payload)
-					
-				# Pull a clean deep copy snapshot out of our freshly updated payload buffer array
-				current_updated_bytes = bytes(self.payload)
-				
-				# Patch the parent's master platter block window using the absolute byte constraints of the partition
-				parent_dhd.payload[b_start : b_start + b_len] = current_updated_bytes[:b_len]
+
+				patch_bytes = bytes(self.payload[:b_len]).ljust(b_len, b"\x00")
+				parent_dhd.payload[b_start : b_start + b_len] = patch_bytes
 				parent_dhd.is_dirty = True
 				parent_dhd.flush_dhd_to_disk()
-			return True
+				return True
+
 			
 		# Standalone file serialization pass back to local PC storage media
 		if hasattr(self, "archive_name") and self.archive_name:

@@ -205,9 +205,10 @@ class BaseCMDFloppyPlugin(BaseVFSHandler):
 			success = nested_handler.mount()
 
 			if success or success is None:
-				nested_handler.parent_dhd_handler = self  # Re-use parent link keys for unified saving routing
+				nested_handler.parent_dhd_handler = self # Re-use parent link keys for unified saving routing
 				nested_handler.parent_partition_id = part_id
-				nested_handler.archive_name = getattr(self, "archive_name", "")
+				nested_handler.archive_name = ""
+
 				
 				# FIXED: Check if a ".." entry already exists in the list to prevent duplicate rows!
 				if hasattr(nested_handler, "file_list") and nested_handler.file_list:

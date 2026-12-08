@@ -192,13 +192,15 @@ class D64FileSystemPlugin(BaseVFSHandler):
 				if isinstance(parent_dhd.payload, bytes):
 					parent_dhd.payload = bytearray(parent_dhd.payload)
 					
-				# Safely patch our modified 16MB sub-image buffer right into the parent's layout window!
-				parent_dhd.payload[b_start : b_start + b_len] = self.payload[:b_len]
+				# Safely patch our modified sub-image buffer right into the parent's layout window!
+				patch_bytes = bytes(self.payload[:b_len]).ljust(b_len, b"\x00")
+				parent_dhd.payload[b_start : b_start + b_len] = patch_bytes
 				
 				# Arm the parent handler's dirty flag and trigger its physical disk save sequence!
 				parent_dhd.is_dirty = True
 				parent_dhd.flush_dhd_to_disk()
 			return True
+
 				
 		# === STEP 3: PERSIST MODIFICATIONS TO THE WINDOWS FILE SYSTEM ===
 		if hasattr(self, "archive_name") and self.archive_name:

@@ -5261,7 +5261,11 @@ class D71FileSystemPlugin(BaseVFSHandler):
 						file_list.append({
 							"name": clean_name, "is_directory": False, "is_virtual_container": False,
 							"type_display": type_lbl, "size_display": str(size_blocks),
-							"vfs_meta": {"track": start_t, "sector": start_s, "blocks": size_blocks}
+							"vfs_meta": {
+								"track": start_t, "sector": start_s, "blocks": size_blocks,
+								"dir_track": curr_t, "dir_sector": curr_s, "dir_offset": 2 + start_offset,
+								"raw_slot": bytes(entry_bytes)
+							}
 						})
 				except Exception:
 					continue
@@ -5356,6 +5360,183 @@ class D71FileSystemPlugin(BaseVFSHandler):
 			
 		return bytes(file_bytes)
 
+	def delete_virtual_file_by_meta(self, vfs_meta_node):
+		"""Frees a 1571 file's sector chain across Side 0/1 BAMs and clears its Track 18 directory entry."""
+		if getattr(self, "read_only", False) or not vfs_meta_node:
+			return False
+
+		bam_mgr = BAMManager(self)
+		cur_t = int(vfs_meta_node.get("track", 0))
+		cur_s = int(vfs_meta_node.get("sector", 0))
+		visited = set()
+
+		while cur_t > 0 and (cur_t, cur_s) not in visited:
+			if cur_t > 70:
+				break
+			visited.add((cur_t, cur_s))
+			sec_bytes = self.read_virtual_sector(cur_t, cur_s)
+			bam_mgr.free_sector(cur_t, cur_s)
+			if not sec_bytes or len(sec_bytes) < 2:
+				break
+			nt, ns = int(sec_bytes[0]), int(sec_bytes[1])
+			if nt == 0:
+				break
+			cur_t, cur_s = nt, ns
+
+		bam_mgr.flush_bam_changes_to_media()
+
+		d_t = int(vfs_meta_node.get("dir_track", 0))
+		d_s = int(vfs_meta_node.get("dir_sector", 0))
+		d_off = int(vfs_meta_node.get("dir_offset", -1))
+		if d_t != 0 and d_off >= 2:
+			dir_buf = bytearray(self.read_virtual_sector(d_t, d_s))
+			dir_buf[d_off : d_off + 30] = b"\x00" * 30
+			self.write_virtual_sector(d_t, d_s, bytes(dir_buf))
+
+		self.file_list = self.list_directory()
+		return True
+
+	def write_file(self, filename, raw_bytes, file_type="PRG"):
+		"""Writes a flat CBM file (PRG/SEQ/USR) into the double-sided D71 image with interleave + fallback."""
+		if getattr(self, "read_only", False):
+			return (False, "ERROR: Target D71 image is read-only.")
+
+		data = bytes(raw_bytes) if raw_bytes else b""
+		blocks_needed = max(1, (len(data) + 253) // 254)
+
+		bam_mgr = BAMManager(self)
+		free_blocks = bam_mgr.count_free_blocks()
+		if free_blocks < blocks_needed:
+			return (False, f"ERROR: Disk full ({blocks_needed} blocks needed, {free_blocks} free).")
+
+		# 1. Find or allocate a free 32-byte directory slot on Track 18
+		target_dir_t, target_dir_s, target_dir_off = 0, 0, -1
+		lt, ls = 18, 1
+		visited_dir = set()
+		last_dir_t, last_dir_s = 18, 1
+
+		while lt != 0 and (lt, ls) not in visited_dir:
+			visited_dir.add((lt, ls))
+			last_dir_t, last_dir_s = lt, ls
+			sec_data = self.read_virtual_sector(lt, ls)
+			if not sec_data:
+				break
+			for off in range(2, 256, 32):
+				if sec_data[off] == 0x00:
+					target_dir_t, target_dir_s, target_dir_off = lt, ls, off
+					break
+			if target_dir_off != -1:
+				break
+			nt, ns = int(sec_data[0]), int(sec_data[1])
+			if nt == 0:
+				break
+			lt, ls = nt, ns
+
+		if target_dir_off == -1:
+			new_dir_s = -1
+			for cand_s in range(1, 19):
+				if (18, cand_s) not in visited_dir and bam_mgr.check_sector_status(18, cand_s):
+					new_dir_s = cand_s
+					break
+			if new_dir_s == -1:
+				return (False, "ERROR: Max file names reached.")
+
+			prev_dir_buf = bytearray(self.read_virtual_sector(last_dir_t, last_dir_s))
+			prev_dir_buf[0] = 18
+			prev_dir_buf[1] = new_dir_s
+			self.write_virtual_sector(last_dir_t, last_dir_s, bytes(prev_dir_buf))
+
+			new_dir_buf = bytearray(256)
+			new_dir_buf[0] = 0x00
+			new_dir_buf[1] = 0xFF
+			self.write_virtual_sector(18, new_dir_s, bytes(new_dir_buf))
+			bam_mgr.allocate_sector(18, new_dir_s)
+			target_dir_t, target_dir_s, target_dir_off = 18, new_dir_s, 2
+
+		# 2. Allocate data sectors across Side 0 (1..35, skip 18) and Side 1 (36..70, skip 53)
+		# Uses 1571 6-sector interleave with full fallback to any free sector when interleave slots are occupied
+		allocated_chain = []
+		used_set = set()
+		interleave = 6
+
+		track_order = []
+		for delta in range(1, 35):
+			if 18 - delta >= 1:
+				track_order.append(18 - delta)
+			if 18 + delta <= 35:
+				track_order.append(18 + delta)
+		for delta in range(1, 35):
+			if 53 - delta >= 36:
+				track_order.append(53 - delta)
+			if 53 + delta <= 70:
+				track_order.append(53 + delta)
+
+		cur_t_idx = 0
+		cur_s = 0
+		while len(allocated_chain) < blocks_needed and cur_t_idx < len(track_order):
+			cand_t = track_order[cur_t_idx]
+			max_s = ImageGeometryRegistry.get_sectors_in_track("D71", cand_t)
+			found_on_track = False
+
+			for step in range(max_s):
+				test_s = (cur_s + (interleave if step == 0 else step)) % max_s
+				if (cand_t, test_s) not in used_set and bam_mgr.check_sector_status(cand_t, test_s):
+					allocated_chain.append((cand_t, test_s))
+					used_set.add((cand_t, test_s))
+					cur_s = test_s
+					found_on_track = True
+					break
+
+			if not found_on_track:
+				cur_t_idx += 1
+				cur_s = 0
+
+		if len(allocated_chain) < blocks_needed:
+			return (False, f"ERROR: Disk full ({blocks_needed} blocks needed, {len(allocated_chain)} available).")
+
+		# 3. Write chained data sectors & mark allocated in Side 0 / Side 1 BAMs
+		for idx, (blk_t, blk_s) in enumerate(allocated_chain):
+			chunk = data[idx * 254 : (idx + 1) * 254]
+			sec_buf = bytearray(256)
+			if idx < len(allocated_chain) - 1:
+				nxt_t, nxt_s = allocated_chain[idx + 1]
+				sec_buf[0] = nxt_t
+				sec_buf[1] = nxt_s
+				sec_buf[2 : 2 + len(chunk)] = chunk
+			else:
+				sec_buf[0] = 0x00
+				sec_buf[1] = len(chunk) + 1
+				sec_buf[2 : 2 + len(chunk)] = chunk
+			self.write_virtual_sector(blk_t, blk_s, bytes(sec_buf))
+			bam_mgr.allocate_sector(blk_t, blk_s)
+
+		bam_mgr.flush_bam_changes_to_media()
+
+		# 4. Write 32-byte directory entry on Track 18
+		type_map = {"SEQ": 0x81, "PRG": 0x82, "USR": 0x83, "REL": 0x84}
+		ft_byte = type_map.get(str(file_type).upper(), 0x82)
+
+		clean_cbm = str(filename).upper()[:16]
+		pet_bytes = bytearray(16)
+		for i in range(16):
+			if i < len(clean_cbm):
+				ch_ord = ord(clean_cbm[i])
+				pet_bytes[i] = ch_ord if 32 <= ch_ord <= 126 else 0x3F
+			else:
+				pet_bytes[i] = 0xA0
+
+		dir_sector_buf = bytearray(self.read_virtual_sector(target_dir_t, target_dir_s))
+		dir_sector_buf[target_dir_off] = ft_byte
+		dir_sector_buf[target_dir_off + 1] = allocated_chain[0][0]
+		dir_sector_buf[target_dir_off + 2] = allocated_chain[0][1]
+		dir_sector_buf[target_dir_off + 3 : target_dir_off + 19] = pet_bytes
+		dir_sector_buf[target_dir_off + 19 : target_dir_off + 28] = b"\x00" * 9
+		dir_sector_buf[target_dir_off + 28] = blocks_needed & 0xFF
+		dir_sector_buf[target_dir_off + 29] = (blocks_needed >> 8) & 0xFF
+		self.write_virtual_sector(target_dir_t, target_dir_s, bytes(dir_sector_buf))
+
+		self.file_list = self.list_directory()
+		return (True, f"SUCCESS: Copied '{clean_cbm}' ({blocks_needed} blocks) to D71.")
 
 
 # ----------------------------------------------------------------------------

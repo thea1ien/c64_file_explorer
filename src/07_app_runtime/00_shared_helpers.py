@@ -42,6 +42,22 @@ def tui_prompt_overwrite(stdscr, filename):
 		if k in (ord('r'), ord('R')): return "REPLACE"
 		if k in (ord('s'), ord('S')): return "SKIP"
 		if k in (27, ord('c'), ord('C')): return "CANCEL"
+		
+def tui_show_copy_progress(stdscr, cur_num, total_num, filename):
+	max_y, max_x = stdscr.getmaxyx()
+	box_w, box_h = 54, 6
+	sx = max(0, (max_x - box_w) // 2)
+	sy = max(0, (max_y - box_h) // 2)
+	stdscr.attron(curses.color_pair(4))
+	for r in range(box_h):
+		stdscr.addstr(sy + r, sx, "│" + " " * (box_w - 2) + "│")
+	stdscr.addstr(sy, sx, "┌" + "─" * (box_w - 2) + "┐")
+	stdscr.addstr(sy + box_h - 1, sx, "└" + "─" * (box_w - 2) + "┘")
+	stdscr.addstr(sy + 1, sx + 2, f"COPYING FILE ({cur_num} OF {total_num})", curses.A_BOLD)
+	stdscr.addstr(sy + 3, sx + 2, f"Copying: {str(filename)[:38]}")
+	stdscr.addstr(sy + 4, sx + 2, "Please wait...")
+	stdscr.attroff(curses.color_pair(4))
+	stdscr.refresh()
 
 def main_orchestration_loop(stdscr):
 	"""Main baseline launch controller coordinating curses events or handing off to Pygame."""
@@ -1533,7 +1549,11 @@ def main_orchestration_loop(stdscr):
 									continue
 							elif i_idx == 1: # "Copy File Out" selection executed
 									app_state["menu_mode"] = "PANELS"
-									FileCopyEngine.execute_copy(app_state, lambda fn: tui_prompt_overwrite(stdscr, fn))
+									FileCopyEngine.execute_copy(
+											app_state,
+											lambda fn: tui_prompt_overwrite(stdscr, fn),
+											lambda c, t, fn: tui_show_copy_progress(stdscr, c, t, fn)
+										)
 									continue
 
 			app_state["menu_mode"] = "PANELS"
@@ -1564,7 +1584,11 @@ def main_orchestration_loop(stdscr):
 				# Fallback: flag an instant video track handoff if PETSCII mode is active
 				app_state["visual_mode"] = "PETSCII"
 		elif key_stroke == (curses.KEY_F0 + 5):
-				FileCopyEngine.execute_copy(app_state, lambda fn: tui_prompt_overwrite(stdscr, fn))
+				FileCopyEngine.execute_copy(
+					app_state,
+					lambda fn: tui_prompt_overwrite(stdscr, fn),
+					lambda c, t, fn: tui_show_copy_progress(stdscr, c, t, fn)
+				)
 				continue
 
 

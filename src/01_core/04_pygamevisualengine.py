@@ -59,6 +59,17 @@ class PygameVisualEngine:
 
 		font_obj = pygame.font.SysFont("monospace", 14, bold=True)
 		clock = pygame.time.Clock()
+		
+		def pg_show_copy_progress(cur_num, total_num, filename):
+				px, py, pw, ph = char_w * 14, char_h * 11, char_w * 52, char_h * 6
+				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
+				pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
+				screen.blit(font_obj.render(f" COPYING FILE ({cur_num} OF {total_num}) ", True, (255, 255, 85)), (px + char_w * 2, py + char_h))
+				screen.blit(font_obj.render(f" Copying: {str(filename)[:36]}", True, (255, 255, 255)), (px + char_w * 2, py + char_h * 3))
+				screen.blit(font_obj.render(" Please wait...", True, (170, 255, 255)), (px + char_w * 2, py + char_h * 4))
+				pygame.display.flip()
+				pygame.event.pump()
+
 		running_mirror = True
 		while running_mirror:
 			clock.tick(30)

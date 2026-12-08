@@ -83,7 +83,7 @@ class FileCopyEngine:
 			panel_dict["free_space_msg"] = TUIController.get_host_free_space_string(c_path)
 
 	@staticmethod
-	def execute_copy(app_state, prompt_overwrite_fn=None):
+	def execute_copy(app_state, prompt_overwrite_fn=None, progress_fn=None):
 		"""Copies the highlighted/selected file(s) from the active panel to the opposite panel.
 		prompt_overwrite_fn(filename) should return 'REPLACE', 'SKIP', or 'CANCEL'.
 		"""
@@ -128,8 +128,14 @@ class FileCopyEngine:
 		copied_count = 0
 		last_status = ""
 
-		for item in selected_items:
+		total_items = len(selected_items)
+		for idx_item, item in enumerate(selected_items):
 			item_name = item.get("name", "UNTITLED")
+			if progress_fn:
+				try:
+					progress_fn(idx_item + 1, total_items, item_name)
+				except Exception:
+					pass
 
 			# 1. Extract source bytes & file type
 			if src_is_vfs:

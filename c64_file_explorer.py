@@ -2181,6 +2181,17 @@ class PygameVisualEngine:
 
 		font_obj = pygame.font.SysFont("monospace", 14, bold=True)
 		clock = pygame.time.Clock()
+		
+		def pg_show_copy_progress(cur_num, total_num, filename):
+				px, py, pw, ph = char_w * 14, char_h * 11, char_w * 52, char_h * 6
+				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
+				pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
+				screen.blit(font_obj.render(f" COPYING FILE ({cur_num} OF {total_num}) ", True, (255, 255, 85)), (px + char_w * 2, py + char_h))
+				screen.blit(font_obj.render(f" Copying: {str(filename)[:36]}", True, (255, 255, 255)), (px + char_w * 2, py + char_h * 3))
+				screen.blit(font_obj.render(" Please wait...", True, (170, 255, 255)), (px + char_w * 2, py + char_h * 4))
+				pygame.display.flip()
+				pygame.event.pump()
+
 		running_mirror = True
 		while running_mirror:
 			clock.tick(30)
@@ -8054,6 +8065,22 @@ def tui_prompt_overwrite(stdscr, filename):
 		if k in (ord('r'), ord('R')): return "REPLACE"
 		if k in (ord('s'), ord('S')): return "SKIP"
 		if k in (27, ord('c'), ord('C')): return "CANCEL"
+		
+def tui_show_copy_progress(stdscr, cur_num, total_num, filename):
+	max_y, max_x = stdscr.getmaxyx()
+	box_w, box_h = 54, 6
+	sx = max(0, (max_x - box_w) // 2)
+	sy = max(0, (max_y - box_h) // 2)
+	stdscr.attron(curses.color_pair(4))
+	for r in range(box_h):
+		stdscr.addstr(sy + r, sx, "│" + " " * (box_w - 2) + "│")
+	stdscr.addstr(sy, sx, "┌" + "─" * (box_w - 2) + "┐")
+	stdscr.addstr(sy + box_h - 1, sx, "└" + "─" * (box_w - 2) + "┘")
+	stdscr.addstr(sy + 1, sx + 2, f"COPYING FILE ({cur_num} OF {total_num})", curses.A_BOLD)
+	stdscr.addstr(sy + 3, sx + 2, f"Copying: {str(filename)[:38]}")
+	stdscr.addstr(sy + 4, sx + 2, "Please wait...")
+	stdscr.attroff(curses.color_pair(4))
+	stdscr.refresh()
 
 def main_orchestration_loop(stdscr):
 	"""Main baseline launch controller coordinating curses events or handing off to Pygame."""
@@ -9545,7 +9572,11 @@ def main_orchestration_loop(stdscr):
 									continue
 							elif i_idx == 1: # "Copy File Out" selection executed
 									app_state["menu_mode"] = "PANELS"
-									FileCopyEngine.execute_copy(app_state, lambda fn: tui_prompt_overwrite(stdscr, fn))
+									FileCopyEngine.execute_copy(
+											app_state,
+											lambda fn: tui_prompt_overwrite(stdscr, fn),
+											lambda c, t, fn: tui_show_copy_progress(stdscr, c, t, fn)
+										)
 									continue
 
 			app_state["menu_mode"] = "PANELS"
@@ -9576,7 +9607,11 @@ def main_orchestration_loop(stdscr):
 				# Fallback: flag an instant video track handoff if PETSCII mode is active
 				app_state["visual_mode"] = "PETSCII"
 		elif key_stroke == (curses.KEY_F0 + 5):
-				FileCopyEngine.execute_copy(app_state, lambda fn: tui_prompt_overwrite(stdscr, fn))
+				FileCopyEngine.execute_copy(
+					app_state,
+					lambda fn: tui_prompt_overwrite(stdscr, fn),
+					lambda c, t, fn: tui_show_copy_progress(stdscr, c, t, fn)
+				)
 				continue
 
 
@@ -9668,7 +9703,7 @@ class FileCopyEngine:
 			panel_dict["free_space_msg"] = TUIController.get_host_free_space_string(c_path)
 
 	@staticmethod
-	def execute_copy(app_state, prompt_overwrite_fn=None):
+	def execute_copy(app_state, prompt_overwrite_fn=None, progress_fn=None):
 		"""Copies the highlighted/selected file(s) from the active panel to the opposite panel.
 		prompt_overwrite_fn(filename) should return 'REPLACE', 'SKIP', or 'CANCEL'.
 		"""
@@ -9713,8 +9748,14 @@ class FileCopyEngine:
 		copied_count = 0
 		last_status = ""
 
-		for item in selected_items:
+		total_items = len(selected_items)
+		for idx_item, item in enumerate(selected_items):
 			item_name = item.get("name", "UNTITLED")
+			if progress_fn:
+				try:
+					progress_fn(idx_item + 1, total_items, item_name)
+				except Exception:
+					pass
 
 			# 1. Extract source bytes & file type
 			if src_is_vfs:

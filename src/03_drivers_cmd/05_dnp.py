@@ -7,6 +7,8 @@ class DNPFileSystemPlugin(BaseVFSHandler):
 		self.default_dir_sector = 1
 		self.max_tracks_limit = 255
 
+		if isinstance(self.payload, bytes):
+			self.payload = bytearray(self.payload)
 		mem_stream = PreloadedBufferBlockStream(self.payload)
 		computed_blocks_count = len(self.payload) // 256
 
@@ -87,13 +89,11 @@ class DNPFileSystemPlugin(BaseVFSHandler):
 		if success:
 			# Sync the updated data buffer back to the child handler's local payload
 			if hasattr(self.dnp_h, "stream") and hasattr(self.dnp_h.stream, "buffer"):
-				updated_buffer = self.dnp_h.stream.buffer
-				if isinstance(self.payload, bytes):
-					self.payload = bytes(updated_buffer)
-				else:
-					self.payload = bytearray(updated_buffer)
-			
-			self.is_dirty = True 
+				self.payload = self.dnp_h.stream.buffer
+
+				self.is_dirty = True
+			if getattr(self, "_defer_disk_flush", False):
+				return True
 			
 			# --- THE ISOLATED ROUTING INTERCEPT BARRIER ---
 			# SCENARIO A: This plugin is running as a NESTED SUB-PARTITION inside a master .dhd container!
@@ -125,7 +125,7 @@ class DNPFileSystemPlugin(BaseVFSHandler):
 						f_out.write(bytes(self.payload))
 				except Exception:
 					pass
-			return True
+		return True
 
 	def list_directory(self):
 		"""Refreshes the active directory listing and free block count for the current DNP directory."""
@@ -187,7 +187,7 @@ class DNPFileSystemPlugin(BaseVFSHandler):
 		max_tracks = max(1, len(self.payload) // 65536)
 		hdr_t = getattr(self.dnp_h, "current_track", 1)
 		hdr_s = getattr(self.dnp_h, "current_sector", 1)
-
+		self._defer_disk_flush = True
 		# 1. Scan the active directory chain (skipping the header sector at hdr_t, hdr_s) for a free 32-byte slot
 		target_dir_t, target_dir_s, target_dir_off = 0, 0, -1
 		lt, ls = hdr_t, hdr_s
@@ -285,7 +285,7 @@ class DNPFileSystemPlugin(BaseVFSHandler):
 			bam_mgr.allocate_sector(blk_t, blk_s)
 
 		bam_mgr.flush_bam_changes_to_media()
-
+		self._defer_disk_flush = False
 		# 4. Write 32-byte directory entry
 		type_map = {"SEQ": 0x81, "PRG": 0x82, "USR": 0x83, "REL": 0x84}
 		ft_byte = type_map.get(str(file_type).upper(), 0x82)
@@ -478,21 +478,15 @@ class DNPNativeHandler(BaseContainerHandler):
 			if final_payload_offset + 256 <= len(payload_ref):
 				clean_bytes = data_bytes[:256].ljust(256, b"\x00")
 				
-				# FIXED: Detect if buffer is an immutable 'bytes' type, and auto-cast to bypass write restrictions!
+				# FIXED: Convert immutable 'bytes' to mutable 'bytearray' once, then patch in place!
 				if isinstance(payload_ref, bytes):
-					mutable_buffer = bytearray(payload_ref)
-					mutable_buffer[final_payload_offset : final_payload_offset + 256] = clean_bytes
-					
-					# Re-assign the patched array back to the stream container cleanly
-					self.stream.buffer = bytes(mutable_buffer)
-					
-					# Mirror the payload array sync inside the parent driver plugin wrapper if tracked there
-					if hasattr(self, "payload"):
-						self.payload = self.stream.buffer
-				else:
-					# If it's already a mutable bytearray, patch it directly in place!
-					payload_ref[final_payload_offset : final_payload_offset + 256] = clean_bytes
-					
+					self.stream.buffer = bytearray(payload_ref)
+					payload_ref = self.stream.buffer
+
+				payload_ref[final_payload_offset : final_payload_offset + 256] = clean_bytes
+				if hasattr(self, "payload"):
+					self.payload = payload_ref
+
 				return True
 				
 		return False

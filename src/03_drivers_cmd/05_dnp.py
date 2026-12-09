@@ -118,6 +118,11 @@ class DNPFileSystemPlugin(BaseVFSHandler):
 					parent_dhd.flush_dhd_to_disk()
 				return True
 				
+			# SCENARIO B1: Nested disk image stored as a file inside a parent VFS container
+			if getattr(self, "parent_vfs_handler", None):
+				self.cascade_save_to_parent()
+				return True
+				
 			# SCENARIO B: This plugin is running as a standalone, loose .dnp file on your PC's hard drive
 			if hasattr(self, "archive_name") and self.archive_name:
 				try:

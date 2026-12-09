@@ -92,6 +92,8 @@ class D81FileSystemPlugin(BaseVFSHandler):
 			if hasattr(self, attr_target):
 				setattr(self, attr_target, bytearray(master_platter_bytes))
 				
+		if getattr(self, "_defer_disk_flush", False):
+			return True
 		# SCENARIO A: This plugin is running as a NESTED SUB-PARTITION inside a master .dhd container!
 		if hasattr(self, "parent_dhd_handler") and self.parent_dhd_handler:
 			parent_dhd = self.parent_dhd_handler
@@ -112,6 +114,11 @@ class D81FileSystemPlugin(BaseVFSHandler):
 				# Arm the parent handler's dirty flag and trigger its physical disk save sequence!
 				parent_dhd.is_dirty = True
 				parent_dhd.flush_dhd_to_disk()
+			return True
+				
+		# SCENARIO B1: Nested disk image stored as a file inside a parent VFS container
+		if getattr(self, "parent_vfs_handler", None):
+			self.cascade_save_to_parent()
 			return True
 				
 		# === STEP 5: PERSIST MODIFICATIONS TO THE WINDOWS FILE SYSTEM ===
@@ -695,103 +702,109 @@ class D81FileSystemPlugin(BaseVFSHandler):
 
 		if free_blocks < blocks_needed:
 			return (False, f"ERROR: Disk full ({blocks_needed} blocks needed, {free_blocks} free).")
+			
+		self._defer_disk_flush = True
+		try:
+			
+			# 1. Find or allocate a free 32-byte directory slot on dir_t (Sectors 3..39)
+			target_dir_t, target_dir_s, target_dir_off = 0, 0, -1
+			lt, ls = dir_t, 3
+			visited_dir = set()
+			last_dir_t, last_dir_s = dir_t, 3
 
-		# 1. Find or allocate a free 32-byte directory slot on dir_t (Sectors 3..39)
-		target_dir_t, target_dir_s, target_dir_off = 0, 0, -1
-		lt, ls = dir_t, 3
-		visited_dir = set()
-		last_dir_t, last_dir_s = dir_t, 3
-
-		while lt != 0 and (lt, ls) not in visited_dir:
-			visited_dir.add((lt, ls))
-			last_dir_t, last_dir_s = lt, ls
-			sec_data = self.read_virtual_sector(lt, ls)
-			if not sec_data or len(sec_data) < 256:
-				break
-			for off in range(2, 256, 32):
-				if sec_data[off] == 0x00:
-					target_dir_t, target_dir_s, target_dir_off = lt, ls, off
+			while lt != 0 and (lt, ls) not in visited_dir:
+				visited_dir.add((lt, ls))
+				last_dir_t, last_dir_s = lt, ls
+				sec_data = self.read_virtual_sector(lt, ls)
+				if not sec_data or len(sec_data) < 256:
 					break
-			if target_dir_off != -1:
-				break
-			nt, ns = int(sec_data[0]), int(sec_data[1])
-			if nt == 0:
-				break
-			lt, ls = nt, ns
-
-		if target_dir_off == -1:
-			new_dir_s = -1
-			for cand_s in range(3, 40):
-				if (dir_t, cand_s) not in visited_dir and bam_mgr.check_sector_status(dir_t, cand_s):
-					new_dir_s = cand_s
+				for off in range(2, 256, 32):
+					if sec_data[off] == 0x00:
+						target_dir_t, target_dir_s, target_dir_off = lt, ls, off
+						break
+				if target_dir_off != -1:
 					break
-			if new_dir_s == -1:
-				return (False, "ERROR: Max file names reached.")
-
-			prev_dir_buf = bytearray(self.read_virtual_sector(last_dir_t, last_dir_s))
-			prev_dir_buf[0] = dir_t
-			prev_dir_buf[1] = new_dir_s
-			self.write_virtual_sector(last_dir_t, last_dir_s, bytes(prev_dir_buf))
-
-			new_dir_buf = bytearray(256)
-			new_dir_buf[0] = 0x00
-			new_dir_buf[1] = 0xFF
-			self.write_virtual_sector(dir_t, new_dir_s, bytes(new_dir_buf))
-			bam_mgr.allocate_sector(dir_t, new_dir_s)
-			target_dir_t, target_dir_s, target_dir_off = dir_t, new_dir_s, 2
-
-		# 2. Allocate data sectors outward from dir_t using 1581 1-sector interleave + full fallback
-		allocated_chain = []
-		used_set = set()
-		interleave = 1
-
-		track_order = []
-		for delta in range(1, 80):
-			if dir_t - delta >= 1 and (dir_t - delta) != 40:
-				track_order.append(dir_t - delta)
-			if dir_t + delta <= 80 and (dir_t + delta) != 40:
-				track_order.append(dir_t + delta)
-
-		cur_t_idx = 0
-		cur_s = 0
-		while len(allocated_chain) < blocks_needed and cur_t_idx < len(track_order):
-			cand_t = track_order[cur_t_idx]
-			found_on_track = False
-
-			for step in range(40):
-				test_s = (cur_s + (interleave if step == 0 else step)) % 40
-				if (cand_t, test_s) not in used_set and bam_mgr.check_sector_status(cand_t, test_s):
-					allocated_chain.append((cand_t, test_s))
-					used_set.add((cand_t, test_s))
-					cur_s = test_s
-					found_on_track = True
+				nt, ns = int(sec_data[0]), int(sec_data[1])
+				if nt == 0:
 					break
+				lt, ls = nt, ns
 
-			if not found_on_track:
-				cur_t_idx += 1
-				cur_s = 0
+			if target_dir_off == -1:
+				new_dir_s = -1
+				for cand_s in range(3, 40):
+					if (dir_t, cand_s) not in visited_dir and bam_mgr.check_sector_status(dir_t, cand_s):
+						new_dir_s = cand_s
+						break
+				if new_dir_s == -1:
+					return (False, "ERROR: Max file names reached.")
 
-		if len(allocated_chain) < blocks_needed:
-			return (False, f"ERROR: Disk full ({blocks_needed} blocks needed, {len(allocated_chain)} available).")
+				prev_dir_buf = bytearray(self.read_virtual_sector(last_dir_t, last_dir_s))
+				prev_dir_buf[0] = dir_t
+				prev_dir_buf[1] = new_dir_s
+				self.write_virtual_sector(last_dir_t, last_dir_s, bytes(prev_dir_buf))
 
-		# 3. Write chained data sectors & mark allocated in BAM
-		for idx, (blk_t, blk_s) in enumerate(allocated_chain):
-			chunk = data[idx * 254 : (idx + 1) * 254]
-			sec_buf = bytearray(256)
-			if idx < len(allocated_chain) - 1:
-				nxt_t, nxt_s = allocated_chain[idx + 1]
-				sec_buf[0] = nxt_t
-				sec_buf[1] = nxt_s
-				sec_buf[2 : 2 + len(chunk)] = chunk
-			else:
-				sec_buf[0] = 0x00
-				sec_buf[1] = len(chunk) + 1
-				sec_buf[2 : 2 + len(chunk)] = chunk
-			self.write_virtual_sector(blk_t, blk_s, bytes(sec_buf))
-			bam_mgr.allocate_sector(blk_t, blk_s)
+				new_dir_buf = bytearray(256)
+				new_dir_buf[0] = 0x00
+				new_dir_buf[1] = 0xFF
+				self.write_virtual_sector(dir_t, new_dir_s, bytes(new_dir_buf))
+				bam_mgr.allocate_sector(dir_t, new_dir_s)
+				target_dir_t, target_dir_s, target_dir_off = dir_t, new_dir_s, 2
 
-		bam_mgr.flush_bam_changes_to_media()
+			# 2. Allocate data sectors outward from dir_t using 1581 1-sector interleave + full fallback
+			allocated_chain = []
+			used_set = set()
+			interleave = 1
 
+			track_order = []
+			for delta in range(1, 80):
+				if dir_t - delta >= 1 and (dir_t - delta) != 40:
+					track_order.append(dir_t - delta)
+				if dir_t + delta <= 80 and (dir_t + delta) != 40:
+					track_order.append(dir_t + delta)
+
+			cur_t_idx = 0
+			cur_s = 0
+			while len(allocated_chain) < blocks_needed and cur_t_idx < len(track_order):
+				cand_t = track_order[cur_t_idx]
+				found_on_track = False
+
+				for step in range(40):
+					test_s = (cur_s + (interleave if step == 0 else step)) % 40
+					if (cand_t, test_s) not in used_set and bam_mgr.check_sector_status(cand_t, test_s):
+						allocated_chain.append((cand_t, test_s))
+						used_set.add((cand_t, test_s))
+						cur_s = test_s
+						found_on_track = True
+						break
+
+				if not found_on_track:
+					cur_t_idx += 1
+					cur_s = 0
+
+			if len(allocated_chain) < blocks_needed:
+				return (False, f"ERROR: Disk full ({blocks_needed} blocks needed, {len(allocated_chain)} available).")
+
+			# 3. Write chained data sectors & mark allocated in BAM
+			for idx, (blk_t, blk_s) in enumerate(allocated_chain):
+				chunk = data[idx * 254 : (idx + 1) * 254]
+				sec_buf = bytearray(256)
+				if idx < len(allocated_chain) - 1:
+					nxt_t, nxt_s = allocated_chain[idx + 1]
+					sec_buf[0] = nxt_t
+					sec_buf[1] = nxt_s
+					sec_buf[2 : 2 + len(chunk)] = chunk
+				else:
+					sec_buf[0] = 0x00
+					sec_buf[1] = len(chunk) + 1
+					sec_buf[2 : 2 + len(chunk)] = chunk
+				self.write_virtual_sector(blk_t, blk_s, bytes(sec_buf))
+				bam_mgr.allocate_sector(blk_t, blk_s)
+
+			bam_mgr.flush_bam_changes_to_media()
+		
+		finally:
+			self._defer_disk_flush = False
+			
 		# 4. Write 32-byte directory entry on dir_t
 		type_map = {"SEQ": 0x81, "PRG": 0x82, "USR": 0x83, "REL": 0x84}
 		ft_byte = type_map.get(str(file_type).upper(), 0x82)

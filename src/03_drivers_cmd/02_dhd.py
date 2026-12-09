@@ -207,19 +207,26 @@ class DHDFileSystemPlugin(BaseVFSHandler):
 		return True
 		
 	def flush_dhd_to_disk(self):
-		"""Safely serializes the entire master platter memory payload array back onto the 
-		PC hard drive, committing all sub-partition sector edits permanently in a single pass.
-		"""
-		if hasattr(self, "archive_name") and self.archive_name:
-			try:
-				with open(os.path.abspath(self.archive_name), "wb") as f_out:
-					f_out.write(bytes(self.payload))
+		"""Serializes the master CMD container payload back to a parent VFS container or physical host file."""
+		if getattr(self, "parent_vfs_handler", None):
+			if self.cascade_save_to_parent():
 				self.is_dirty = False
 				return True
-			except Exception as err:
-				# Log the save exception flag to the panel text notifications buffer if active
+			return False
+
+		if hasattr(self, "archive_name") and self.archive_name:
+			try:
+				target_path = os.path.abspath(self.archive_name)
+				tmp_path = target_path + ".tmp"
+				with open(tmp_path, "wb") as f_out:
+					f_out.write(bytes(self.payload))
+				os.replace(tmp_path, target_path)
+				self.is_dirty = False
+				return True
+			except Exception:
 				return False
 		return False
+
 	
 	def navigate_forward(self, track, sector, name):
 		"""Intercepts active [ENTER] cursor actions on partition folder rows.

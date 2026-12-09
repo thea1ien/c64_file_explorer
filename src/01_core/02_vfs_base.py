@@ -263,8 +263,14 @@ class SharedVFSController:
 				# Pass the absolute path into the handler factory registration loop cleanly!
 				driver_instance = VFSDriverRegistry.instantiate_handler(absolute_source_file_path, container_payload_bytes)
 				if driver_instance:
-					if not panel.get("is_in_container"):
-						panel["backed_host_path"] = panel["current_path"]
+					if panel.get("is_in_container") and panel.get("vfs_handler"):
+							driver_instance.parent_vfs_handler = panel["vfs_handler"]
+							driver_instance.parent_vfs_meta = sel_item.get("vfs_meta")
+							driver_instance.parent_vfs_name = sel_item.get("name", "NESTED")
+							driver_instance.parent_vfs_type = sel_item.get("type_display", "PRG")
+							driver_instance.archive_name = ""
+					else:
+							panel["backed_host_path"] = panel["current_path"]
 						
 					# RECURSIVE SAFETY PASS: If the parent archive was read-only, or this new driver requires it, lock write abilities!
 					if parent_was_read_only or getattr(driver_instance, "read_only", False):
@@ -380,6 +386,37 @@ class BaseVFSHandler:
 
 	def navigate_backward(self):
 		return False
+		
+	def cascade_save_to_parent(self):
+		"""Recursively writes modified nested container bytes back into its parent VFS container."""
+		parent_h = getattr(self, "parent_vfs_handler", None)
+		if not parent_h:
+			return False
+
+		if getattr(parent_h, "read_only", False) or not hasattr(parent_h, "write_file"):
+			return False
+
+		old_meta = getattr(self, "parent_vfs_meta", None)
+		target_name = getattr(self, "parent_vfs_name", "NESTED")
+		target_type = getattr(self, "parent_vfs_type", "PRG")
+
+		prev_defer = getattr(parent_h, "_defer_disk_flush", False)
+		parent_h._defer_disk_flush = True
+		try:
+			if old_meta and hasattr(parent_h, "delete_virtual_file_by_meta"):
+				parent_h.delete_virtual_file_by_meta(old_meta)
+		finally:
+			parent_h._defer_disk_flush = prev_defer
+
+		ok, _ = parent_h.write_file(target_name, bytes(self.payload), target_type)
+		if ok:
+			clean_upper = str(target_name).strip().upper()
+			for entry in getattr(parent_h, "file_list", []):
+				if str(entry.get("name", "")).strip().upper() == clean_upper and not entry.get("is_directory"):
+					self.parent_vfs_meta = entry.get("vfs_meta")
+					break
+			self.is_dirty = False
+		return ok
 
 
 class VFSBlockStream:

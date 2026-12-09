@@ -228,39 +228,22 @@ class G64FileSystemPlugin(BaseVFSHandler):
 
 		# === STEP 7: UPDATE LOCALIZED RAM CACHE POOLS ===
 		self.virtual_sector_cache_pool[local_cache_key] = bytes(raw_bytes)
+		if getattr(self, "_defer_disk_flush", False):
+			return True
 
 		# === STEP 8: AUTOMATED CASCADING WRITE-THROUGH BACKPLANE ===
 		master_platter_bytes = bytes(self.payload)
-		
+
 		# 1. Proactively cascade updates into your application's global master storage layers
 		for attr_target in ("file_bytes", "container_bytes", "raw_data", "master_payload"):
 			if hasattr(self, attr_target):
 				setattr(self, attr_target, bytearray(master_platter_bytes))
-				
-		# Check if this G64 instance is running inside a nested VFS container handler (like a .dnp or .d64)
-		if hasattr(self, "parent_vfs_handler") and self.parent_vfs_handler:
-			parent_handler = self.parent_vfs_handler
-			target_filename = getattr(self, "filename_on_parent", "disk_image.g64")
-			
-			# Compress the updated G64 memory buffer completely into a flat, sequential array of bytes
-			updated_payload_stream = bytes(self.payload)
-			
-			# 1. TRIGGER REPLACEMENT CHECK: Silently find and purge the old filename allocation sectors!
-			# By forcing force_replace=True, it unlinks the old blocks automatically with zero user warnings
-			dup_report = parent_handler.check_target_for_duplicate_filename(target_filename, force_replace=True)
-			
-			# 2. FILE INJECTION PASS: Allocate fresh sequential block sectors and save the new data stream
-			# Call your container's native file-saving write routine to plop the new stream into place cleanly
-			if hasattr(parent_handler, "save_virtual_file_payload"):
-				success = parent_handler.save_virtual_file_payload(target_filename, updated_payload_stream)
-				if success:
-					# Cascade dirty flags right up the stack to flush everything safely back to the master DHD!
-					parent_handler.is_dirty = True
-					if hasattr(parent_handler, "parent_dhd_handler") and parent_handler.parent_dhd_handler:
-						parent_handler.parent_dhd_handler.is_dirty = True
-						parent_handler.parent_dhd_handler.flush_dhd_to_disk()
-					return True
-				
+
+		# SCENARIO B1: Nested G64 disk image stored as a file inside a parent VFS container
+		if getattr(self, "parent_vfs_handler", None):
+			self.cascade_save_to_parent()
+			return True
+
 		# 2. Commit the final platter array permanently to your Windows workstation platter path
 		if hasattr(self, "archive_name") and self.archive_name:
 			absolute_file_path = os.path.abspath(self.archive_name)
@@ -269,8 +252,9 @@ class G64FileSystemPlugin(BaseVFSHandler):
 					f_out.write(master_platter_bytes)
 			except Exception:
 				return False
-				
+
 		return True
+
 
 	def decode_gcr_bits_to_bytes(self, bit_list):
 		"""Groups a sequence of bit integers into 5-bit GCR chunks and decodes them."""
@@ -591,108 +575,112 @@ class G64FileSystemPlugin(BaseVFSHandler):
 		if free_blocks < blocks_needed:
 			return (False, f"ERROR: Disk full ({blocks_needed} blocks needed, {free_blocks} free).")
 
-		# 1. Find or allocate a free 32-byte directory slot on Track 18
-		target_dir_t, target_dir_s, target_dir_off = 0, 0, -1
-		lt, ls = 18, 1
-		visited_dir = set()
-		last_dir_t, last_dir_s = 18, 1
+		self._defer_disk_flush = True
+		try:
+			# 1. Find or allocate a free 32-byte directory slot on Track 18
+			target_dir_t, target_dir_s, target_dir_off = 0, 0, -1
+			lt, ls = 18, 1
+			visited_dir = set()
+			last_dir_t, last_dir_s = 18, 1
 
-		while lt != 0 and (lt, ls) not in visited_dir:
-			visited_dir.add((lt, ls))
-			last_dir_t, last_dir_s = lt, ls
-			sec_data = self.read_virtual_sector(lt, ls)
-			if not sec_data or len(sec_data) < 256:
-				break
-			for off in range(2, 256, 32):
-				if sec_data[off] == 0x00:
-					target_dir_t, target_dir_s, target_dir_off = lt, ls, off
+			while lt != 0 and (lt, ls) not in visited_dir:
+				visited_dir.add((lt, ls))
+				last_dir_t, last_dir_s = lt, ls
+				sec_data = self.read_virtual_sector(lt, ls)
+				if not sec_data or len(sec_data) < 256:
 					break
-			if target_dir_off != -1:
-				break
-			nt, ns = int(sec_data[0]), int(sec_data[1])
-			if nt == 0:
-				break
-			lt, ls = nt, ns
-
-		if target_dir_off == -1:
-			new_dir_s = -1
-			for cand_s in range(1, 19):
-				if (18, cand_s) not in visited_dir and bam_mgr.check_sector_status(18, cand_s):
-					if self.get_cached_sector_bit_offset(18, cand_s) is not None:
-						new_dir_s = cand_s
+				for off in range(2, 256, 32):
+					if sec_data[off] == 0x00:
+						target_dir_t, target_dir_s, target_dir_off = lt, ls, off
 						break
-			if new_dir_s == -1:
-				return (False, "ERROR: Max file names reached.")
+				if target_dir_off != -1:
+					break
+				nt, ns = int(sec_data[0]), int(sec_data[1])
+				if nt == 0:
+					break
+				lt, ls = nt, ns
 
-			prev_dir_buf = bytearray(self.read_virtual_sector(last_dir_t, last_dir_s))
-			prev_dir_buf[0] = 18
-			prev_dir_buf[1] = new_dir_s
-			if not self.write_virtual_sector(last_dir_t, last_dir_s, bytes(prev_dir_buf)):
-				return (False, "ERROR: Failed to GCR-encode Track 18 directory link.")
+			if target_dir_off == -1:
+				new_dir_s = -1
+				for cand_s in range(1, 19):
+					if (18, cand_s) not in visited_dir and bam_mgr.check_sector_status(18, cand_s):
+						if self.get_cached_sector_bit_offset(18, cand_s) is not None:
+							new_dir_s = cand_s
+							break
+				if new_dir_s == -1:
+					return (False, "ERROR: Max file names reached.")
 
-			new_dir_buf = bytearray(256)
-			new_dir_buf[0] = 0x00
-			new_dir_buf[1] = 0xFF
-			if not self.write_virtual_sector(18, new_dir_s, bytes(new_dir_buf)):
-				return (False, f"ERROR: Track 18 Sector {new_dir_s} lacks formatted GCR block.")
-			bam_mgr.allocate_sector(18, new_dir_s)
-			target_dir_t, target_dir_s, target_dir_off = 18, new_dir_s, 2
+				prev_dir_buf = bytearray(self.read_virtual_sector(last_dir_t, last_dir_s))
+				prev_dir_buf[0] = 18
+				prev_dir_buf[1] = new_dir_s
+				if not self.write_virtual_sector(last_dir_t, last_dir_s, bytes(prev_dir_buf)):
+					return (False, "ERROR: Failed to GCR-encode Track 18 directory link.")
 
-		# 2. Allocate formatted GCR data sectors using 10-sector interleave + full fallback
-		allocated_chain = []
-		used_set = set()
-		interleave = 10
+				new_dir_buf = bytearray(256)
+				new_dir_buf[0] = 0x00
+				new_dir_buf[1] = 0xFF
+				if not self.write_virtual_sector(18, new_dir_s, bytes(new_dir_buf)):
+					return (False, f"ERROR: Track 18 Sector {new_dir_s} lacks formatted GCR block.")
+				bam_mgr.allocate_sector(18, new_dir_s)
+				target_dir_t, target_dir_s, target_dir_off = 18, new_dir_s, 2
 
-		track_order = []
-		for delta in range(1, 35):
-			if 18 - delta >= 1:
-				track_order.append(18 - delta)
-			if 18 + delta <= 35:
-				track_order.append(18 + delta)
+			# 2. Allocate formatted GCR data sectors using 10-sector interleave + full fallback
+			allocated_chain = []
+			used_set = set()
+			interleave = 10
 
-		cur_t_idx = 0
-		cur_s = 0
-		while len(allocated_chain) < blocks_needed and cur_t_idx < len(track_order):
-			cand_t = track_order[cur_t_idx]
-			max_s = ImageGeometryRegistry.get_sectors_in_track("D64", cand_t)
-			found_on_track = False
+			track_order = []
+			for delta in range(1, 35):
+				if 18 - delta >= 1:
+					track_order.append(18 - delta)
+				if 18 + delta <= 35:
+					track_order.append(18 + delta)
 
-			for step in range(max_s):
-				test_s = (cur_s + (interleave if step == 0 else step)) % max_s
-				if (cand_t, test_s) not in used_set and bam_mgr.check_sector_status(cand_t, test_s):
-					# Verify this G64 track/sector actually has a formatted GCR data block on disk
-					if self.get_cached_sector_bit_offset(cand_t, test_s) is not None:
-						allocated_chain.append((cand_t, test_s))
-						used_set.add((cand_t, test_s))
-						cur_s = test_s
-						found_on_track = True
-						break
+			cur_t_idx = 0
+			cur_s = 0
+			while len(allocated_chain) < blocks_needed and cur_t_idx < len(track_order):
+				cand_t = track_order[cur_t_idx]
+				max_s = ImageGeometryRegistry.get_sectors_in_track("D64", cand_t)
+				found_on_track = False
 
-			if not found_on_track:
-				cur_t_idx += 1
-				cur_s = 0
+				for step in range(max_s):
+					test_s = (cur_s + (interleave if step == 0 else step)) % max_s
+					if (cand_t, test_s) not in used_set and bam_mgr.check_sector_status(cand_t, test_s):
+						# Verify this G64 track/sector actually has a formatted GCR data block on disk
+						if self.get_cached_sector_bit_offset(cand_t, test_s) is not None:
+							allocated_chain.append((cand_t, test_s))
+							used_set.add((cand_t, test_s))
+							cur_s = test_s
+							found_on_track = True
+							break
 
-		if len(allocated_chain) < blocks_needed:
-			return (False, f"ERROR: Insufficient formatted GCR sectors ({blocks_needed} needed, {len(allocated_chain)} writable).")
+				if not found_on_track:
+					cur_t_idx += 1
+					cur_s = 0
 
-		# 3. GCR-encode & write chained data sectors, then update Track 18 BAM
-		for idx, (blk_t, blk_s) in enumerate(allocated_chain):
-			chunk = data[idx * 254 : (idx + 1) * 254]
-			sec_buf = bytearray(256)
-			if idx < len(allocated_chain) - 1:
-				nxt_t, nxt_s = allocated_chain[idx + 1]
-				sec_buf[0] = nxt_t
-				sec_buf[1] = nxt_s
-				sec_buf[2 : 2 + len(chunk)] = chunk
-			else:
-				sec_buf[0] = 0x00
-				sec_buf[1] = len(chunk) + 1
-				sec_buf[2 : 2 + len(chunk)] = chunk
-			if not self.write_virtual_sector(blk_t, blk_s, bytes(sec_buf)):
-				return (False, f"ERROR: GCR sector write fault at T:{blk_t} S:{blk_s}.")
-			bam_mgr.allocate_sector(blk_t, blk_s)
+			if len(allocated_chain) < blocks_needed:
+				return (False, f"ERROR: Insufficient formatted GCR sectors ({blocks_needed} needed, {len(allocated_chain)} writable).")
 
-		bam_mgr.flush_bam_changes_to_media()
+			# 3. GCR-encode & write chained data sectors, then update Track 18 BAM
+			for idx, (blk_t, blk_s) in enumerate(allocated_chain):
+				chunk = data[idx * 254 : (idx + 1) * 254]
+				sec_buf = bytearray(256)
+				if idx < len(allocated_chain) - 1:
+					nxt_t, nxt_s = allocated_chain[idx + 1]
+					sec_buf[0] = nxt_t
+					sec_buf[1] = nxt_s
+					sec_buf[2 : 2 + len(chunk)] = chunk
+				else:
+					sec_buf[0] = 0x00
+					sec_buf[1] = len(chunk) + 1
+					sec_buf[2 : 2 + len(chunk)] = chunk
+				if not self.write_virtual_sector(blk_t, blk_s, bytes(sec_buf)):
+					return (False, f"ERROR: GCR sector write fault at T:{blk_t} S:{blk_s}.")
+				bam_mgr.allocate_sector(blk_t, blk_s)
+
+			bam_mgr.flush_bam_changes_to_media()
+		finally:
+			self._defer_disk_flush = False
 
 		# 4. Write 32-byte directory entry on Track 18
 		type_map = {"SEQ": 0x81, "PRG": 0x82, "USR": 0x83, "REL": 0x84}

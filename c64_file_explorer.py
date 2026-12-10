@@ -1937,7 +1937,7 @@ class BAMManager:
 
 class ConfigurationManager:
 	"""Handles robust JSON configuration file operations with version matrix matching."""
-	VERSION = "1.9.0"  # Advanced chassis update version branch step
+	VERSION = "2.0.0"  # Nested disk image mounting, file copying, and delete option
 	FILE_NAME = "c64_file_explorer_config.json"
 	DEFAULT_CONFIG = {
 		"version": VERSION,
@@ -1945,6 +1945,7 @@ class ConfigurationManager:
 		"respect_cbm_extensions": True,
 		"default_cbm_filetype": "PRG",
 		"override_cmd_hd_max_size": False,
+		"disable_file_delete_warning": False,
 		"custom_cmd_hd_size_str": "8G"		 # FIXED: Changed from blocks integer to clean humand-readable string token!
 	}
 
@@ -2229,6 +2230,23 @@ class PygameVisualEngine:
 				pygame.display.flip()
 				pygame.event.pump()
 
+		def pg_confirm_delete(prompt_text):
+			px, py, pw, ph = char_w * 6, char_h * 10, char_w * 68, char_h * 7
+			pygame.draw.rect(screen, (136, 0, 0), (px, py, pw, ph))
+			pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
+			screen.blit(font_obj.render(" CONFIRM DELETE ", True, (255, 255, 85)), (px + char_w * 2, py + char_h))
+			screen.blit(font_obj.render(str(prompt_text)[:64], True, (255, 255, 255)), (px + char_w * 2, py + char_h * 3))
+			screen.blit(font_obj.render(" [Y] Yes	[N / ESC] No ", True, (255, 255, 85)), (px + char_w * 2, py + char_h * 5))
+			pygame.display.flip()
+			while True:
+				for ev in pygame.event.get():
+					if ev.type == pygame.QUIT:
+						return False
+					if ev.type == pygame.KEYDOWN:
+						if ev.key == pygame.K_y: return True
+						if ev.key in (pygame.K_n, pygame.K_ESCAPE): return False
+
+		last_updir_click = {"side": None, "ts": 0}
 		running_mirror = True
 		while running_mirror:
 			clock.tick(30)
@@ -2343,7 +2361,7 @@ class PygameVisualEngine:
 					if m_idx == 0 or m_idx == 4:
 						items = [" Rescan Directory ", " View Sector Editor "] if show_editor else [" Rescan Directory "]
 					elif m_idx == 1:
-						items = [" View File ", " Copy File Out ", " Delete Node "]
+						items = [" View File ", " Copy File ", " Delete "]
 					elif m_idx == 2:
 						items = [" Mount Archive ", " Run Script Macro "]
 					elif m_idx == 3:
@@ -2422,9 +2440,9 @@ class PygameVisualEngine:
 					pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE.get(1), (px, py, pw, ph))
 					pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE.get(0), (px + 2, py + 2, pw - 4, ph - 4))
 					
-					screen.blit(font_obj.render(" SYSTEM PLATFORM ARCHITECTURE ACKNOWLEDGEMENTS", True, PygameVisualEngine.C64_PALETTE.get(1)), (px + 2 * char_w, py + 1 * char_h))
-					screen.blit(font_obj.render("Designed by The Alien & The Explorer AI", True, PygameVisualEngine.C64_PALETTE.get(1)), (px + 5 * char_w, py + 3 * char_h))
-					screen.blit(font_obj.render("System Node: LV-426 BBS", True, PygameVisualEngine.C64_PALETTE.get(1)), (px + 14 * char_w, py + 5 * char_h))
+					screen.blit(font_obj.render(" C64 File Explorer ", True, PygameVisualEngine.C64_PALETTE.get(1)), (px + 2 * char_w, py + 1 * char_h))
+					screen.blit(font_obj.render("Designed by The Alien & The Explorer AI (Gemini) ", True, PygameVisualEngine.C64_PALETTE.get(1)), (px + 5 * char_w, py + 3 * char_h))
+					screen.blit(font_obj.render("https://lv426bbs.com", True, PygameVisualEngine.C64_PALETTE.get(1)), (px + 14 * char_w, py + 5 * char_h))
 					screen.blit(font_obj.render(" Press ANY KEY to return safely...", True, PygameVisualEngine.C64_PALETTE.get(1)), (px + 11 * char_w, py + 7 * char_h))
 
 
@@ -2660,10 +2678,19 @@ class PygameVisualEngine:
 								p_dict = global_tui_state[clicked_side]
 								clicked_idx = p_dict.get("top_visible_row", 0) + (row_c - 8)
 								if 0 <= clicked_idx < len(p_dict.get("file_list", [])):
-									already_sel = was_same and (p_dict.get("highlight_index") == clicked_idx)
-									p_dict["highlight_index"] = clicked_idx
-									if already_sel:
-										SharedVFSController.execute_file_activation(global_tui_state, clicked_side)
+										clicked_item = p_dict["file_list"][clicked_idx]
+										already_sel = was_same and (p_dict.get("highlight_index") == clicked_idx)
+										p_dict["highlight_index"] = clicked_idx
+										if clicked_item.get("name") == "..":
+												now_ms = pygame.time.get_ticks()
+												if last_updir_click["side"] == clicked_side and (now_ms - last_updir_click["ts"]) <= 450:
+														last_updir_click["side"] = None
+														SharedVFSController.execute_file_activation(global_tui_state, clicked_side)
+												else:
+														last_updir_click["side"] = clicked_side
+														last_updir_click["ts"] = now_ms
+										elif already_sel:
+											SharedVFSController.execute_file_activation(global_tui_state, clicked_side)
 							continue
 
 				elif event.type == pygame.MOUSEWHEEL:
@@ -3303,7 +3330,7 @@ class TUIDropDownMenu:
 			else:
 				menu_items = [" Rescan Directory "]
 		elif menu_idx == 1:
-			menu_items = [" View File ", " Copy File Out ", " Delete Node "]
+			menu_items = [" View File ", " Copy File ", " Delete "]
 		elif menu_idx == 2:
 			menu_items = [" Mount Archive ", " Run Script Macro "]
 		elif menu_idx == 3:
@@ -3344,24 +3371,20 @@ class TUIDropDownMenu:
 	@staticmethod
 	def show_settings_popup(stdscr, global_tui_state):
 		max_rows, max_cols = stdscr.getmaxyx()
-		# FIXED: Expanded height constraint from 18 to 20 to give our new informational help text ample space!
-		box_w, box_h = 68, 20
+		box_w, box_h = 68, 22
 		start_x = (max_cols - box_w) // 2
 		start_y = (max_rows - box_h) // 2
 
-		# Load current persistent profiles dynamically from v1.9.0 configuration schema
 		config = ConfigurationManager.load_application_settings()
 		curr_mode = config.get("visual_mode", "STANDARD")
 		curr_ext = config.get("respect_cbm_extensions", True)
 		curr_type = config.get("default_cbm_filetype", "PRG")
 		curr_override = config.get("override_cmd_hd_max_size", False)
-		
-		# Load our human-readable string token field definition string parameter
+		curr_disable_del_warn = config.get("disable_file_delete_warning", False)
+
 		orig_size_str = str(config.get("custom_cmd_hd_size_str", "8G")).strip().upper()
-		
-		# Store text input characters in a mutable list buffer layer to support fluid user interactions
 		size_input_buffer = list(orig_size_str)
-		active_row_idx = 0 
+		active_row_idx = 0
 
 		while True:
 			stdscr.attron(curses.color_pair(4))
@@ -3374,54 +3397,49 @@ class TUIDropDownMenu:
 				else:
 					stdscr.addstr(curr_y, start_x, "│" + " " * (box_w - 2) + "│")
 
-			# Title bar renderer layout pass
 			stdscr.addstr(start_y + 1, start_x + 4, f" GLOBAL EXPLORER CONFIGURATION INTERFACE (v{ConfigurationManager.VERSION})", curses.A_BOLD)
 			stdscr.addstr(start_y + 2, start_x + 2, "─" * (box_w - 4))
 
-			# Row 0: Visual Style Toggle
 			t0 = "[X]" if curr_mode == "PETSCII" else "[ ]"
 			r0 = f" {t0} Switch visual mode to PETSCII "
 			s0 = curses.color_pair(3) if active_row_idx == 0 else curses.color_pair(4)
 			stdscr.addstr(start_y + 4, start_x + 4, f"{r0:<{box_w - 8}}", s0)
 
-			# Row 1: Extension Verification Toggle
 			t1 = "[X]" if curr_ext else "[ ]"
 			r1 = f" {t1} Respect CBM file name extensions (.prg/.seq) "
 			s1 = curses.color_pair(3) if active_row_idx == 1 else curses.color_pair(4)
 			stdscr.addstr(start_y + 6, start_x + 4, f"{r1:<{box_w - 8}}", s1)
 
-			# Row 2: Default Format Type Selector
 			r2 = f" [ ] Default Fallback Filetype Selector: < {curr_type} > "
 			s2 = curses.color_pair(3) if active_row_idx == 2 else curses.color_pair(4)
 			stdscr.addstr(start_y + 8, start_x + 4, f"{r2:<{box_w - 8}}", s2)
 
-			# Row 3: CMD-HD Maximum Size Override Toggle
 			t3 = "[X]" if curr_override else "[ ]"
 			r3 = f" {t3} Override CMD-HD Max Size Setting "
 			s3 = curses.color_pair(3) if active_row_idx == 3 else curses.color_pair(4)
 			stdscr.addstr(start_y + 10, start_x + 4, f"{r3:<{box_w - 8}}", s3)
 
-			# Row 4: Prompts explicitly for the human-readable disk image size parameters
 			curr_buffer_str = "".join(size_input_buffer)
 			cursor_prompt = "_" if active_row_idx == 4 else " "
 			r4 = f"		↳ Target Disk Image Max Size: [ {curr_buffer_str}{cursor_prompt} ] "
 			s4 = curses.color_pair(3) if active_row_idx == 4 else curses.color_pair(4)
-			
 			if not curr_override:
-				stdscr.addstr(start_y + 11, start_x + 4, f"{r4:<{box_w - 8}}", curses.A_DIM | (curses.color_pair(3) if active_row_idx == 4 else curses.color_pair(4)))
+				stdscr.addstr(start_y + 11, start_x + 4, f"{r4:<{box_w - 8}}", curses.A_DIM | s4)
 			else:
 				stdscr.addstr(start_y + 11, start_x + 4, f"{r4:<{box_w - 8}}", s4)
 
-			# --- FIXED: ADDED INFORMATIONAL SETTINGS USER EXPLANATION LINE ---
-			# Renders an explicit help text string directly under the input row to guide user input formats!
 			help_text = "Accepts 'G' or 'GB' for gigabytes and 'MB' for megabytes."
 			stdscr.addstr(start_y + 13, start_x + 4, f"{help_text:<{box_w - 8}}", curses.color_pair(4) | curses.A_DIM)
 
-			# Bottom Toolbar Options (Shifted layout down symmetrically matching box_h = 20 constraints)
+			t5 = "[X]" if curr_disable_del_warn else "[ ]"
+			r5 = f" {t5} Disable file delete warning "
+			s5 = curses.color_pair(3) if active_row_idx == 5 else curses.color_pair(4)
+			stdscr.addstr(start_y + 15, start_x + 4, f"{r5:<{box_w - 8}}", s5)
+
 			footer_text = " [UP/DN] Move │ [ENTER/SPACE] Toggle/Edit │ [Q/ESC] Save & Exit "
 			footer_x = start_x + ((box_w - len(footer_text)) // 2)
 			stdscr.attron(curses.color_pair(4))
-			stdscr.addstr(start_y + 16, footer_x, footer_text, curses.A_REVERSE)
+			stdscr.addstr(start_y + 18, footer_x, footer_text, curses.A_REVERSE)
 			stdscr.attroff(curses.color_pair(4))
 			stdscr.refresh()
 
@@ -3435,47 +3453,43 @@ class TUIDropDownMenu:
 						start_y + 8: 2,
 						start_y + 10: 3,
 						start_y + 11: 4,
+						start_y + 15: 5,
 					}
 					if start_x <= mx < start_x + box_w and my in row_map:
 						active_row_idx = row_map[my]
-						popup_key = 10	# Synthesize Enter/Space to toggle the clicked checkbox
-					elif my == start_y + 16 or not (start_x <= mx < start_x + box_w and start_y <= my < start_y + box_h):
-						popup_key = 27	# Save & Exit
+						popup_key = 10
+					elif my == start_y + 18 or not (start_x <= mx < start_x + box_w and start_y <= my < start_y + box_h):
+						popup_key = 27
 					else:
 						continue
 				except Exception:
 					continue
 
-			if popup_key in [27, ord('q'), ord('Q')]:  # Safe commit sequence exit
+			if popup_key in [27, ord('q'), ord('Q')]:
 				global_tui_state["visual_mode"] = curr_mode
-				
-				# Sanitize and compile string tokens text maps back to raw blocks integers
+
 				raw_final_str = "".join(size_input_buffer).strip().upper()
 				if not raw_final_str:
 					raw_final_str = "8G"
-					
-				# --- HIGH-PRECISION TEXT PARSER CONVERSION SUB-ROUTINE ---
+
 				digit_chars = [c for c in raw_final_str if c.isdigit()]
 				unit_chars = [c for c in raw_final_str if not c.isdigit() and c in ['M', 'G', 'B']]
-				
+
 				try:
 					scalar_val = int("".join(digit_chars)) if digit_chars else 8
 				except ValueError:
 					scalar_val = 8
-					
-				# Determine geometry scales matching documented SCSI 512-byte parameters [1.13]
-				computed_blocks = 16777216 
+
+				computed_blocks = 16777216
 				if 'M' in unit_chars:
 					computed_blocks = (scalar_val * 1048576) // 512
 				else:
 					computed_blocks = (scalar_val * 1073741824) // 512
-					
-				# HARDWARE FLOOR BARRIER LOCKOUT: Enforce the absolute 20 MB minimum mechanical limit! [1.13]
+
 				if computed_blocks < 40960:
 					computed_blocks = 40960
 					raw_final_str = "20MB"
-					
-				# ARCHITECTURAL CEILING LIMIT LOCKOUT: Clamp to maximum 8 GB filesystem capacities [1.13]
+
 				if computed_blocks > 16777216:
 					computed_blocks = 16777216
 					raw_final_str = "8G"
@@ -3486,32 +3500,29 @@ class TUIDropDownMenu:
 					"respect_cbm_extensions": curr_ext,
 					"default_cbm_filetype": curr_type,
 					"override_cmd_hd_max_size": curr_override,
-					"custom_cmd_hd_size_str": raw_final_str,			  
-					"custom_cmd_hd_blocks_value": computed_blocks		  
+					"custom_cmd_hd_size_str": raw_final_str,
+					"custom_cmd_hd_blocks_value": computed_blocks,
+					"disable_file_delete_warning": curr_disable_del_warn,
 				}
 				ConfigurationManager.save_application_settings(saved_payload)
 				break
-				
+
 			elif popup_key in [curses.KEY_UP, ord('w'), ord('W')]:
-				active_row_idx = (active_row_idx - 1) % 5
+				active_row_idx = (active_row_idx - 1) % 6
 			elif popup_key in [curses.KEY_DOWN, ord('s'), ord('S')]:
-				active_row_idx = (active_row_idx + 1) % 5
-				
-			# FIXED: Expanded the backspace intercept gate to capture all possible terminal key-code variants simultaneously!
-			elif active_row_idx == 4 and curr_override and (popup_key in [8, 127, 263, curses.KEY_BACKSPACE] or chr(popup_key) in ['\x08', '\x7f']):
+				active_row_idx = (active_row_idx + 1) % 6
+
+			elif active_row_idx == 4 and curr_override and (popup_key in [8, 127, 263, curses.KEY_BACKSPACE] or (0 <= popup_key < 256 and chr(popup_key) in ['\x08', '\x7f'])):
 				if size_input_buffer:
 					size_input_buffer.pop()
-				
-			# EXTENDED ALPHANUMERIC CAPTURE GATEWAY: Accepts numbers AND scale indicator characters (M, G, B)
+
 			elif active_row_idx == 4 and curr_override:
-				# Map valid key code sets dynamically: 0-9 codes, case-shifted alphabetical letters
 				is_digit = (48 <= popup_key <= 57)
 				is_valid_alpha = (popup_key in [ord('m'), ord('M'), ord('g'), ord('G'), ord('b'), ord('B')])
-				
 				if (is_digit or is_valid_alpha) and len(size_input_buffer) < 8:
 					size_input_buffer.append(chr(popup_key).upper())
-				
-			elif popup_key == 10 or popup_key == 13 or popup_key == 32:
+
+			elif popup_key in (10, 13, 32):
 				if active_row_idx == 0:
 					curr_mode = "PETSCII" if curr_mode == "STANDARD" else "STANDARD"
 				elif active_row_idx == 1:
@@ -3520,6 +3531,9 @@ class TUIDropDownMenu:
 					curr_type = "SEQ" if curr_type == "PRG" else "PRG"
 				elif active_row_idx == 3:
 					curr_override = not curr_override
+				elif active_row_idx == 5:
+					curr_disable_del_warn = not curr_disable_del_warn
+
 
 	@staticmethod
 	def show_dev_mode_popup(stdscr, global_tui_state):
@@ -3618,9 +3632,9 @@ class TUIDropDownMenu:
 				stdscr.addstr(curr_y, start_x, "└" + "─" * (box_w - 2) + "┘")
 			else: 
 				stdscr.addstr(curr_y, start_x, "│" + " " * (box_w - 2) + "│")
-		stdscr.addstr(start_y + 2, start_x + 4, " SYSTEM PLATFORM ARCHITECTURE ACKNOWLEDGEMENTS", curses.A_BOLD)
-		stdscr.addstr(start_y + 4, start_x + 6, "Designed by The Alien & The Explorer AI", curses.color_pair(5) | curses.A_BOLD)
-		stdscr.addstr(start_y + 5, start_x + 18, "System Node: LV-426 BBS", curses.A_UNDERLINE)
+		stdscr.addstr(start_y + 2, start_x + 4, " C64 File Explorer ", curses.A_BOLD)
+		stdscr.addstr(start_y + 4, start_x + 6, "Designed by The Alien & The Explorer AI (Gemini) ", curses.color_pair(5) | curses.A_BOLD)
+		stdscr.addstr(start_y + 5, start_x + 18, "https://lv426bbs.com", curses.A_UNDERLINE)
 		stdscr.addstr(start_y + 8, start_x + (box_w - 30) // 2, " Press ANY KEY to return safely...", curses.A_BLINK)
 		stdscr.attroff(curses.color_pair(4))
 		stdscr.refresh()
@@ -8156,6 +8170,27 @@ def tui_show_copy_progress(stdscr, cur_num, total_num, filename):
 	stdscr.attroff(curses.color_pair(4))
 	stdscr.refresh()
 
+def tui_confirm_delete(stdscr, prompt_text):
+	max_y, max_x = stdscr.getmaxyx()
+	box_w = min(max_x - 4, max(54, len(prompt_text) + 6))
+	box_h = 7
+	sx = max(0, (max_x - box_w) // 2)
+	sy = max(0, (max_y - box_h) // 2)
+	stdscr.attron(curses.color_pair(4))
+	for r in range(box_h):
+		stdscr.addstr(sy + r, sx, "│" + " " * (box_w - 2) + "│")
+	stdscr.addstr(sy, sx, "┌" + "─" * (box_w - 2) + "┐")
+	stdscr.addstr(sy + box_h - 1, sx, "└" + "─" * (box_w - 2) + "┘")
+	stdscr.addstr(sy + 1, sx + 2, "CONFIRM DELETE", curses.A_BOLD)
+	stdscr.addstr(sy + 3, sx + 2, str(prompt_text)[:box_w - 4])
+	stdscr.addstr(sy + 5, sx + 2, " [Y] Yes	  [N / ESC] No ", curses.A_REVERSE)
+	stdscr.attroff(curses.color_pair(4))
+	stdscr.refresh()
+	while True:
+		k = stdscr.getch()
+		if k in (ord('y'), ord('Y')): return True
+		if k in (27, ord('n'), ord('N')): return False
+
 def main_orchestration_loop(stdscr):
 	"""Main baseline launch controller coordinating curses events or handing off to Pygame."""
 	curses.curs_set(0)
@@ -8777,6 +8812,8 @@ def main_orchestration_loop(stdscr):
 							key_stroke = 10
 						elif slot == 4:			# 5 Copy
 							key_stroke = curses.KEY_F0 + 5
+						elif slot == 7:			# 8 Delete
+							key_stroke = curses.KEY_F0 + 8
 						elif slot == 9:			# 10 Quit
 							key_stroke = curses.KEY_F0 + 10
 						else:
@@ -8803,11 +8840,17 @@ def main_orchestration_loop(stdscr):
 
 						clicked_idx = p_dict.get("top_visible_row", 0) + (my - start_y)
 						if 0 <= clicked_idx < files_len:
+							clicked_item = p_dict["file_list"][clicked_idx]
 							is_double = bool(bstate & getattr(curses, "BUTTON1_DOUBLE_CLICKED", 0x0008))
 							already_selected = was_same_side and (p_dict.get("highlight_index") == clicked_idx)
 							p_dict["highlight_index"] = clicked_idx
-							if is_double or already_selected:
-								key_stroke = 10	 # Mount/enter file or directory
+							if clicked_item.get("name") == "..":
+								if is_double:
+									key_stroke = 10
+								else:
+									continue
+							elif is_double or already_selected:
+								key_stroke = 10
 							else:
 								continue
 						else:
@@ -9644,14 +9687,21 @@ def main_orchestration_loop(stdscr):
 									app_state["command_buffer"] = f"LOAD FAULT: {str(err)}"
 									app_state["menu_mode"] = "PANELS"
 									continue
-							elif i_idx == 1: # "Copy File Out" selection executed
-									app_state["menu_mode"] = "PANELS"
-									FileCopyEngine.execute_copy(
-											app_state,
-											lambda fn: tui_prompt_overwrite(stdscr, fn),
-											lambda c, t, fn: tui_show_copy_progress(stdscr, c, t, fn)
-										)
-									continue
+							elif i_idx == 1: # "Copy File" selection executed
+								app_state["menu_mode"] = "PANELS"
+								FileCopyEngine.execute_copy(
+									app_state,
+									lambda fn: tui_prompt_overwrite(stdscr, fn),
+									lambda c, t, fn: tui_show_copy_progress(stdscr, c, t, fn)
+								)
+								continue
+							elif i_idx == 2: # "Delete" selection executed
+								app_state["menu_mode"] = "PANELS"
+								FileDeleteEngine.execute_delete(
+									app_state,
+									lambda msg: tui_confirm_delete(stdscr, msg)
+								)
+								continue
 
 			app_state["menu_mode"] = "PANELS"
 
@@ -9681,12 +9731,18 @@ def main_orchestration_loop(stdscr):
 				# Fallback: flag an instant video track handoff if PETSCII mode is active
 				app_state["visual_mode"] = "PETSCII"
 		elif key_stroke == (curses.KEY_F0 + 5):
-				FileCopyEngine.execute_copy(
-					app_state,
-					lambda fn: tui_prompt_overwrite(stdscr, fn),
-					lambda c, t, fn: tui_show_copy_progress(stdscr, c, t, fn)
-				)
-				continue
+			FileCopyEngine.execute_copy(
+				app_state,
+				lambda fn: tui_prompt_overwrite(stdscr, fn),
+				lambda c, t, fn: tui_show_copy_progress(stdscr, c, t, fn)
+			)
+			continue
+		elif key_stroke in (curses.KEY_F0 + 8, curses.KEY_DC):
+			FileDeleteEngine.execute_delete(
+				app_state,
+				lambda msg: tui_confirm_delete(stdscr, msg)
+			)
+			continue
 
 
 
@@ -9905,6 +9961,174 @@ class FileCopyEngine:
 		FileCopyEngine._refresh_panel_view(dst_panel)
 		app_state["command_buffer"] = last_status if len(selected_items) == 1 else f"Copied {copied_count}/{len(selected_items)} file(s). {last_status}"
 		return copied_count > 0
+
+# ----------------------------------------------------------------------------
+# MODULE: src/07_app_runtime/02_file_delete_engine.py
+# ----------------------------------------------------------------------------
+
+
+class FileDeleteEngine:
+	"""Slot-exact C64 scratch + host file/directory delete with non-empty directory warnings."""
+
+	@staticmethod
+	def _inspect_vfs_dir_non_empty(handler, item):
+		"""Returns True if a 1581 CBM sub-partition or DNP subdirectory has entries besides '..'."""
+		fmt = getattr(handler, "format_type", "")
+		meta = item.get("vfs_meta") or {}
+
+		if fmt == "D81" and meta.get("is_1581_partition"):
+			saved_t = getattr(handler, "current_dir_track", 40)
+			try:
+				handler.current_dir_track = int(meta.get("track", saved_t))
+				entries = [e for e in handler.list_directory() if e.get("name") != ".."]
+				return len(entries) > 0
+			finally:
+				handler.current_dir_track = saved_t
+				handler.list_directory()
+
+		if fmt == "DNP" or hasattr(handler, "dnp_h"):
+			inner = getattr(handler, "dnp_h", handler)
+			t, s = int(meta.get("track", 0)), int(meta.get("sector", 0))
+			if t:
+				entries = [e for e in TUIController.mine_dnp_entries(inner, t, s) if e.get("name") != ".."]
+				return len(entries) > 0
+
+		return False
+
+	@staticmethod
+	def _purge_vfs_directory_contents(handler, item):
+		"""Recursively scratches nested files/subdirs inside a 1581 CBM partition or DNP folder."""
+		fmt = getattr(handler, "format_type", "")
+		meta = item.get("vfs_meta") or {}
+
+		if fmt == "D81" and meta.get("is_1581_partition"):
+			saved_t = getattr(handler, "current_dir_track", 40)
+			try:
+				handler.current_dir_track = int(meta.get("track", saved_t))
+				children = [e for e in list(handler.list_directory()) if e.get("name") != ".."]
+				for child in children:
+					if child.get("is_directory"):
+						FileDeleteEngine._purge_vfs_directory_contents(handler, child)
+					handler.delete_virtual_file_by_meta(child.get("vfs_meta"))
+			finally:
+				handler.current_dir_track = saved_t
+				handler.list_directory()
+			return
+
+		if fmt == "DNP" or hasattr(handler, "dnp_h"):
+			inner = getattr(handler, "dnp_h", handler)
+			t, s = int(meta.get("track", 0)), int(meta.get("sector", 0))
+			if t:
+				children = [e for e in TUIController.mine_dnp_entries(inner, t, s) if e.get("name") != ".."]
+				for child in children:
+					if child.get("is_directory"):
+						FileDeleteEngine._purge_vfs_directory_contents(handler, child)
+					handler.delete_virtual_file_by_meta(child.get("vfs_meta"))
+
+	@staticmethod
+	def execute_delete(app_state, confirm_fn=None):
+		"""Deletes/scratches the highlighted entry.
+		confirm_fn(message_text) should return True for Yes, False for No.
+		"""
+		side = app_state.get("active_side", "left")
+		panel = app_state[side]
+		files = panel.get("file_list", [])
+		h_idx = panel.get("highlight_index", 0)
+
+		if not files or h_idx >= len(files):
+			app_state["command_buffer"] = "ALERT: Nothing selected to delete."
+			return False
+
+		item = files[h_idx]
+		name = item.get("name", "")
+		if name == "..":
+			app_state["command_buffer"] = "ALERT: Cannot delete parent directory marker '..'."
+			return False
+
+		cfg = ConfigurationManager.load_application_settings()
+		skip_file_prompt = bool(cfg.get("disable_file_delete_warning", False))
+		is_vfs = bool(panel.get("is_in_container") and panel.get("vfs_handler"))
+		is_dir = bool(item.get("is_directory"))
+
+		if is_vfs:
+			handler = panel["vfs_handler"]
+			if getattr(handler, "read_only", False) or panel.get("read_only_container", False):
+				app_state["command_buffer"] = "ERROR: Container is read-only."
+				return False
+			if getattr(handler, "format_type", "") in ("DHD", "D2M", "D4M"):
+				app_state["command_buffer"] = "ALERT: Partition table entries cannot be scratched here."
+				return False
+			if not hasattr(handler, "delete_virtual_file_by_meta"):
+				app_state["command_buffer"] = f"ALERT: Scratch not supported for {getattr(handler, 'format_type', 'UNKNOWN')}."
+				return False
+
+			if is_dir:
+				non_empty = FileDeleteEngine._inspect_vfs_dir_non_empty(handler, item)
+				msg = (
+					f"Warning, directory '{name}' is not empty. Deleting will lose all files inside. Are you sure?"
+					if non_empty else f"Delete directory '{name}'?"
+				)
+				if confirm_fn and not confirm_fn(msg):
+					app_state["command_buffer"] = "Delete cancelled."
+					return False
+				if non_empty:
+					FileDeleteEngine._purge_vfs_directory_contents(handler, item)
+			else:
+				if not skip_file_prompt and confirm_fn:
+					if not confirm_fn(f"Scratch '{name}' from disk image?"):
+						app_state["command_buffer"] = "Delete cancelled."
+						return False
+
+			# Uses this exact row's vfs_meta (dir_track/dir_sector/dir_offset)
+			ok = handler.delete_virtual_file_by_meta(item.get("vfs_meta"))
+			if not ok:
+				app_state["command_buffer"] = f"ERROR: Could not scratch '{name}'."
+				return False
+
+			FileCopyEngine._refresh_panel_view(panel)
+			panel["highlight_index"] = min(h_idx, max(0, len(panel["file_list"]) - 1))
+			app_state["command_buffer"] = f"Scratched '{name}'."
+			return True
+
+		# Host OS file / directory delete
+		full_path = os.path.join(panel.get("current_path", ""), name)
+		if not os.path.exists(full_path):
+			app_state["command_buffer"] = f"ERROR: '{name}' not found."
+			return False
+
+		if os.path.isdir(full_path):
+			try:
+				non_empty = len(os.listdir(full_path)) > 0
+			except OSError:
+				non_empty = True
+
+			msg = (
+				f"Warning, directory '{name}' is not empty. Deleting will lose all files inside. Are you sure?"
+				if non_empty else f"Delete directory '{name}'?"
+			)
+			if confirm_fn and not confirm_fn(msg):
+				app_state["command_buffer"] = "Delete cancelled."
+				return False
+			try:
+				shutil.rmtree(full_path) if non_empty else os.rmdir(full_path)
+			except Exception as err:
+				app_state["command_buffer"] = f"DELETE ERROR: {err}"
+				return False
+		else:
+			if not skip_file_prompt and confirm_fn:
+				if not confirm_fn(f"Delete '{name}'?"):
+					app_state["command_buffer"] = "Delete cancelled."
+					return False
+			try:
+				os.remove(full_path)
+			except Exception as err:
+				app_state["command_buffer"] = f"DELETE ERROR: {err}"
+				return False
+
+		FileCopyEngine._refresh_panel_view(panel)
+		panel["highlight_index"] = min(h_idx, max(0, len(panel["file_list"]) - 1))
+		app_state["command_buffer"] = f"Deleted '{name}'."
+		return True
 
 # ----------------------------------------------------------------------------
 # MODULE: src/07_app_runtime/99_main_entry.py

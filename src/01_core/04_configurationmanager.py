@@ -1,6 +1,6 @@
 class ConfigurationManager:
 	"""Handles robust JSON configuration file operations with version matrix matching."""
-	VERSION = "1.9.0"  # Advanced chassis update version branch step
+	VERSION = "2.0.0"  # Nested disk image mounting, file copying, and delete option
 	FILE_NAME = "c64_file_explorer_config.json"
 	DEFAULT_CONFIG = {
 		"version": VERSION,
@@ -8,6 +8,7 @@ class ConfigurationManager:
 		"respect_cbm_extensions": True,
 		"default_cbm_filetype": "PRG",
 		"override_cmd_hd_max_size": False,
+		"disable_file_delete_warning": False,
 		"custom_cmd_hd_size_str": "8G"		 # FIXED: Changed from blocks integer to clean humand-readable string token!
 	}
 

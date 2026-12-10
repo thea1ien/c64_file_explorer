@@ -70,6 +70,23 @@ class PygameVisualEngine:
 				pygame.display.flip()
 				pygame.event.pump()
 
+		def pg_confirm_delete(prompt_text):
+			px, py, pw, ph = char_w * 6, char_h * 10, char_w * 68, char_h * 7
+			pygame.draw.rect(screen, (136, 0, 0), (px, py, pw, ph))
+			pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
+			screen.blit(font_obj.render(" CONFIRM DELETE ", True, (255, 255, 85)), (px + char_w * 2, py + char_h))
+			screen.blit(font_obj.render(str(prompt_text)[:64], True, (255, 255, 255)), (px + char_w * 2, py + char_h * 3))
+			screen.blit(font_obj.render(" [Y] Yes	[N / ESC] No ", True, (255, 255, 85)), (px + char_w * 2, py + char_h * 5))
+			pygame.display.flip()
+			while True:
+				for ev in pygame.event.get():
+					if ev.type == pygame.QUIT:
+						return False
+					if ev.type == pygame.KEYDOWN:
+						if ev.key == pygame.K_y: return True
+						if ev.key in (pygame.K_n, pygame.K_ESCAPE): return False
+
+		last_updir_click = {"side": None, "ts": 0}
 		running_mirror = True
 		while running_mirror:
 			clock.tick(30)
@@ -184,7 +201,7 @@ class PygameVisualEngine:
 					if m_idx == 0 or m_idx == 4:
 						items = [" Rescan Directory ", " View Sector Editor "] if show_editor else [" Rescan Directory "]
 					elif m_idx == 1:
-						items = [" View File ", " Copy File Out ", " Delete Node "]
+						items = [" View File ", " Copy File ", " Delete "]
 					elif m_idx == 2:
 						items = [" Mount Archive ", " Run Script Macro "]
 					elif m_idx == 3:
@@ -263,9 +280,9 @@ class PygameVisualEngine:
 					pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE.get(1), (px, py, pw, ph))
 					pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE.get(0), (px + 2, py + 2, pw - 4, ph - 4))
 					
-					screen.blit(font_obj.render(" SYSTEM PLATFORM ARCHITECTURE ACKNOWLEDGEMENTS", True, PygameVisualEngine.C64_PALETTE.get(1)), (px + 2 * char_w, py + 1 * char_h))
-					screen.blit(font_obj.render("Designed by The Alien & The Explorer AI", True, PygameVisualEngine.C64_PALETTE.get(1)), (px + 5 * char_w, py + 3 * char_h))
-					screen.blit(font_obj.render("System Node: LV-426 BBS", True, PygameVisualEngine.C64_PALETTE.get(1)), (px + 14 * char_w, py + 5 * char_h))
+					screen.blit(font_obj.render(" C64 File Explorer ", True, PygameVisualEngine.C64_PALETTE.get(1)), (px + 2 * char_w, py + 1 * char_h))
+					screen.blit(font_obj.render("Designed by The Alien & The Explorer AI (Gemini) ", True, PygameVisualEngine.C64_PALETTE.get(1)), (px + 5 * char_w, py + 3 * char_h))
+					screen.blit(font_obj.render("https://lv426bbs.com", True, PygameVisualEngine.C64_PALETTE.get(1)), (px + 14 * char_w, py + 5 * char_h))
 					screen.blit(font_obj.render(" Press ANY KEY to return safely...", True, PygameVisualEngine.C64_PALETTE.get(1)), (px + 11 * char_w, py + 7 * char_h))
 
 
@@ -501,10 +518,19 @@ class PygameVisualEngine:
 								p_dict = global_tui_state[clicked_side]
 								clicked_idx = p_dict.get("top_visible_row", 0) + (row_c - 8)
 								if 0 <= clicked_idx < len(p_dict.get("file_list", [])):
-									already_sel = was_same and (p_dict.get("highlight_index") == clicked_idx)
-									p_dict["highlight_index"] = clicked_idx
-									if already_sel:
-										SharedVFSController.execute_file_activation(global_tui_state, clicked_side)
+										clicked_item = p_dict["file_list"][clicked_idx]
+										already_sel = was_same and (p_dict.get("highlight_index") == clicked_idx)
+										p_dict["highlight_index"] = clicked_idx
+										if clicked_item.get("name") == "..":
+												now_ms = pygame.time.get_ticks()
+												if last_updir_click["side"] == clicked_side and (now_ms - last_updir_click["ts"]) <= 450:
+														last_updir_click["side"] = None
+														SharedVFSController.execute_file_activation(global_tui_state, clicked_side)
+												else:
+														last_updir_click["side"] = clicked_side
+														last_updir_click["ts"] = now_ms
+										elif already_sel:
+											SharedVFSController.execute_file_activation(global_tui_state, clicked_side)
 							continue
 
 				elif event.type == pygame.MOUSEWHEEL:

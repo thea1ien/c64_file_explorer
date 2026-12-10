@@ -59,6 +59,27 @@ def tui_show_copy_progress(stdscr, cur_num, total_num, filename):
 	stdscr.attroff(curses.color_pair(4))
 	stdscr.refresh()
 
+def tui_confirm_delete(stdscr, prompt_text):
+	max_y, max_x = stdscr.getmaxyx()
+	box_w = min(max_x - 4, max(54, len(prompt_text) + 6))
+	box_h = 7
+	sx = max(0, (max_x - box_w) // 2)
+	sy = max(0, (max_y - box_h) // 2)
+	stdscr.attron(curses.color_pair(4))
+	for r in range(box_h):
+		stdscr.addstr(sy + r, sx, "│" + " " * (box_w - 2) + "│")
+	stdscr.addstr(sy, sx, "┌" + "─" * (box_w - 2) + "┐")
+	stdscr.addstr(sy + box_h - 1, sx, "└" + "─" * (box_w - 2) + "┘")
+	stdscr.addstr(sy + 1, sx + 2, "CONFIRM DELETE", curses.A_BOLD)
+	stdscr.addstr(sy + 3, sx + 2, str(prompt_text)[:box_w - 4])
+	stdscr.addstr(sy + 5, sx + 2, " [Y] Yes	  [N / ESC] No ", curses.A_REVERSE)
+	stdscr.attroff(curses.color_pair(4))
+	stdscr.refresh()
+	while True:
+		k = stdscr.getch()
+		if k in (ord('y'), ord('Y')): return True
+		if k in (27, ord('n'), ord('N')): return False
+
 def main_orchestration_loop(stdscr):
 	"""Main baseline launch controller coordinating curses events or handing off to Pygame."""
 	curses.curs_set(0)
@@ -680,6 +701,8 @@ def main_orchestration_loop(stdscr):
 							key_stroke = 10
 						elif slot == 4:			# 5 Copy
 							key_stroke = curses.KEY_F0 + 5
+						elif slot == 7:			# 8 Delete
+							key_stroke = curses.KEY_F0 + 8
 						elif slot == 9:			# 10 Quit
 							key_stroke = curses.KEY_F0 + 10
 						else:
@@ -706,11 +729,17 @@ def main_orchestration_loop(stdscr):
 
 						clicked_idx = p_dict.get("top_visible_row", 0) + (my - start_y)
 						if 0 <= clicked_idx < files_len:
+							clicked_item = p_dict["file_list"][clicked_idx]
 							is_double = bool(bstate & getattr(curses, "BUTTON1_DOUBLE_CLICKED", 0x0008))
 							already_selected = was_same_side and (p_dict.get("highlight_index") == clicked_idx)
 							p_dict["highlight_index"] = clicked_idx
-							if is_double or already_selected:
-								key_stroke = 10	 # Mount/enter file or directory
+							if clicked_item.get("name") == "..":
+								if is_double:
+									key_stroke = 10
+								else:
+									continue
+							elif is_double or already_selected:
+								key_stroke = 10
 							else:
 								continue
 						else:
@@ -1547,14 +1576,21 @@ def main_orchestration_loop(stdscr):
 									app_state["command_buffer"] = f"LOAD FAULT: {str(err)}"
 									app_state["menu_mode"] = "PANELS"
 									continue
-							elif i_idx == 1: # "Copy File Out" selection executed
-									app_state["menu_mode"] = "PANELS"
-									FileCopyEngine.execute_copy(
-											app_state,
-											lambda fn: tui_prompt_overwrite(stdscr, fn),
-											lambda c, t, fn: tui_show_copy_progress(stdscr, c, t, fn)
-										)
-									continue
+							elif i_idx == 1: # "Copy File" selection executed
+								app_state["menu_mode"] = "PANELS"
+								FileCopyEngine.execute_copy(
+									app_state,
+									lambda fn: tui_prompt_overwrite(stdscr, fn),
+									lambda c, t, fn: tui_show_copy_progress(stdscr, c, t, fn)
+								)
+								continue
+							elif i_idx == 2: # "Delete" selection executed
+								app_state["menu_mode"] = "PANELS"
+								FileDeleteEngine.execute_delete(
+									app_state,
+									lambda msg: tui_confirm_delete(stdscr, msg)
+								)
+								continue
 
 			app_state["menu_mode"] = "PANELS"
 
@@ -1584,11 +1620,17 @@ def main_orchestration_loop(stdscr):
 				# Fallback: flag an instant video track handoff if PETSCII mode is active
 				app_state["visual_mode"] = "PETSCII"
 		elif key_stroke == (curses.KEY_F0 + 5):
-				FileCopyEngine.execute_copy(
-					app_state,
-					lambda fn: tui_prompt_overwrite(stdscr, fn),
-					lambda c, t, fn: tui_show_copy_progress(stdscr, c, t, fn)
-				)
-				continue
+			FileCopyEngine.execute_copy(
+				app_state,
+				lambda fn: tui_prompt_overwrite(stdscr, fn),
+				lambda c, t, fn: tui_show_copy_progress(stdscr, c, t, fn)
+			)
+			continue
+		elif key_stroke in (curses.KEY_F0 + 8, curses.KEY_DC):
+			FileDeleteEngine.execute_delete(
+				app_state,
+				lambda msg: tui_confirm_delete(stdscr, msg)
+			)
+			continue
 
 

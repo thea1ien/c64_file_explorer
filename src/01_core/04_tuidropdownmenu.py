@@ -35,6 +35,9 @@ class TUIDropDownMenu:
 					menu_items.append(" Create 1581 Partition ")
 			else:
 				menu_items = [" Rescan Directory "]
+			if ImageCreatorEngine.is_panel_writable(true_panel):
+				menu_items.append(" Create Image ")
+
 		elif menu_idx == 1:
 			menu_items = [" View File ", " Copy File ", " Delete "]
 		elif menu_idx == 2:

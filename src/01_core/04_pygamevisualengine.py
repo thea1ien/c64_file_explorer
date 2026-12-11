@@ -86,6 +86,139 @@ class PygameVisualEngine:
 						if ev.key == pygame.K_y: return True
 						if ev.key in (pygame.K_n, pygame.K_ESCAPE): return False
 
+		def pg_create_image_wizard(target_side):
+			panel = global_tui_state[target_side]
+			fitting, free_b = ImageCreatorEngine.get_fitting_formats(panel)
+			if not fitting:
+				global_tui_state["command_buffer"] = "ALERT: Insufficient free space to create a disk image."
+				return False
+
+			fmt_idx, active_field = 0, 0
+			fname_buf, label_buf, id_buf = list("NEWDISK"), list("NEW DISK"), list("2A")
+			dnp_tracks_buf, dhd_mb_buf, dhd_res_buf = list("16"), list("20"), list("64")
+			px, py, pw, ph = char_w * 8, char_h * 6, char_w * 64, char_h * 18
+
+			while True:
+				spec = fitting[fmt_idx]
+				ext = spec["ext"]
+				max_field = 5 if ext == "DHD" else (4 if ext == "DNP" else 3)
+				active_field = min(active_field, max_field)
+
+				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
+				pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
+				screen.blit(font_obj.render(f" CREATE DISK IMAGE ({target_side.upper()} PANEL) ", True, (255, 255, 85)), (px + char_w * 2, py + char_h))
+				screen.blit(font_obj.render("-" * 60, True, (170, 255, 238)), (px + char_w * 2, py + char_h * 2))
+
+				rows = [
+					(0, f" Format	  : < {spec['label']} > "),
+					(1, f" File Name  : [ {''.join(fname_buf)} ] "),
+					(2, f" Disk Label : [ {''.join(label_buf)} ] "),
+					(3, f" Disk ID	  : [ {''.join(id_buf)} ] "),
+				]
+				if ext == "DNP":
+					max_t = min(255, max(2, free_b // 65536))
+					rows.append((4, f" Tracks	  : [ {''.join(dnp_tracks_buf)} ] (2-{max_t}, 64KB/trk) "))
+				elif ext == "DHD":
+					max_mb = min(8192, max(20, free_b // 1048576))
+					rows.append((4, f" Size (MB)  : [ {''.join(dhd_mb_buf)} ] (20-{max_mb} MB) "))
+					rows.append((5, f" Reserved	  : [ {''.join(dhd_res_buf)} ] (512B blks, 64=VICE safe) "))
+
+				for idx, (f_id, txt) in enumerate(rows):
+					ry = py + char_h * (4 + idx)
+					if active_field == f_id:
+						pygame.draw.rect(screen, (255, 255, 255), (px + char_w * 2, ry, pw - char_w * 4, char_h))
+						screen.blit(font_obj.render(txt[:60], True, (0, 0, 0)), (px + char_w * 2, ry))
+					else:
+						screen.blit(font_obj.render(txt[:60], True, (255, 255, 255)), (px + char_w * 2, ry))
+
+				if ext == "DHD" and int("".join(dhd_res_buf) or "0") < 384:
+					screen.blit(font_obj.render(" Warning: < 384 reserved blocks may fail in VICE.", True, (255, 255, 85)), (px + char_w * 2, py + char_h * 12))
+
+				screen.blit(font_obj.render(" [UP/DN] Field | [L/R] Format | [ENTER] Create | [ESC] Cancel ", True, (170, 255, 255)), (px + char_w * 2, py + char_h * 15))
+				pygame.display.flip()
+
+				for ev in pygame.event.get():
+					if ev.type == pygame.QUIT:
+						return False
+					if ev.type == pygame.KEYDOWN:
+						if ev.key == pygame.K_ESCAPE:
+							global_tui_state["command_buffer"] = "Create Image cancelled."
+							return False
+						if ev.key == pygame.K_UP:
+							active_field = (active_field - 1) % (max_field + 1)
+						elif ev.key == pygame.K_DOWN:
+							active_field = (active_field + 1) % (max_field + 1)
+						elif active_field == 0 and ev.key in (pygame.K_LEFT, pygame.K_RIGHT, pygame.K_SPACE):
+							fmt_idx = (fmt_idx + (-1 if ev.key == pygame.K_LEFT else 1)) % len(fitting)
+						elif active_field == 5 and ev.key in (pygame.K_LEFT, pygame.K_RIGHT):
+							cur_s = (int("".join(dhd_res_buf) or "384") // 128) * 128
+							cur_s = max(0, cur_s + (-128 if ev.key == pygame.K_LEFT else 128))
+							dhd_res_buf[:] = list(str(cur_s))
+						elif ev.key == pygame.K_BACKSPACE:
+							buf_map = {1: fname_buf, 2: label_buf, 3: id_buf, 4: (dnp_tracks_buf if ext == "DNP" else dhd_mb_buf), 5: dhd_res_buf}
+							if active_field in buf_map and buf_map[active_field]:
+								buf_map[active_field].pop()
+						elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+							raw_fn = "".join(fname_buf).strip() or "NEWDISK"
+							lbl = "".join(label_buf).strip() or "NEW DISK"
+							did = ("".join(id_buf).strip() or spec["dos_ver"])[:2]
+							if ext == "D64":
+								img_bytes = ImageCreatorEngine.build_d64_bytes(lbl, did)
+							elif ext == "G64":
+								img_bytes = ImageCreatorEngine.build_g64_bytes(lbl, did)
+							elif ext == "D71":
+								img_bytes = ImageCreatorEngine.build_d71_bytes(lbl, did)
+							elif ext == "D81":
+								img_bytes = ImageCreatorEngine.build_d81_bytes(lbl, did)
+							elif ext == "DNP":
+								max_t = min(255, max(2, free_b // 65536))
+								img_bytes = ImageCreatorEngine.build_dnp_bytes(lbl, did, max(2, min(max_t, int("".join(dnp_tracks_buf) or "16"))))
+							elif ext in ("D2M", "D4M"):
+								img_bytes = ImageCreatorEngine.build_cmd_container_bytes(ext, lbl)
+							else:
+								max_mb = min(8192, max(20, free_b // 1048576))
+								mb_v = max(20, min(max_mb, int("".join(dhd_mb_buf) or "20")))
+								res_v = (int("".join(dhd_res_buf) or "384") // 128) * 128
+								img_bytes = None
+
+							ext_dot = "." + ext.lower()
+							if not raw_fn.lower().endswith(ext_dot):
+								raw_fn += ext_dot
+
+							if panel.get("is_in_container") and panel.get("vfs_handler"):
+								if img_bytes is None:
+									img_bytes = ImageCreatorEngine.build_cmd_container_bytes("DHD", lbl, (mb_v * 1048576) // 512, res_v)
+								cbm_nm, _ = FileCopyEngine.sanitize_for_cbm_vfs(raw_fn, False, "PRG")
+								ok, msg = panel["vfs_handler"].write_file(cbm_nm, img_bytes, "PRG")
+								global_tui_state["command_buffer"] = msg
+							else:
+								out_path = os.path.join(panel["current_path"], raw_fn)
+								if os.path.exists(out_path) and not pg_confirm_delete(f"Overwrite existing '{raw_fn}'?"):
+									global_tui_state["command_buffer"] = "Create Image skipped."
+									return False
+								if ext == "DHD":
+									total_b = ImageCreatorEngine.write_dhd_to_file(out_path, lbl, (mb_v * 1048576) // 512, res_v)
+									global_tui_state["command_buffer"] = f"SUCCESS: Created '{raw_fn}' ({total_b} bytes)."
+								else:
+									with open(out_path, "wb") as f_out:
+										f_out.write(img_bytes)
+									global_tui_state["command_buffer"] = f"SUCCESS: Created '{raw_fn}' ({len(img_bytes)} bytes)."
+
+							FileCopyEngine._refresh_panel_view(panel)
+							return True
+						elif ev.unicode and ev.unicode.isprintable():
+							ch = ev.unicode
+							if active_field == 1 and len(fname_buf) < 24 and ch not in '\\/:*?"<>|':
+								fname_buf.append(ch)
+							elif active_field == 2 and len(label_buf) < 16:
+								label_buf.append(ch.upper())
+							elif active_field == 3 and len(id_buf) < 2:
+								id_buf.append(ch.upper())
+							elif active_field == 4 and ch.isdigit() and len(dnp_tracks_buf if ext == "DNP" else dhd_mb_buf) < 4:
+								(dnp_tracks_buf if ext == "DNP" else dhd_mb_buf).append(ch)
+							elif active_field == 5 and ch.isdigit() and len(dhd_res_buf) < 5:
+								dhd_res_buf.append(ch)
+
 		last_updir_click = {"side": None, "ts": 0}
 		running_mirror = True
 		while running_mirror:
@@ -200,6 +333,9 @@ class PygameVisualEngine:
 					
 					if m_idx == 0 or m_idx == 4:
 						items = [" Rescan Directory ", " View Sector Editor "] if show_editor else [" Rescan Directory "]
+					if ImageCreatorEngine.is_panel_writable(active_p_dict):
+						items.append(" Create Image ")
+
 					elif m_idx == 1:
 						items = [" View File ", " Copy File ", " Delete "]
 					elif m_idx == 2:
@@ -811,6 +947,11 @@ class PygameVisualEngine:
 									"buffer": bytearray(active_p_dict["vfs_handler"].read_virtual_sector(1 if is_dnp else 18, 34 if is_dnp else 0))
 								}
 								global_tui_state["menu_mode"] = "PYGAME_EDITOR"
+							elif (m_idx == 0 or m_idx == 4) and "Create Image" in items[i_idx]:
+								global_tui_state["menu_mode"] = "PANELS"
+								pg_create_image_wizard("left" if m_idx == 0 else "right")
+								continue
+
 							elif m_idx == 1 and i_idx == 0:
 								ledger = target_panel.get("file_list", [])
 								h_index = target_panel.get("highlight_index", 0)

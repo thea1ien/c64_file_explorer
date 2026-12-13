@@ -12,25 +12,30 @@ Currently the program has a dual-pane explorer setup (similar to Norton Commande
  
 	D81 - A disk image of a 1581 disk 
 
+	D2M - CMD FD-2000 series disk image
+
+	D4M - CMD FD-4000 series disk image
+	
 	DNP - CMD (Creative Micro Designs) Native Partition image. Used on various CMD devices, a flexible 
 			partition that can be as large as 16mb
 
 	DHD - CMD Hard Drive disk image
 
 
-(Currently in progress is D2M and D4M disk images, for CMD's FD floppy drive devices) 
-Please note that currently most functions are read-only still. 
+ 
 The sector/editor and BAM however are able to make changes
 
 Currently working functions:
 
-	Able to browse nested files. So you can open a DHD hard drive image, go into a DNP partition in the DHD, 
-	open a G64 image, and open files there!
-	
-	A track/sector editor for all disk images (minus DHD itself). Supports following sector links by the cursor 
+	Able to browse nested disk images, copy inside of them. As a test, I was able to have a CMD-HD .dhd image, which stacked 
+	inside of each other: .dhd > .d4m > .d2m > .d81 > .d71 > a .g64 disk image. And copied a file into the .g64 image.
+	It successfully wrote the changes into each image backwards. Why would you need this? Probably not, but it certainly
+	was an achievement to get to this point!
+		
+	A track/sector editor for all disk images. Supports following sector links by the cursor 
 	location. You can enter text or change bytes as a hex value.
 	
-	Support on DNP's include being able to go into DNP subdirectories
+	Support on DNP's/native partitions including being able to go into subdirectories
 	
 	Able to make 1581 subdirectory/partitions on 1581 disk images. This is a visual wizard that lets you see 
 	where you can start a partition, then choose the ending. You can then go inside that partition and make 
@@ -56,13 +61,10 @@ Currently working functions:
 	text/curses standard display. It's planned to have this be able to handle displaying PETSCII text files 
 	without needing to install the C64 Mono Pro.ttf font
 
-This is still a work in progress. I still need to finish getting d2m and d4m installed, verify that basic read
- and write (sector level) access is working. Then I can move onto getting file copying (copy files from an 
- image) and writing (able to save files to an image), which includes being able to save to a file that is 
- nested inside several images. A BASIC program display option An ML disassembler viewer Mouse clickable support
- as well as Home and End keys to quickly move to the top or bottom of lists Change file types Support for other
- archive formats including 4-pack zip-code, 6-pack zip-code, ARC, LBR, WRA, SDA and SFX There might be more to 
- come as I progress further along!
+ This is still a work in progress. Some other features I have planned to include: A BASIC program display option,
+ An ML disassembler viewer, as well as Home and End keys to quickly move to the top or bottom of lists,
+ Change file types, and Support for other archive formats including 4-pack zip-code, 6-pack zip-code, ARC, LBR, 
+ WRA, SDA and SFX There might be more to come as I progress further along!
 
  Screenshots:
  TUI mode: Dual-pane explorer windows (currently showing a mounted .G64 disk image on the left pane, and a 

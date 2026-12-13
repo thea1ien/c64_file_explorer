@@ -2431,6 +2431,123 @@ class PygameVisualEngine:
 							elif active_field == 5 and ch.isdigit() and len(dhd_res_buf) < 5:
 								dhd_res_buf.append(ch)
 
+		def pg_cmd_partition_wizard(target_side):
+			panel = global_tui_state[target_side]
+			handler = panel.get("vfs_handler")
+			if not CMDPartitionManager.is_cmd_pt_view(panel):
+				return False
+
+			allowed = CMDPartitionManager.get_allowed_types(handler)
+			tot_free, max_gap = CMDPartitionManager.get_free_space_summary(handler)
+			if max_gap < 2:
+				global_tui_state["command_buffer"] = "ALERT: No contiguous free CBM blocks left in partition table."
+				return False
+
+			max_nat_cbm = min(65280, (max_gap // 256) * 256)
+			t_idx, active_field = 0, 0
+			name_buf = []
+			size_buf = list(str(max(512, max_nat_cbm)))
+			err_msg = ""
+			px, py, pw, ph = char_w * 7, char_h * 7, char_w * 66, char_h * 16
+
+			while True:
+				spec = allowed[t_idx]
+				fixed_b = spec["fixed_cbm"]
+				is_nat = (spec["short"] == "NAT")
+				max_field = 1 if fixed_b is not None else 2
+				active_field = min(active_field, max_field)
+
+				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
+				pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
+				screen.blit(font_obj.render(f" CREATE CMD PARTITION ({getattr(handler, 'format_type', '')}) ", True, (255, 255, 85)), (px + char_w * 2, py + char_h))
+				screen.blit(font_obj.render(f" Free: {tot_free} CBM blks | Max Gap: {max_gap} CBM blks", True, (170, 255, 238)), (px + char_w * 2, py + char_h * 2))
+				screen.blit(font_obj.render("-" * 62, True, (170, 255, 238)), (px + char_w * 2, py + char_h * 3))
+
+				if fixed_b is not None:
+					size_disp = f"{fixed_b} CBM blocks (Fixed)"
+				elif is_nat:
+					size_disp = f"< {''.join(size_buf)} > CBM blks (512-{max_nat_cbm}, 256/trk)"
+				else:
+					size_disp = f"[ {''.join(size_buf)} ] CBM blocks (2-{max_gap})"
+
+				rows = [
+					(0, f" Type : < {spec['label']} > "),
+					(1, f" Name : [ {''.join(name_buf):<16} ] "),
+					(2, f" Size : {size_disp} "),
+				]
+
+				for idx, (f_id, txt) in enumerate(rows):
+					ry = py + char_h * (5 + idx)
+					if active_field == f_id:
+						pygame.draw.rect(screen, (255, 255, 255), (px + char_w * 2, ry, pw - char_w * 4, char_h))
+						screen.blit(font_obj.render(txt[:62], True, (0, 0, 0)), (px + char_w * 2, ry))
+					else:
+						screen.blit(font_obj.render(txt[:62], True, (255, 255, 255)), (px + char_w * 2, ry))
+
+				if err_msg:
+					screen.blit(font_obj.render(f" {err_msg[:60]}", True, (255, 119, 119)), (px + char_w * 2, py + char_h * 10))
+
+				screen.blit(font_obj.render(" [UP/DN] Field | [L/R] Adjust | [ENTER] Create | [ESC] Cancel ", True, (170, 255, 255)), (px + char_w * 2, py + char_h * 13))
+				pygame.display.flip()
+
+				for ev in pygame.event.get():
+					if ev.type == pygame.QUIT:
+						return False
+					if ev.type == pygame.KEYDOWN:
+						err_msg = ""
+						if ev.key == pygame.K_ESCAPE:
+							global_tui_state["command_buffer"] = "Create Partition cancelled."
+							return False
+						if ev.key == pygame.K_UP:
+							active_field = (active_field - 1) % (max_field + 1)
+						elif ev.key == pygame.K_DOWN:
+							active_field = (active_field + 1) % (max_field + 1)
+						elif active_field == 0 and ev.key in (pygame.K_LEFT, pygame.K_RIGHT, pygame.K_SPACE):
+							t_idx = (t_idx + (-1 if ev.key == pygame.K_LEFT else 1)) % len(allowed)
+							new_short = allowed[t_idx]["short"]
+							if new_short == "NAT":
+								size_buf = list(str(max(512, max_nat_cbm)))
+							elif allowed[t_idx]["fixed_cbm"] is None:
+								size_buf = list(str(min(256, max_gap)))
+						elif active_field == 2 and is_nat and ev.key in (pygame.K_LEFT, pygame.K_RIGHT, pygame.K_SPACE):
+							if max_nat_cbm >= 512:
+								cur_cbm = max(512, min(max_nat_cbm, (int("".join(size_buf) or str(max_nat_cbm)) // 256) * 256))
+								if ev.key == pygame.K_LEFT:
+									cur_cbm = max_nat_cbm if cur_cbm <= 512 else (cur_cbm - 256)
+								else:
+									cur_cbm = 512 if cur_cbm >= max_nat_cbm else (cur_cbm + 256)
+								size_buf = list(str(cur_cbm))
+						elif ev.key == pygame.K_BACKSPACE:
+							if active_field == 1 and name_buf:
+								name_buf.pop()
+							elif active_field == 2 and fixed_b is None and not is_nat and size_buf:
+								size_buf.pop()
+						elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+							p_name = "".join(name_buf).strip()
+							if not p_name:
+								err_msg = "ERROR: Please enter a partition name first."
+								continue
+							if is_nat and max_nat_cbm < 512:
+								err_msg = "ERROR: Needs >= 512 CBM blocks (2 tracks) for Native."
+								continue
+							req_blks = fixed_b if fixed_b is not None else int("".join(size_buf) or "0")
+							if req_blks > max_gap:
+								err_msg = f"ERROR: Needs {req_blks} CBM blks (max gap is {max_gap})."
+								continue
+							ok, msg = CMDPartitionManager.create_partition(handler, spec["short"], p_name, req_blks)
+							if not ok:
+								err_msg = msg
+								continue
+							FileCopyEngine._refresh_panel_view(panel)
+							global_tui_state["command_buffer"] = msg
+							return True
+						elif ev.unicode and ev.unicode.isprintable():
+							ch = ev.unicode
+							if active_field == 1 and len(name_buf) < 16:
+								name_buf.append(ch.upper())
+							elif active_field == 2 and fixed_b is None and not is_nat and ch.isdigit() and len(size_buf) < 8:
+								size_buf.append(ch)
+
 		last_updir_click = {"side": None, "ts": 0}
 		running_mirror = True
 		while running_mirror:
@@ -2541,12 +2658,14 @@ class PygameVisualEngine:
 					mx = menu_cols.get(m_idx, 2) * char_w
 					my = 4 * char_h
 					active_p_dict = global_tui_state.get("left") if (m_idx == 0 or m_idx == 1 or m_idx == 2 or m_idx == 3) else global_tui_state.get("right")
-					show_editor = active_p_dict.get("is_in_container", False) and not active_p_dict.get("no_sector_editor", False)
+					show_editor = active_p_dict.get("is_in_container", False) and not active_p_dict.get("no_sector_editor", False) and getattr(active_p_dict.get("vfs_handler"), "format_type", "") not in ("D2M", "D4M", "DHD")
 					
 					if m_idx == 0 or m_idx == 4:
 						items = [" Rescan Directory ", " View Sector Editor "] if show_editor else [" Rescan Directory "]
 					if ImageCreatorEngine.is_panel_writable(active_p_dict):
 						items.append(" Create Image ")
+					if CMDPartitionManager.is_cmd_pt_view(active_p_dict):
+						items.extend([" Create New Partition ", " Delete Partition ", " Partition Cleanup "])
 
 					elif m_idx == 1:
 						items = [" View File ", " Copy File ", " Delete "]
@@ -2817,7 +2936,7 @@ class PygameVisualEngine:
 							m_hdr = global_tui_state.get("active_menu_header_idx", 0)
 							menu_cols = {0: 2, 1: 12, 2: 22, 3: 35, 4: 48}
 							sx_c = menu_cols.get(m_hdr, 2)
-							if sx_c <= col_c <= sx_c + 26 and 5 <= row_c <= 10:
+							if sx_c <= col_c <= sx_c + 26 and 5 <= row_c < 5 + len(items):
 								global_tui_state["active_menu_item_idx"] = row_c - 5
 								pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN))
 							else:
@@ -3174,6 +3293,31 @@ class PygameVisualEngine:
 								global_tui_state["menu_mode"] = "PANELS"
 								pg_create_image_wizard("left" if m_idx == 0 else "right")
 								continue
+							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and any(k in items[i_idx] for k in ("Create New Partition", "Delete Partition", "Partition Cleanup")):
+								sel_txt = items[i_idx]
+								target_side = "left" if m_idx == 0 else "right"
+								t_panel = global_tui_state[target_side]
+								t_handler = t_panel.get("vfs_handler")
+								global_tui_state["menu_mode"] = "PANELS"
+								if "Create New Partition" in sel_txt:
+									pg_cmd_partition_wizard(target_side)
+								elif "Delete Partition" in sel_txt:
+									fl = t_panel.get("file_list", [])
+									hi = t_panel.get("highlight_index", 0)
+									if fl and hi < len(fl) and fl[hi].get("name") not in ("..", "SYSTEM"):
+										p_item = fl[hi]
+										if pg_confirm_delete(f"Delete partition '{p_item['name']}'?"):
+											_, msg = CMDPartitionManager.delete_partition(t_handler, p_item.get("sector", -1))
+											FileCopyEngine._refresh_panel_view(t_panel)
+											global_tui_state["command_buffer"] = msg
+									else:
+										global_tui_state["command_buffer"] = "ALERT: Highlight a user partition to delete."
+								elif "Partition Cleanup" in sel_txt:
+									if pg_confirm_delete("Compact all partitions & remove gaps?"):
+										_, msg = CMDPartitionManager.cleanup_partitions(t_handler)
+										FileCopyEngine._refresh_panel_view(t_panel)
+										global_tui_state["command_buffer"] = msg
+								continue
 
 							elif m_idx == 1 and i_idx == 0:
 								ledger = target_panel.get("file_list", [])
@@ -3518,7 +3662,8 @@ class TUIDropDownMenu:
 		handler = true_panel.get("vfs_handler")		
 		is_virtual = true_panel.get("is_in_container", False)
 		no_editor_flag = true_panel.get("no_sector_editor", False)
-		show_sector_editor = is_virtual and not no_editor_flag
+		show_sector_editor = true_panel.get("is_in_container", False) and not true_panel.get("no_sector_editor", False) and getattr(true_panel.get("vfs_handler"), "format_type", "") not in ("D2M", "D4M", "DHD")
+
 
 		menu_items = []
 		if menu_idx == 0 or menu_idx == 4:
@@ -3542,6 +3687,8 @@ class TUIDropDownMenu:
 				menu_items = [" Rescan Directory "]
 			if ImageCreatorEngine.is_panel_writable(true_panel):
 				menu_items.append(" Create Image ")
+			if CMDPartitionManager.is_cmd_pt_view(true_panel):
+				menu_items.extend([" Create New Partition ", " Delete Partition ", " Partition Cleanup "])
 
 		elif menu_idx == 1:
 			menu_items = [" View File ", " Copy File ", " Delete "]
@@ -7094,11 +7241,7 @@ class BaseCMDFloppyPlugin(BaseVFSHandler):
 			return False
 
 		# Extract the Device Identification settings safely
-		if dev_block_ptr + 256 <= total_bytes:
-			dev_address_flag = raw_bytes[dev_block_ptr + 0xE1]
-			self.disk_label_msg = f'12 "cmd {self.format_type.lower()} dev {dev_address_flag}"'
-		else:
-			self.disk_label_msg = f'12 "cmd {self.format_type.lower()} system"'
+		self.disk_label_msg = '0 "cmd fd		  " fd 1h'
 
 		# --- PHASE 3: SWEEP THE 32 CONTIGUOUS MASTER PARTITION SECTORS ---
 		p_count = 0 
@@ -7170,8 +7313,8 @@ class BaseCMDFloppyPlugin(BaseVFSHandler):
 					"type": type_str,					
 					"type_display": type_str,
 					"subtype": type_str,
-					"size": total_blocks,
-					"size_display": str(total_blocks),
+					"size": total_blocks * 2,
+					"size_display": str(total_blocks * 2),
 					"track": start_lba,
 					"sector": p_count,
 					"is_dir": False,
@@ -7183,7 +7326,7 @@ class BaseCMDFloppyPlugin(BaseVFSHandler):
 				p_count += 1
 
 		total_fd_blocks = 3200 if self.format_type == "D2M" else 6400
-		self.free_sectors_count = max(0, total_fd_blocks - total_allocated_blocks)
+		self.free_sectors_count = max(0, total_fd_blocks - total_allocated_blocks) * 2
 		return True
 
 	def navigate_forward(self, track, sector, name):
@@ -7441,7 +7584,7 @@ class DHDFileSystemPlugin(BaseVFSHandler):
 				# THE SAFE HARDWARE ENFORCEMENT: Honor the exact raw physical LBA sector boundaries from your real drive dump! [1.13]
 				total_hardware_blocks = parsed_device_blocks
 
-		self.disk_label_msg = f'12 "cmd hd dev {dev_address_flag}"'
+		self.disk_label_msg = '0 "cmd hd		  " hd 1h'
 		
 		# --- PHASE 3: SWEEP THE 32 CONTIGUOUS MASTER PARTITION SECTORS ---
 		p_count = 0 
@@ -7485,7 +7628,7 @@ class DHDFileSystemPlugin(BaseVFSHandler):
 					p_name = "".join(p_name_chars).strip()
 					
 					start_lba = (sec_bytes[off+0x15] << 16) | (sec_bytes[off+0x16] << 8) | sec_bytes[off+0x17]
-					total_blocks = (sec_bytes[off+0x1E] << 8) | sec_bytes[off+0x1F]
+					total_blocks = (sec_bytes[off+0x1D] << 16) | (sec_bytes[off+0x1E] << 8) | sec_bytes[off+0x1F]
 				
 				type_str = TYPE_LABELS.get(p_type, "FOR")
 				
@@ -7514,7 +7657,7 @@ class DHDFileSystemPlugin(BaseVFSHandler):
 				
 				self.file_list.append({
 					"name": p_name, "type": type_str, "type_display": type_str, "subtype": type_str,
-					"size": total_blocks, "size_display": str(total_blocks),
+					"size": total_blocks * 2, "size_display": str(total_blocks * 2),
 					"track": start_lba, "sector": p_count,
 					"is_dir": False, "is_directory": False, "is_virtual_container": True,		
 					"raw_meta": part_node, "vfs_meta": part_node
@@ -7543,7 +7686,7 @@ class DHDFileSystemPlugin(BaseVFSHandler):
 
 		# --- REALLOCATION CAPACITY POOL FLUSH ---
 		free_blocks_pool = max(0, total_hardware_blocks - total_allocated_blocks)
-		self.free_sectors_count = free_blocks_pool	
+		self.free_sectors_count = free_blocks_pool * 2
 		
 		return True
 		
@@ -8592,6 +8735,129 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 			FileCopyEngine._refresh_panel_view(panel)
 			return True
 
+def tui_cmd_partition_wizard(stdscr, app_state, target_side):
+	panel = app_state[target_side]
+	handler = panel.get("vfs_handler")
+	if not CMDPartitionManager.is_cmd_pt_view(panel):
+		return False
+
+	allowed = CMDPartitionManager.get_allowed_types(handler)
+	tot_free, max_gap = CMDPartitionManager.get_free_space_summary(handler)
+	if max_gap < 2:
+		app_state["command_buffer"] = "ALERT: No contiguous free CBM blocks left in partition table."
+		return False
+
+	max_nat_cbm = min(65280, (max_gap // 256) * 256)
+	t_idx, active_field = 0, 0
+	name_buf = []
+	size_buf = list(str(max(512, max_nat_cbm)))
+	err_msg = ""
+
+	max_y, max_x = stdscr.getmaxyx()
+	box_w, box_h = 66, 16
+	sx = max(0, (max_x - box_w) // 2)
+	sy = max(0, (max_y - box_h) // 2)
+
+	while True:
+		spec = allowed[t_idx]
+		fixed_b = spec["fixed_cbm"]
+		is_nat = (spec["short"] == "NAT")
+		max_field = 1 if fixed_b is not None else 2
+		active_field = min(active_field, max_field)
+
+		stdscr.attron(curses.color_pair(4))
+		for r in range(box_h):
+			if r == 0:
+				stdscr.addstr(sy + r, sx, "┌" + "─" * (box_w - 2) + "┐")
+			elif r == box_h - 1:
+				stdscr.addstr(sy + r, sx, "└" + "─" * (box_w - 2) + "┘")
+			else:
+				stdscr.addstr(sy + r, sx, "│" + " " * (box_w - 2) + "│")
+
+		stdscr.addstr(sy + 1, sx + 3, f"CREATE CMD PARTITION ({getattr(handler, 'format_type', '')})", curses.A_BOLD)
+		stdscr.addstr(sy + 2, sx + 3, f"Free: {tot_free} CBM blks | Max Gap: {max_gap} CBM blks")
+		stdscr.addstr(sy + 3, sx + 2, "─" * (box_w - 4))
+
+		if fixed_b is not None:
+			size_disp = f"{fixed_b} CBM blocks (Fixed)"
+		elif is_nat:
+			size_disp = f"< {''.join(size_buf)} > CBM blks (512-{max_nat_cbm}, 256/trk)"
+		else:
+			size_disp = f"[ {''.join(size_buf)} ] CBM blocks (2-{max_gap})"
+
+		rows = [
+			(0, f" Type : < {spec['label']} > "),
+			(1, f" Name : [ {''.join(name_buf):<16} ] "),
+			(2, f" Size : {size_disp} "),
+		]
+
+		for idx, (f_id, txt) in enumerate(rows):
+			attr = curses.color_pair(3) if active_field == f_id else curses.color_pair(4)
+			stdscr.addstr(sy + 5 + idx, sx + 3, f"{txt:<{box_w - 6}}"[:box_w - 6], attr)
+
+		if err_msg:
+			stdscr.addstr(sy + 10, sx + 3, f"{err_msg:<{box_w - 6}}"[:box_w - 6], curses.color_pair(2) | curses.A_BOLD)
+
+		footer = " [UP/DN] Field | [L/R] Adjust | [ENTER] Create | [ESC] Cancel "
+		stdscr.addstr(sy + 13, sx + max(2, (box_w - len(footer)) // 2), footer[:box_w - 4], curses.A_REVERSE)
+		stdscr.attroff(curses.color_pair(4))
+		stdscr.refresh()
+
+		k = stdscr.getch()
+		err_msg = ""
+		if k == 27:
+			app_state["command_buffer"] = "Create Partition cancelled."
+			return False
+		if k == curses.KEY_UP:
+			active_field = (active_field - 1) % (max_field + 1)
+		elif k == curses.KEY_DOWN:
+			active_field = (active_field + 1) % (max_field + 1)
+		elif active_field == 0 and k in (curses.KEY_LEFT, curses.KEY_RIGHT, 32):
+			t_idx = (t_idx + (-1 if k == curses.KEY_LEFT else 1)) % len(allowed)
+			new_short = allowed[t_idx]["short"]
+			if new_short == "NAT":
+				size_buf = list(str(max(512, max_nat_cbm)))
+			elif allowed[t_idx]["fixed_cbm"] is None:
+				size_buf = list(str(min(256, max_gap)))
+		elif active_field == 2 and is_nat and k in (curses.KEY_LEFT, curses.KEY_RIGHT, 32):
+			if max_nat_cbm >= 512:
+				cur_cbm = max(512, min(max_nat_cbm, (int("".join(size_buf) or str(max_nat_cbm)) // 256) * 256))
+				if k == curses.KEY_LEFT:
+					cur_cbm = max_nat_cbm if cur_cbm <= 512 else (cur_cbm - 256)
+				else:
+					cur_cbm = 512 if cur_cbm >= max_nat_cbm else (cur_cbm + 256)
+				size_buf = list(str(cur_cbm))
+		elif k in (8, 127, 263, curses.KEY_BACKSPACE):
+			if active_field == 1 and name_buf:
+				name_buf.pop()
+			elif active_field == 2 and fixed_b is None and not is_nat and size_buf:
+				size_buf.pop()
+		elif 32 <= k <= 126:
+			ch = chr(k)
+			if active_field == 1 and len(name_buf) < 16:
+				name_buf.append(ch.upper())
+			elif active_field == 2 and fixed_b is None and not is_nat and ch.isdigit() and len(size_buf) < 8:
+				size_buf.append(ch)
+		elif k in (10, 13):
+			p_name = "".join(name_buf).strip()
+			if not p_name:
+				err_msg = "ERROR: Please enter a partition name first."
+				continue
+			if is_nat and max_nat_cbm < 512:
+				err_msg = "ERROR: Needs >= 512 CBM blocks (2 tracks) for Native."
+				continue
+			req_blks = fixed_b if fixed_b is not None else int("".join(size_buf) or "0")
+			if req_blks > max_gap:
+				err_msg = f"ERROR: Needs {req_blks} CBM blks (max gap is {max_gap})."
+				continue
+			ok, msg = CMDPartitionManager.create_partition(handler, spec["short"], p_name, req_blks)
+			if not ok:
+				err_msg = msg
+				continue
+			FileCopyEngine._refresh_panel_view(panel)
+			app_state["command_buffer"] = msg
+			return True
+
 def main_orchestration_loop(stdscr):
 	"""Main baseline launch controller coordinating curses events or handing off to Pygame."""
 	curses.curs_set(0)
@@ -9189,7 +9455,7 @@ def main_orchestration_loop(stdscr):
 						m_hdr = app_state.get("active_menu_header_idx", 0)
 						menu_cols = {0: 2, 1: 10, 2: 18, 3: 29, 4: 40}
 						sx = menu_cols.get(m_hdr, 2)
-						if sx <= mx <= sx + 28 and 2 <= my <= 8:
+						if sx <= mx <= sx + 28 and 2 <= my <= 10:
 							app_state["active_menu_item_idx"] = my - 2
 							key_stroke = 10	 # Trigger Enter on the clicked dropdown item
 						else:
@@ -9686,7 +9952,7 @@ def main_orchestration_loop(stdscr):
 			menu_handler = live_panel_state.get("vfs_handler")
 			
 			# Evaluate current menu target panel parameters cleanly
-			show_editor = live_panel_state.get("is_in_container", False) and menu_handler is not None and not live_panel_state.get("no_sector_editor", False)
+			show_editor = live_panel_state.get("is_in_container", False) and menu_handler is not None and not live_panel_state.get("no_sector_editor", False) and getattr(menu_handler, "format_type", "") not in ("D2M", "D4M", "DHD")
 			
 			if m_idx == 0 or m_idx == 4:
 				if show_editor:
@@ -9700,6 +9966,9 @@ def main_orchestration_loop(stdscr):
 					items = [" Rescan Directory "]
 				if ImageCreatorEngine.is_panel_writable(live_panel_state):
 					items.append(" Create Image ")
+				if CMDPartitionManager.is_cmd_pt_view(live_panel_state):
+					items.extend([" Create New Partition ", " Delete Partition ", " Partition Cleanup "])
+
 
 			elif m_idx == 1:
 				items = [" View File ", " Copy File Out ", " Delete "]
@@ -9740,7 +10009,8 @@ def main_orchestration_loop(stdscr):
 					elif m_idx == 3 and i_idx == 3:
 						TUIDropDownMenu.show_credits_popup(stdscr)
 						continue
-					elif (m_idx == 0 or m_idx == 4) and i_idx == 1:	 # View Sector Editor action chosen
+					elif (m_idx == 0 or m_idx == 4) and i_idx == 1 and show_editor:
+						# View Sector Editor action chosen
 						# FIXED: Explicitly target the configuration dictionary matching the chosen menu index
 						target_side = "left" if m_idx == 0 else "right"
 						menu_panel = app_state[target_side]
@@ -9774,13 +10044,42 @@ def main_orchestration_loop(stdscr):
 						app_state["menu_mode"] = "PANELS"
 						tui_create_image_wizard(stdscr, app_state, target_side)
 						continue
+					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items):
+						sel_txt = items[i_idx]
+						target_side = "left" if m_idx == 0 else "right"
+						t_panel = app_state[target_side]
+						t_handler = t_panel.get("vfs_handler")
+						if "Create New Partition" in sel_txt:
+							app_state["menu_mode"] = "PANELS"
+							tui_cmd_partition_wizard(stdscr, app_state, target_side)
+							continue
+						elif "Delete Partition" in sel_txt:
+							app_state["menu_mode"] = "PANELS"
+							fl = t_panel.get("file_list", [])
+							hi = t_panel.get("highlight_index", 0)
+							if fl and hi < len(fl) and fl[hi].get("name") not in ("..", "SYSTEM"):
+								p_item = fl[hi]
+								if tui_confirm_delete(stdscr, f"Delete partition '{p_item['name']}'?"):
+									_, msg = CMDPartitionManager.delete_partition(t_handler, p_item.get("sector", -1))
+									FileCopyEngine._refresh_panel_view(t_panel)
+									app_state["command_buffer"] = msg
+							else:
+								app_state["command_buffer"] = "ALERT: Highlight a user partition to delete."
+							continue
+						elif "Partition Cleanup" in sel_txt:
+							app_state["menu_mode"] = "PANELS"
+							if tui_confirm_delete(stdscr, "Compact all partitions & remove gaps?"):
+								_, msg = CMDPartitionManager.cleanup_partitions(t_handler)
+								FileCopyEngine._refresh_panel_view(t_panel)
+								app_state["command_buffer"] = msg
+							continue
 
 					# =========================================================================
 					# 🎯 CONTEXT INTERCEPT: CHOSEN DROP-DOWN ACTION IS PARTITION CREATION 🎯
 					# This checks if the text string of the selected row index equals our wizard token.
 					# =========================================================================
 					# FIXED: Targets row index 3 directly, removing the undefined menu_items variable dependency!
-					if i_idx == 3:
+					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Create 1581 Partition" in items[i_idx]:
 						# FIXED: Safely resolve and bind the active target side panel before pulling the handler!
 						target_side = "left" if m_idx == 0 else "right"
 						menu_panel = app_state[target_side]
@@ -9997,7 +10296,7 @@ def main_orchestration_loop(stdscr):
 							app_state["menu_mode"] = "NORMAL"
 							continue
 				# =========================================================================
-						elif (m_idx == 0 or m_idx == 4) and i_idx == 3:	 # View GCR Stream Viewer chosen
+						elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "View GCR Stream" in items[i_idx]:
 							target_side = "left" if m_idx == 0 else "right"
 							menu_panel = app_state[target_side]
 							handler_instance = menu_panel.get("vfs_handler")
@@ -10023,7 +10322,7 @@ def main_orchestration_loop(stdscr):
 						else:
 							app_state["command_buffer"] = f"CRITICAL: Cannot open editor. The {target_side.upper()} panel has NO disk mounted."
 							continue
-					elif (m_idx == 0 or m_idx == 4) and i_idx == 2:	 # View BAM Editor action chosen
+					elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "View BAM Editor" in items[i_idx]:
 						target_side = "left" if m_idx == 0 else "right"
 						menu_panel = app_state[target_side]
 						
@@ -11007,6 +11306,316 @@ class ImageCreatorEngine:
 						pct = min(100, int(((len(prefix) + written) * 100) / total_bytes))
 						progress_cb(f"Allocating Full-Size DHD... {pct}%")
 		return len(prefix) if dynamic else total_bytes
+
+# ----------------------------------------------------------------------------
+# MODULE: src/07_app_runtime/04_cmd_partition_manager.py
+# ----------------------------------------------------------------------------
+
+
+class CMDPartitionManager:
+	"""Create, Delete, and Defrag/Cleanup partitions on .d2m, .d4m, and .dhd containers."""
+
+	FD_TYPES = [
+		{"code": 0x01, "short": "NAT", "label": "CMD Native (NAT)",	 "fixed_cbm": None},
+		{"code": 0x02, "short": "41",  "label": "1541 Emulation",	 "fixed_cbm": 684},
+		{"code": 0x03, "short": "71",  "label": "1571 Emulation",	 "fixed_cbm": 1368},
+		{"code": 0x04, "short": "81",  "label": "1581 Emulation",	 "fixed_cbm": 3200},
+	]
+
+	HD_TYPES = FD_TYPES + [
+		{"code": 0x05, "short": "C81", "label": "CP/M 1581 (C81)",	 "fixed_cbm": 3200},
+		{"code": 0x06, "short": "PRN", "label": "Printer Buffer",	 "fixed_cbm": None},
+		{"code": 0x07, "short": "FOR", "label": "Foreign Partition", "fixed_cbm": None},
+	]
+
+	@staticmethod
+	def is_cmd_pt_view(panel):
+		if not panel or not panel.get("is_in_container"):
+			return False
+		if panel.get("read_only_container", False):
+			return False
+		h = panel.get("vfs_handler")
+		if not h or getattr(h, "read_only", False):
+			return False
+		return getattr(h, "format_type", "") in ("D2M", "D4M", "DHD")
+
+	@staticmethod
+	def get_allowed_types(handler):
+		fmt = getattr(handler, "format_type", "")
+		return CMDPartitionManager.HD_TYPES if fmt == "DHD" else CMDPartitionManager.FD_TYPES
+
+	@staticmethod
+	def _get_table_geometry(handler):
+		"""Returns (pt_base_offset, max_pt_sectors, usable_lba_start, usable_lba_end)."""
+		fmt = getattr(handler, "format_type", "")
+		raw = bytes(handler.payload)
+		if fmt in ("D2M", "D4M"):
+			t81 = 0x190000 if fmt == "D2M" else 0x320000
+			max_lba = 3200 if fmt == "D2M" else 6400
+			return t81 + 0x0800, 4, 0, max_lba
+
+		# DHD: locate config_base_offset + part_table_lba_offset
+		sig_idx = raw.find(b"CMD HD")
+		cfg_base = (sig_idx - 0x1F0) if sig_idx >= 0x1F0 else 0x000400
+		pt_rel_sec = struct.unpack(">H", raw[cfg_base + 0x1E6 : cfg_base + 0x1E8])[0]
+		pt_base = (cfg_base - 0x400) + (pt_rel_sec * 256)
+		sys_start = (cfg_base - 0x400) // 512
+		sys_end = sys_start + 0x90
+		max_lba = getattr(handler, "free_sectors_count", 0) // 2
+		for p in getattr(handler, "partitions_registry", {}).values():
+			if p.get("type_flag") not in (0x00, 0xFF):
+				max_lba += int(p.get("blocks_count", 0))
+		max_lba = max(max_lba, len(raw) // 512)
+		return pt_base, 32, sys_end, max_lba
+
+	@staticmethod
+	def get_free_space_summary(handler):
+		"""Returns (total_free_blocks, largest_contiguous_gap_blocks)."""
+		pt_base, _, lba_min, lba_max = CMDPartitionManager._get_table_geometry(handler)
+		fmt = getattr(handler, "format_type", "")
+		occupied = []
+		if fmt == "DHD" and lba_min > 0:
+			occupied.append((0, lba_min))
+		for p in getattr(handler, "partitions_registry", {}).values():
+			tf = p.get("type_flag", 0)
+			if tf in (0x00, 0xFF):
+				continue
+			s = int(p.get("start_lba", 0))
+			ln = int(p.get("blocks_count", 0))
+			if ln > 0:
+				occupied.append((s, s + ln))
+		occupied.sort()
+
+		cursor = 0 if fmt == "DHD" else lba_min
+		total_free = 0
+		max_gap = 0
+		for s, e in occupied:
+			if s > cursor:
+				gap = s - cursor
+				total_free += gap
+				if gap > max_gap:
+					max_gap = gap
+			cursor = max(cursor, e)
+		if lba_max > cursor:
+			gap = lba_max - cursor
+			total_free += gap
+			if gap > max_gap:
+				max_gap = gap
+		return total_free * 2, max_gap * 2
+
+	@staticmethod
+	def _find_contiguous_lba(handler, needed_blocks):
+		"""Finds the lowest start_lba where needed_blocks fit without overlapping active partitions."""
+		_, _, lba_min, lba_max = CMDPartitionManager._get_table_geometry(handler)
+		fmt = getattr(handler, "format_type", "")
+		occupied = []
+		if fmt == "DHD" and lba_min > 0:
+			occupied.append((0, lba_min))
+		for p in getattr(handler, "partitions_registry", {}).values():
+			tf = p.get("type_flag", 0)
+			if tf in (0x00, 0xFF):
+				continue
+			s = int(p.get("start_lba", 0))
+			ln = int(p.get("blocks_count", 0))
+			if ln > 0:
+				occupied.append((s, s + ln))
+		occupied.sort()
+
+		cursor = 0 if fmt == "DHD" else lba_min
+		for s, e in occupied:
+			if s - cursor >= needed_blocks:
+				return cursor
+			cursor = max(cursor, e)
+		if lba_max - cursor >= needed_blocks:
+			return cursor
+		return -1
+	@staticmethod
+
+	def _format_partition_payload(type_short, part_name, blocks_count):
+		"""Initializes valid Commodore filesystem structures inside newly allocated partition bytes."""
+		lbl = (part_name or "NEW PART")[:16]
+		if type_short == "41":
+			return ImageCreatorEngine.build_d64_bytes(lbl, "2A")
+		if type_short == "71":
+			return ImageCreatorEngine.build_d71_bytes(lbl, "2A")
+		if type_short in ("81", "C81"):
+			return ImageCreatorEngine.build_d81_bytes(lbl, "3D")
+		if type_short == "NAT":
+			trks = max(2, min(255, int(blocks_count) // 128))
+			return ImageCreatorEngine.build_dnp_bytes(lbl, "1H", trks)
+		return b"\x00" * (int(blocks_count) * 512)
+
+	@staticmethod
+	def create_partition(handler, type_short, part_name, cbm_blocks_count):
+		"""Creates a new partition in the first free slot & contiguous LBA gap, formats it, and flushes."""
+		clean_name = str(part_name or "").strip().upper()[:16]
+		if not clean_name:
+			return False, "ERROR: Partition name cannot be empty."
+
+		cbm_blks = int(cbm_blocks_count)
+		if type_short == "NAT":
+			# Native partitions align to 256-CBM-block (64KB / 128-LBA) tracks, min 512 CBM blocks (2 tracks)
+			cbm_blks = max(512, min(65280, (cbm_blks // 256) * 256))
+			blocks = cbm_blks // 2
+		elif cbm_blks < 2:
+			return False, "ERROR: Partition size must be >= 2 CBM blocks."
+		else:
+			blocks = (cbm_blks + 1) // 2
+
+		start_lba = CMDPartitionManager._find_contiguous_lba(handler, blocks)
+		if start_lba < 0:
+			return False, f"ERROR: Not enough contiguous free blocks ({blocks * 2} CBM blocks needed)."
+
+		pt_base, max_secs, _, _ = CMDPartitionManager._get_table_geometry(handler)
+		if isinstance(handler.payload, bytes):
+			handler.payload = bytearray(handler.payload)
+
+		# Find first free slot (sec_i == 0, slot 0 is SYSTEM; all other slots with byte +2 == 0x00 are free)
+		target_off = -1
+		for sec_i in range(max_secs):
+			for slot_i in range(8):
+				if sec_i == 0 and slot_i == 0:
+					continue
+				off = pt_base + (sec_i * 256) + (slot_i * 32)
+				if off + 32 <= len(handler.payload) and handler.payload[off + 2] == 0x00:
+					target_off = off
+					break
+			if target_off != -1:
+				break
+
+		if target_off == -1:
+			return False, "ERROR: Partition table is full (no free slots)."
+
+		type_map = {t["short"]: t["code"] for t in CMDPartitionManager.HD_TYPES}
+		p_code = type_map.get(type_short, 0x01)
+
+		# Extend dynamic DHD payload if new partition extends past current physical EOF
+		end_byte = (start_lba + blocks) * 512
+		if end_byte > len(handler.payload):
+			handler.payload.extend(b"\x00" * (end_byte - len(handler.payload)))
+
+		# Format and write partition data
+		fmt_bytes = CMDPartitionManager._format_partition_payload(type_short, clean_name, blocks)
+		b_start = start_lba * 512
+		write_len = min(len(fmt_bytes), blocks * 512)
+		handler.payload[b_start : b_start + write_len] = fmt_bytes[:write_len]
+
+		# Stamp 32-byte partition table entry (keep bytes +0..+1 untouched so sector T/S links stay valid!)
+		handler.payload[target_off + 2] = p_code
+		handler.payload[target_off + 3 : target_off + 5] = b"\x00\x00"
+		handler.payload[target_off + 5 : target_off + 21] = ImageCreatorEngine._petscii_pad(clean_name, 16, 0xA0)
+		handler.payload[target_off + 21 : target_off + 24] = bytes([(start_lba >> 16) & 0xFF, (start_lba >> 8) & 0xFF, start_lba & 0xFF])
+		handler.payload[target_off + 24 : target_off + 29] = b"\x00" * 5
+		handler.payload[target_off + 29 : target_off + 32] = bytes([(blocks >> 16) & 0xFF, (blocks >> 8) & 0xFF, blocks & 0xFF])
+
+		handler.is_dirty = True
+		handler.flush_dhd_to_disk()
+		handler.mount()
+		return True, f"SUCCESS: Created {type_short} partition '{clean_name}' ({blocks * 2} CBM blocks)."
+
+	@staticmethod
+	def delete_partition(handler, part_id):
+		"""Marks partition slot p_type = 0x00 (CMD scratch) and flushes to disk."""
+		part_info = getattr(handler, "partitions_registry", {}).get(int(part_id))
+		if not part_info:
+			return False, "ERROR: Invalid partition selection."
+		if part_info.get("type_flag") == 0xFF or part_info.get("name") == "SYSTEM":
+			return False, "LOCKOUT: Cannot delete the SYSTEM partition."
+
+		pt_base, max_secs, _, _ = CMDPartitionManager._get_table_geometry(handler)
+		if isinstance(handler.payload, bytes):
+			handler.payload = bytearray(handler.payload)
+
+		target_lba = int(part_info.get("start_lba", -1))
+		target_name = part_info.get("name", "")
+		found_off = -1
+		for sec_i in range(max_secs):
+			for slot_i in range(8):
+				if sec_i == 0 and slot_i == 0:
+					continue
+				off = pt_base + (sec_i * 256) + (slot_i * 32)
+				if off + 32 > len(handler.payload):
+					continue
+				p_type = handler.payload[off + 2]
+				s_lba = (handler.payload[off + 21] << 16) | (handler.payload[off + 22] << 8) | handler.payload[off + 23]
+				if p_type != 0x00 and s_lba == target_lba:
+					found_off = off
+					break
+			if found_off != -1:
+				break
+
+		if found_off == -1:
+			return False, f"ERROR: Could not locate '{target_name}' in partition table."
+
+		handler.payload[found_off + 2] = 0x00
+		handler.is_dirty = True
+		handler.flush_dhd_to_disk()
+		handler.mount()
+		return True, f"Deleted partition '{target_name}'."
+
+	@staticmethod
+	def cleanup_partitions(handler):
+		"""Compacts active user partitions into contiguous LBA space and rewrites the partition table."""
+		pt_base, max_secs, lba_min, _ = CMDPartitionManager._get_table_geometry(handler)
+		if isinstance(handler.payload, bytes):
+			handler.payload = bytearray(handler.payload)
+
+		active_parts = []
+		for sec_i in range(max_secs):
+			for slot_i in range(8):
+				if sec_i == 0 and slot_i == 0:
+					continue
+				off = pt_base + (sec_i * 256) + (slot_i * 32)
+				if off + 32 > len(handler.payload):
+					continue
+				p_type = handler.payload[off + 2]
+				if p_type in (0x00, 0xFF):
+					continue
+				raw_entry = bytearray(handler.payload[off : off + 32])
+				s_lba = (raw_entry[21] << 16) | (raw_entry[22] << 8) | raw_entry[23]
+				blks = (raw_entry[29] << 16) | (raw_entry[30] << 8) | raw_entry[31]
+				if blks > 0:
+					active_parts.append((s_lba, blks, raw_entry))
+
+		active_parts.sort(key=lambda x: x[0])
+
+		# Pack partitions sequentially from lowest available LBA (forward order guarantees safe non-overlapping shift)
+		cursor_lba = lba_min
+		moved_count = 0
+		compacted_entries = []
+		for old_lba, blks, raw_entry in active_parts:
+			byte_len = blks * 512
+			if old_lba != cursor_lba:
+				src_b = old_lba * 512
+				dst_b = cursor_lba * 512
+				chunk = bytes(handler.payload[src_b : src_b + byte_len])
+				handler.payload[dst_b : dst_b + byte_len] = chunk
+				moved_count += 1
+			raw_entry[21] = (cursor_lba >> 16) & 0xFF
+			raw_entry[22] = (cursor_lba >> 8) & 0xFF
+			raw_entry[23] = cursor_lba & 0xFF
+			compacted_entries.append(raw_entry)
+			cursor_lba += blks
+
+		# Rewrite partition table slots cleanly while preserving sector T/S links (bytes +0..+1)
+		entry_idx = 0
+		for sec_i in range(max_secs):
+			for slot_i in range(8):
+				if sec_i == 0 and slot_i == 0:
+					continue
+				off = pt_base + (sec_i * 256) + (slot_i * 32)
+				if off + 32 > len(handler.payload):
+					continue
+				if entry_idx < len(compacted_entries):
+					handler.payload[off + 2 : off + 32] = compacted_entries[entry_idx][2:32]
+					entry_idx += 1
+				else:
+					handler.payload[off + 2 : off + 32] = b"\x00" * 30
+
+		handler.is_dirty = True
+		handler.flush_dhd_to_disk()
+		handler.mount()
+		return True, f"Partition Cleanup complete ({moved_count} partition(s) compacted)."
 
 # ----------------------------------------------------------------------------
 # MODULE: src/07_app_runtime/99_main_entry.py

@@ -264,6 +264,129 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 			FileCopyEngine._refresh_panel_view(panel)
 			return True
 
+def tui_cmd_partition_wizard(stdscr, app_state, target_side):
+	panel = app_state[target_side]
+	handler = panel.get("vfs_handler")
+	if not CMDPartitionManager.is_cmd_pt_view(panel):
+		return False
+
+	allowed = CMDPartitionManager.get_allowed_types(handler)
+	tot_free, max_gap = CMDPartitionManager.get_free_space_summary(handler)
+	if max_gap < 2:
+		app_state["command_buffer"] = "ALERT: No contiguous free CBM blocks left in partition table."
+		return False
+
+	max_nat_cbm = min(65280, (max_gap // 256) * 256)
+	t_idx, active_field = 0, 0
+	name_buf = []
+	size_buf = list(str(max(512, max_nat_cbm)))
+	err_msg = ""
+
+	max_y, max_x = stdscr.getmaxyx()
+	box_w, box_h = 66, 16
+	sx = max(0, (max_x - box_w) // 2)
+	sy = max(0, (max_y - box_h) // 2)
+
+	while True:
+		spec = allowed[t_idx]
+		fixed_b = spec["fixed_cbm"]
+		is_nat = (spec["short"] == "NAT")
+		max_field = 1 if fixed_b is not None else 2
+		active_field = min(active_field, max_field)
+
+		stdscr.attron(curses.color_pair(4))
+		for r in range(box_h):
+			if r == 0:
+				stdscr.addstr(sy + r, sx, "┌" + "─" * (box_w - 2) + "┐")
+			elif r == box_h - 1:
+				stdscr.addstr(sy + r, sx, "└" + "─" * (box_w - 2) + "┘")
+			else:
+				stdscr.addstr(sy + r, sx, "│" + " " * (box_w - 2) + "│")
+
+		stdscr.addstr(sy + 1, sx + 3, f"CREATE CMD PARTITION ({getattr(handler, 'format_type', '')})", curses.A_BOLD)
+		stdscr.addstr(sy + 2, sx + 3, f"Free: {tot_free} CBM blks | Max Gap: {max_gap} CBM blks")
+		stdscr.addstr(sy + 3, sx + 2, "─" * (box_w - 4))
+
+		if fixed_b is not None:
+			size_disp = f"{fixed_b} CBM blocks (Fixed)"
+		elif is_nat:
+			size_disp = f"< {''.join(size_buf)} > CBM blks (512-{max_nat_cbm}, 256/trk)"
+		else:
+			size_disp = f"[ {''.join(size_buf)} ] CBM blocks (2-{max_gap})"
+
+		rows = [
+			(0, f" Type : < {spec['label']} > "),
+			(1, f" Name : [ {''.join(name_buf):<16} ] "),
+			(2, f" Size : {size_disp} "),
+		]
+
+		for idx, (f_id, txt) in enumerate(rows):
+			attr = curses.color_pair(3) if active_field == f_id else curses.color_pair(4)
+			stdscr.addstr(sy + 5 + idx, sx + 3, f"{txt:<{box_w - 6}}"[:box_w - 6], attr)
+
+		if err_msg:
+			stdscr.addstr(sy + 10, sx + 3, f"{err_msg:<{box_w - 6}}"[:box_w - 6], curses.color_pair(2) | curses.A_BOLD)
+
+		footer = " [UP/DN] Field | [L/R] Adjust | [ENTER] Create | [ESC] Cancel "
+		stdscr.addstr(sy + 13, sx + max(2, (box_w - len(footer)) // 2), footer[:box_w - 4], curses.A_REVERSE)
+		stdscr.attroff(curses.color_pair(4))
+		stdscr.refresh()
+
+		k = stdscr.getch()
+		err_msg = ""
+		if k == 27:
+			app_state["command_buffer"] = "Create Partition cancelled."
+			return False
+		if k == curses.KEY_UP:
+			active_field = (active_field - 1) % (max_field + 1)
+		elif k == curses.KEY_DOWN:
+			active_field = (active_field + 1) % (max_field + 1)
+		elif active_field == 0 and k in (curses.KEY_LEFT, curses.KEY_RIGHT, 32):
+			t_idx = (t_idx + (-1 if k == curses.KEY_LEFT else 1)) % len(allowed)
+			new_short = allowed[t_idx]["short"]
+			if new_short == "NAT":
+				size_buf = list(str(max(512, max_nat_cbm)))
+			elif allowed[t_idx]["fixed_cbm"] is None:
+				size_buf = list(str(min(256, max_gap)))
+		elif active_field == 2 and is_nat and k in (curses.KEY_LEFT, curses.KEY_RIGHT, 32):
+			if max_nat_cbm >= 512:
+				cur_cbm = max(512, min(max_nat_cbm, (int("".join(size_buf) or str(max_nat_cbm)) // 256) * 256))
+				if k == curses.KEY_LEFT:
+					cur_cbm = max_nat_cbm if cur_cbm <= 512 else (cur_cbm - 256)
+				else:
+					cur_cbm = 512 if cur_cbm >= max_nat_cbm else (cur_cbm + 256)
+				size_buf = list(str(cur_cbm))
+		elif k in (8, 127, 263, curses.KEY_BACKSPACE):
+			if active_field == 1 and name_buf:
+				name_buf.pop()
+			elif active_field == 2 and fixed_b is None and not is_nat and size_buf:
+				size_buf.pop()
+		elif 32 <= k <= 126:
+			ch = chr(k)
+			if active_field == 1 and len(name_buf) < 16:
+				name_buf.append(ch.upper())
+			elif active_field == 2 and fixed_b is None and not is_nat and ch.isdigit() and len(size_buf) < 8:
+				size_buf.append(ch)
+		elif k in (10, 13):
+			p_name = "".join(name_buf).strip()
+			if not p_name:
+				err_msg = "ERROR: Please enter a partition name first."
+				continue
+			if is_nat and max_nat_cbm < 512:
+				err_msg = "ERROR: Needs >= 512 CBM blocks (2 tracks) for Native."
+				continue
+			req_blks = fixed_b if fixed_b is not None else int("".join(size_buf) or "0")
+			if req_blks > max_gap:
+				err_msg = f"ERROR: Needs {req_blks} CBM blks (max gap is {max_gap})."
+				continue
+			ok, msg = CMDPartitionManager.create_partition(handler, spec["short"], p_name, req_blks)
+			if not ok:
+				err_msg = msg
+				continue
+			FileCopyEngine._refresh_panel_view(panel)
+			app_state["command_buffer"] = msg
+			return True
+
 def main_orchestration_loop(stdscr):
 	"""Main baseline launch controller coordinating curses events or handing off to Pygame."""
 	curses.curs_set(0)
@@ -861,7 +984,7 @@ def main_orchestration_loop(stdscr):
 						m_hdr = app_state.get("active_menu_header_idx", 0)
 						menu_cols = {0: 2, 1: 10, 2: 18, 3: 29, 4: 40}
 						sx = menu_cols.get(m_hdr, 2)
-						if sx <= mx <= sx + 28 and 2 <= my <= 8:
+						if sx <= mx <= sx + 28 and 2 <= my <= 10:
 							app_state["active_menu_item_idx"] = my - 2
 							key_stroke = 10	 # Trigger Enter on the clicked dropdown item
 						else:
@@ -1358,7 +1481,7 @@ def main_orchestration_loop(stdscr):
 			menu_handler = live_panel_state.get("vfs_handler")
 			
 			# Evaluate current menu target panel parameters cleanly
-			show_editor = live_panel_state.get("is_in_container", False) and menu_handler is not None and not live_panel_state.get("no_sector_editor", False)
+			show_editor = live_panel_state.get("is_in_container", False) and menu_handler is not None and not live_panel_state.get("no_sector_editor", False) and getattr(menu_handler, "format_type", "") not in ("D2M", "D4M", "DHD")
 			
 			if m_idx == 0 or m_idx == 4:
 				if show_editor:
@@ -1372,6 +1495,9 @@ def main_orchestration_loop(stdscr):
 					items = [" Rescan Directory "]
 				if ImageCreatorEngine.is_panel_writable(live_panel_state):
 					items.append(" Create Image ")
+				if CMDPartitionManager.is_cmd_pt_view(live_panel_state):
+					items.extend([" Create New Partition ", " Delete Partition ", " Partition Cleanup "])
+
 
 			elif m_idx == 1:
 				items = [" View File ", " Copy File Out ", " Delete "]
@@ -1412,7 +1538,8 @@ def main_orchestration_loop(stdscr):
 					elif m_idx == 3 and i_idx == 3:
 						TUIDropDownMenu.show_credits_popup(stdscr)
 						continue
-					elif (m_idx == 0 or m_idx == 4) and i_idx == 1:	 # View Sector Editor action chosen
+					elif (m_idx == 0 or m_idx == 4) and i_idx == 1 and show_editor:
+						# View Sector Editor action chosen
 						# FIXED: Explicitly target the configuration dictionary matching the chosen menu index
 						target_side = "left" if m_idx == 0 else "right"
 						menu_panel = app_state[target_side]
@@ -1446,13 +1573,42 @@ def main_orchestration_loop(stdscr):
 						app_state["menu_mode"] = "PANELS"
 						tui_create_image_wizard(stdscr, app_state, target_side)
 						continue
+					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items):
+						sel_txt = items[i_idx]
+						target_side = "left" if m_idx == 0 else "right"
+						t_panel = app_state[target_side]
+						t_handler = t_panel.get("vfs_handler")
+						if "Create New Partition" in sel_txt:
+							app_state["menu_mode"] = "PANELS"
+							tui_cmd_partition_wizard(stdscr, app_state, target_side)
+							continue
+						elif "Delete Partition" in sel_txt:
+							app_state["menu_mode"] = "PANELS"
+							fl = t_panel.get("file_list", [])
+							hi = t_panel.get("highlight_index", 0)
+							if fl and hi < len(fl) and fl[hi].get("name") not in ("..", "SYSTEM"):
+								p_item = fl[hi]
+								if tui_confirm_delete(stdscr, f"Delete partition '{p_item['name']}'?"):
+									_, msg = CMDPartitionManager.delete_partition(t_handler, p_item.get("sector", -1))
+									FileCopyEngine._refresh_panel_view(t_panel)
+									app_state["command_buffer"] = msg
+							else:
+								app_state["command_buffer"] = "ALERT: Highlight a user partition to delete."
+							continue
+						elif "Partition Cleanup" in sel_txt:
+							app_state["menu_mode"] = "PANELS"
+							if tui_confirm_delete(stdscr, "Compact all partitions & remove gaps?"):
+								_, msg = CMDPartitionManager.cleanup_partitions(t_handler)
+								FileCopyEngine._refresh_panel_view(t_panel)
+								app_state["command_buffer"] = msg
+							continue
 
 					# =========================================================================
 					# 🎯 CONTEXT INTERCEPT: CHOSEN DROP-DOWN ACTION IS PARTITION CREATION 🎯
 					# This checks if the text string of the selected row index equals our wizard token.
 					# =========================================================================
 					# FIXED: Targets row index 3 directly, removing the undefined menu_items variable dependency!
-					if i_idx == 3:
+					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Create 1581 Partition" in items[i_idx]:
 						# FIXED: Safely resolve and bind the active target side panel before pulling the handler!
 						target_side = "left" if m_idx == 0 else "right"
 						menu_panel = app_state[target_side]
@@ -1669,7 +1825,7 @@ def main_orchestration_loop(stdscr):
 							app_state["menu_mode"] = "NORMAL"
 							continue
 				# =========================================================================
-						elif (m_idx == 0 or m_idx == 4) and i_idx == 3:	 # View GCR Stream Viewer chosen
+						elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "View GCR Stream" in items[i_idx]:
 							target_side = "left" if m_idx == 0 else "right"
 							menu_panel = app_state[target_side]
 							handler_instance = menu_panel.get("vfs_handler")
@@ -1695,7 +1851,7 @@ def main_orchestration_loop(stdscr):
 						else:
 							app_state["command_buffer"] = f"CRITICAL: Cannot open editor. The {target_side.upper()} panel has NO disk mounted."
 							continue
-					elif (m_idx == 0 or m_idx == 4) and i_idx == 2:	 # View BAM Editor action chosen
+					elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "View BAM Editor" in items[i_idx]:
 						target_side = "left" if m_idx == 0 else "right"
 						menu_panel = app_state[target_side]
 						

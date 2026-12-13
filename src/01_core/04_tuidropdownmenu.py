@@ -13,7 +13,8 @@ class TUIDropDownMenu:
 		handler = true_panel.get("vfs_handler")		
 		is_virtual = true_panel.get("is_in_container", False)
 		no_editor_flag = true_panel.get("no_sector_editor", False)
-		show_sector_editor = is_virtual and not no_editor_flag
+		show_sector_editor = true_panel.get("is_in_container", False) and not true_panel.get("no_sector_editor", False) and getattr(true_panel.get("vfs_handler"), "format_type", "") not in ("D2M", "D4M", "DHD")
+
 
 		menu_items = []
 		if menu_idx == 0 or menu_idx == 4:
@@ -37,6 +38,8 @@ class TUIDropDownMenu:
 				menu_items = [" Rescan Directory "]
 			if ImageCreatorEngine.is_panel_writable(true_panel):
 				menu_items.append(" Create Image ")
+			if CMDPartitionManager.is_cmd_pt_view(true_panel):
+				menu_items.extend([" Create New Partition ", " Delete Partition ", " Partition Cleanup "])
 
 		elif menu_idx == 1:
 			menu_items = [" View File ", " Copy File ", " Delete "]

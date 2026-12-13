@@ -49,11 +49,7 @@ class BaseCMDFloppyPlugin(BaseVFSHandler):
 			return False
 
 		# Extract the Device Identification settings safely
-		if dev_block_ptr + 256 <= total_bytes:
-			dev_address_flag = raw_bytes[dev_block_ptr + 0xE1]
-			self.disk_label_msg = f'12 "cmd {self.format_type.lower()} dev {dev_address_flag}"'
-		else:
-			self.disk_label_msg = f'12 "cmd {self.format_type.lower()} system"'
+		self.disk_label_msg = '0 "cmd fd		  " fd 1h'
 
 		# --- PHASE 3: SWEEP THE 32 CONTIGUOUS MASTER PARTITION SECTORS ---
 		p_count = 0 
@@ -125,8 +121,8 @@ class BaseCMDFloppyPlugin(BaseVFSHandler):
 					"type": type_str,					
 					"type_display": type_str,
 					"subtype": type_str,
-					"size": total_blocks,
-					"size_display": str(total_blocks),
+					"size": total_blocks * 2,
+					"size_display": str(total_blocks * 2),
 					"track": start_lba,
 					"sector": p_count,
 					"is_dir": False,
@@ -138,7 +134,7 @@ class BaseCMDFloppyPlugin(BaseVFSHandler):
 				p_count += 1
 
 		total_fd_blocks = 3200 if self.format_type == "D2M" else 6400
-		self.free_sectors_count = max(0, total_fd_blocks - total_allocated_blocks)
+		self.free_sectors_count = max(0, total_fd_blocks - total_allocated_blocks) * 2
 		return True
 
 	def navigate_forward(self, track, sector, name):

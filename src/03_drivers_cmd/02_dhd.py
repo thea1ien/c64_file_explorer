@@ -101,7 +101,7 @@ class DHDFileSystemPlugin(BaseVFSHandler):
 				# THE SAFE HARDWARE ENFORCEMENT: Honor the exact raw physical LBA sector boundaries from your real drive dump! [1.13]
 				total_hardware_blocks = parsed_device_blocks
 
-		self.disk_label_msg = f'12 "cmd hd dev {dev_address_flag}"'
+		self.disk_label_msg = '0 "cmd hd		  " hd 1h'
 		
 		# --- PHASE 3: SWEEP THE 32 CONTIGUOUS MASTER PARTITION SECTORS ---
 		p_count = 0 
@@ -145,7 +145,7 @@ class DHDFileSystemPlugin(BaseVFSHandler):
 					p_name = "".join(p_name_chars).strip()
 					
 					start_lba = (sec_bytes[off+0x15] << 16) | (sec_bytes[off+0x16] << 8) | sec_bytes[off+0x17]
-					total_blocks = (sec_bytes[off+0x1E] << 8) | sec_bytes[off+0x1F]
+					total_blocks = (sec_bytes[off+0x1D] << 16) | (sec_bytes[off+0x1E] << 8) | sec_bytes[off+0x1F]
 				
 				type_str = TYPE_LABELS.get(p_type, "FOR")
 				
@@ -174,7 +174,7 @@ class DHDFileSystemPlugin(BaseVFSHandler):
 				
 				self.file_list.append({
 					"name": p_name, "type": type_str, "type_display": type_str, "subtype": type_str,
-					"size": total_blocks, "size_display": str(total_blocks),
+					"size": total_blocks * 2, "size_display": str(total_blocks * 2),
 					"track": start_lba, "sector": p_count,
 					"is_dir": False, "is_directory": False, "is_virtual_container": True,		
 					"raw_meta": part_node, "vfs_meta": part_node
@@ -203,7 +203,7 @@ class DHDFileSystemPlugin(BaseVFSHandler):
 
 		# --- REALLOCATION CAPACITY POOL FLUSH ---
 		free_blocks_pool = max(0, total_hardware_blocks - total_allocated_blocks)
-		self.free_sectors_count = free_blocks_pool	
+		self.free_sectors_count = free_blocks_pool * 2
 		
 		return True
 		

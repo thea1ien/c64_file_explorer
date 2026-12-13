@@ -245,6 +245,123 @@ class PygameVisualEngine:
 							elif active_field == 5 and ch.isdigit() and len(dhd_res_buf) < 5:
 								dhd_res_buf.append(ch)
 
+		def pg_cmd_partition_wizard(target_side):
+			panel = global_tui_state[target_side]
+			handler = panel.get("vfs_handler")
+			if not CMDPartitionManager.is_cmd_pt_view(panel):
+				return False
+
+			allowed = CMDPartitionManager.get_allowed_types(handler)
+			tot_free, max_gap = CMDPartitionManager.get_free_space_summary(handler)
+			if max_gap < 2:
+				global_tui_state["command_buffer"] = "ALERT: No contiguous free CBM blocks left in partition table."
+				return False
+
+			max_nat_cbm = min(65280, (max_gap // 256) * 256)
+			t_idx, active_field = 0, 0
+			name_buf = []
+			size_buf = list(str(max(512, max_nat_cbm)))
+			err_msg = ""
+			px, py, pw, ph = char_w * 7, char_h * 7, char_w * 66, char_h * 16
+
+			while True:
+				spec = allowed[t_idx]
+				fixed_b = spec["fixed_cbm"]
+				is_nat = (spec["short"] == "NAT")
+				max_field = 1 if fixed_b is not None else 2
+				active_field = min(active_field, max_field)
+
+				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
+				pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
+				screen.blit(font_obj.render(f" CREATE CMD PARTITION ({getattr(handler, 'format_type', '')}) ", True, (255, 255, 85)), (px + char_w * 2, py + char_h))
+				screen.blit(font_obj.render(f" Free: {tot_free} CBM blks | Max Gap: {max_gap} CBM blks", True, (170, 255, 238)), (px + char_w * 2, py + char_h * 2))
+				screen.blit(font_obj.render("-" * 62, True, (170, 255, 238)), (px + char_w * 2, py + char_h * 3))
+
+				if fixed_b is not None:
+					size_disp = f"{fixed_b} CBM blocks (Fixed)"
+				elif is_nat:
+					size_disp = f"< {''.join(size_buf)} > CBM blks (512-{max_nat_cbm}, 256/trk)"
+				else:
+					size_disp = f"[ {''.join(size_buf)} ] CBM blocks (2-{max_gap})"
+
+				rows = [
+					(0, f" Type : < {spec['label']} > "),
+					(1, f" Name : [ {''.join(name_buf):<16} ] "),
+					(2, f" Size : {size_disp} "),
+				]
+
+				for idx, (f_id, txt) in enumerate(rows):
+					ry = py + char_h * (5 + idx)
+					if active_field == f_id:
+						pygame.draw.rect(screen, (255, 255, 255), (px + char_w * 2, ry, pw - char_w * 4, char_h))
+						screen.blit(font_obj.render(txt[:62], True, (0, 0, 0)), (px + char_w * 2, ry))
+					else:
+						screen.blit(font_obj.render(txt[:62], True, (255, 255, 255)), (px + char_w * 2, ry))
+
+				if err_msg:
+					screen.blit(font_obj.render(f" {err_msg[:60]}", True, (255, 119, 119)), (px + char_w * 2, py + char_h * 10))
+
+				screen.blit(font_obj.render(" [UP/DN] Field | [L/R] Adjust | [ENTER] Create | [ESC] Cancel ", True, (170, 255, 255)), (px + char_w * 2, py + char_h * 13))
+				pygame.display.flip()
+
+				for ev in pygame.event.get():
+					if ev.type == pygame.QUIT:
+						return False
+					if ev.type == pygame.KEYDOWN:
+						err_msg = ""
+						if ev.key == pygame.K_ESCAPE:
+							global_tui_state["command_buffer"] = "Create Partition cancelled."
+							return False
+						if ev.key == pygame.K_UP:
+							active_field = (active_field - 1) % (max_field + 1)
+						elif ev.key == pygame.K_DOWN:
+							active_field = (active_field + 1) % (max_field + 1)
+						elif active_field == 0 and ev.key in (pygame.K_LEFT, pygame.K_RIGHT, pygame.K_SPACE):
+							t_idx = (t_idx + (-1 if ev.key == pygame.K_LEFT else 1)) % len(allowed)
+							new_short = allowed[t_idx]["short"]
+							if new_short == "NAT":
+								size_buf = list(str(max(512, max_nat_cbm)))
+							elif allowed[t_idx]["fixed_cbm"] is None:
+								size_buf = list(str(min(256, max_gap)))
+						elif active_field == 2 and is_nat and ev.key in (pygame.K_LEFT, pygame.K_RIGHT, pygame.K_SPACE):
+							if max_nat_cbm >= 512:
+								cur_cbm = max(512, min(max_nat_cbm, (int("".join(size_buf) or str(max_nat_cbm)) // 256) * 256))
+								if ev.key == pygame.K_LEFT:
+									cur_cbm = max_nat_cbm if cur_cbm <= 512 else (cur_cbm - 256)
+								else:
+									cur_cbm = 512 if cur_cbm >= max_nat_cbm else (cur_cbm + 256)
+								size_buf = list(str(cur_cbm))
+						elif ev.key == pygame.K_BACKSPACE:
+							if active_field == 1 and name_buf:
+								name_buf.pop()
+							elif active_field == 2 and fixed_b is None and not is_nat and size_buf:
+								size_buf.pop()
+						elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+							p_name = "".join(name_buf).strip()
+							if not p_name:
+								err_msg = "ERROR: Please enter a partition name first."
+								continue
+							if is_nat and max_nat_cbm < 512:
+								err_msg = "ERROR: Needs >= 512 CBM blocks (2 tracks) for Native."
+								continue
+							req_blks = fixed_b if fixed_b is not None else int("".join(size_buf) or "0")
+							if req_blks > max_gap:
+								err_msg = f"ERROR: Needs {req_blks} CBM blks (max gap is {max_gap})."
+								continue
+							ok, msg = CMDPartitionManager.create_partition(handler, spec["short"], p_name, req_blks)
+							if not ok:
+								err_msg = msg
+								continue
+							FileCopyEngine._refresh_panel_view(panel)
+							global_tui_state["command_buffer"] = msg
+							return True
+						elif ev.unicode and ev.unicode.isprintable():
+							ch = ev.unicode
+							if active_field == 1 and len(name_buf) < 16:
+								name_buf.append(ch.upper())
+							elif active_field == 2 and fixed_b is None and not is_nat and ch.isdigit() and len(size_buf) < 8:
+								size_buf.append(ch)
+
 		last_updir_click = {"side": None, "ts": 0}
 		running_mirror = True
 		while running_mirror:
@@ -355,12 +472,14 @@ class PygameVisualEngine:
 					mx = menu_cols.get(m_idx, 2) * char_w
 					my = 4 * char_h
 					active_p_dict = global_tui_state.get("left") if (m_idx == 0 or m_idx == 1 or m_idx == 2 or m_idx == 3) else global_tui_state.get("right")
-					show_editor = active_p_dict.get("is_in_container", False) and not active_p_dict.get("no_sector_editor", False)
+					show_editor = active_p_dict.get("is_in_container", False) and not active_p_dict.get("no_sector_editor", False) and getattr(active_p_dict.get("vfs_handler"), "format_type", "") not in ("D2M", "D4M", "DHD")
 					
 					if m_idx == 0 or m_idx == 4:
 						items = [" Rescan Directory ", " View Sector Editor "] if show_editor else [" Rescan Directory "]
 					if ImageCreatorEngine.is_panel_writable(active_p_dict):
 						items.append(" Create Image ")
+					if CMDPartitionManager.is_cmd_pt_view(active_p_dict):
+						items.extend([" Create New Partition ", " Delete Partition ", " Partition Cleanup "])
 
 					elif m_idx == 1:
 						items = [" View File ", " Copy File ", " Delete "]
@@ -631,7 +750,7 @@ class PygameVisualEngine:
 							m_hdr = global_tui_state.get("active_menu_header_idx", 0)
 							menu_cols = {0: 2, 1: 12, 2: 22, 3: 35, 4: 48}
 							sx_c = menu_cols.get(m_hdr, 2)
-							if sx_c <= col_c <= sx_c + 26 and 5 <= row_c <= 10:
+							if sx_c <= col_c <= sx_c + 26 and 5 <= row_c < 5 + len(items):
 								global_tui_state["active_menu_item_idx"] = row_c - 5
 								pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN))
 							else:
@@ -987,6 +1106,31 @@ class PygameVisualEngine:
 							elif (m_idx == 0 or m_idx == 4) and "Create Image" in items[i_idx]:
 								global_tui_state["menu_mode"] = "PANELS"
 								pg_create_image_wizard("left" if m_idx == 0 else "right")
+								continue
+							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and any(k in items[i_idx] for k in ("Create New Partition", "Delete Partition", "Partition Cleanup")):
+								sel_txt = items[i_idx]
+								target_side = "left" if m_idx == 0 else "right"
+								t_panel = global_tui_state[target_side]
+								t_handler = t_panel.get("vfs_handler")
+								global_tui_state["menu_mode"] = "PANELS"
+								if "Create New Partition" in sel_txt:
+									pg_cmd_partition_wizard(target_side)
+								elif "Delete Partition" in sel_txt:
+									fl = t_panel.get("file_list", [])
+									hi = t_panel.get("highlight_index", 0)
+									if fl and hi < len(fl) and fl[hi].get("name") not in ("..", "SYSTEM"):
+										p_item = fl[hi]
+										if pg_confirm_delete(f"Delete partition '{p_item['name']}'?"):
+											_, msg = CMDPartitionManager.delete_partition(t_handler, p_item.get("sector", -1))
+											FileCopyEngine._refresh_panel_view(t_panel)
+											global_tui_state["command_buffer"] = msg
+									else:
+										global_tui_state["command_buffer"] = "ALERT: Highlight a user partition to delete."
+								elif "Partition Cleanup" in sel_txt:
+									if pg_confirm_delete("Compact all partitions & remove gaps?"):
+										_, msg = CMDPartitionManager.cleanup_partitions(t_handler)
+										FileCopyEngine._refresh_panel_view(t_panel)
+										global_tui_state["command_buffer"] = msg
 								continue
 
 							elif m_idx == 1 and i_idx == 0:

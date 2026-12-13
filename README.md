@@ -29,10 +29,10 @@ The sector/editor and BAM however are able to make changes
 
 Currently working functions:
 
-	Able to browse nested disk images, copy inside of them. As a test, I was able to have a CMD-HD .dhd image,  
-	which stacked inside of each other: .dhd > .d4m > .d2m > .d81 > .d71 > a .g64 disk image. And copied a file 
-	into the .g64 image. It successfully wrote the changes into each image backwards. Why would you need this? 
-	Probably not, but it certainly was an achievement to get to this point!
+	Able to browse nested disk images, copy inside of them. As a test, I was able to have a CMD-HD .dhd   
+	image, which stacked inside of each other: .dhd > .d4m > .d2m > .d81 > .d71 > a .g64 disk image. And  
+	copied a file into the .g64 image. It successfully wrote the changes into each image backwards. Why  
+	would you need this? Probably not, but it certainly was an achievement to get to this point!
 		
 	A track/sector editor for all disk images. Supports following sector links by the cursor 
 	location. You can enter text or change bytes as a hex value.

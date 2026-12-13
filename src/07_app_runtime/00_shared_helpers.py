@@ -89,12 +89,14 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 
 	fmt_idx = 0
 	active_field = 0  # 0=Format, 1=Filename, 2=Label, 3=ID, 4=Size (DNP/DHD), 5=Reserved (DHD)
-	fname_buf = list("NEWDISK")
+	fname_buf = []
 	label_buf = list("NEW DISK")
 	id_buf = list("2A")
 	dnp_tracks_buf = list("16")
-	dhd_mb_buf = list("20")
+	dhd_mb_buf = list("20MB")
 	dhd_res_buf = list("384")
+	dhd_dynamic = True
+	err_msg = ""
 
 	max_y, max_x = stdscr.getmaxyx()
 	box_w, box_h = 64, 18
@@ -104,7 +106,7 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 	while True:
 		spec = fitting[fmt_idx]
 		ext = spec["ext"]
-		max_field = 5 if ext == "DHD" else (4 if ext == "DNP" else 3)
+		max_field = 6 if ext == "DHD" else (4 if ext == "DNP" else 3)
 		active_field = min(active_field, max_field)
 
 		stdscr.attron(curses.color_pair(4))
@@ -119,19 +121,26 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 		stdscr.addstr(sy + 1, sx + 3, f"CREATE DISK IMAGE ({target_side.upper()} PANEL)", curses.A_BOLD)
 		stdscr.addstr(sy + 2, sx + 2, "─" * (box_w - 4))
 
+		ext_suffix = "." + ext.lower()
 		rows = [
 			(0, f" Format	  : < {spec['label']} > "),
-			(1, f" File Name  : [ {''.join(fname_buf)} ] "),
-			(2, f" Disk Label : [ {''.join(label_buf)} ] "),
-			(3, f" Disk ID	  : [ {''.join(id_buf)} ] "),
+			(1, f" File Name  : [ {''.join(fname_buf):<16} ]{ext_suffix} "),
 		]
+		if ext not in ("D2M", "D4M", "DHD"):
+			rows.append((2, f" Disk Label : [ {''.join(label_buf)} ] "))
+			rows.append((3, f" Disk ID	  : [ {''.join(id_buf)} ] "))
+
 		if ext == "DNP":
 			max_t = min(255, max(2, free_b // 65536))
 			rows.append((4, f" Tracks	  : [ {''.join(dnp_tracks_buf)} ] (2-{max_t}, 64KB/trk) "))
 		elif ext == "DHD":
-			max_mb = min(8192, max(20, free_b // 1048576))
-			rows.append((4, f" Size (MB)  : [ {''.join(dhd_mb_buf)} ] (20-{max_mb} MB) "))
+			rows.append((4, f" Drive Size : [ {''.join(dhd_mb_buf)} ] (75KB - 8G) "))
 			rows.append((5, f" Sys Start  : [ {''.join(dhd_res_buf)} ] (128-blk step, 384=def) "))
+			mode_lbl = "Dynamic (Expanding)" if dhd_dynamic else "Full Size (Pre-allocated)"
+			rows.append((6, f" Image Mode : < {mode_lbl} > "))
+		valid_fields = [r[0] for r in rows]
+		if active_field not in valid_fields:
+			active_field = valid_fields[0]
 
 		for idx, (f_id, txt) in enumerate(rows):
 			attr = curses.color_pair(3) if active_field == f_id else curses.color_pair(4)
@@ -141,26 +150,33 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 			res_val = int("".join(dhd_res_buf) or "0")
 			if res_val < 384:
 				stdscr.addstr(sy + 12, sx + 3, "Warning: < 384 reserved blocks may fail in VICE.", curses.color_pair(4) | curses.A_BOLD)
+		if err_msg:
+			stdscr.addstr(sy + 13, sx + 3, f"{err_msg:<{box_w - 6}}"[:box_w - 6], curses.color_pair(2) | curses.A_BOLD)
 
-		footer = " [UP/DN] Field │ [L/R] Format │ [ENTER] Create │ [ESC] Cancel "
+		footer = " [UP/DN] Field | [L/R] Opt | [ENTER] Create | [ESC] Cancel "
 		stdscr.addstr(sy + 15, sx + max(2, (box_w - len(footer)) // 2), footer[:box_w - 4], curses.A_REVERSE)
 		stdscr.attroff(curses.color_pair(4))
 		stdscr.refresh()
 
 		k = stdscr.getch()
+		err_msg = ""
 		if k == 27:
 			app_state["command_buffer"] = "Create Image cancelled."
 			return False
 		if k == curses.KEY_UP:
-			active_field = (active_field - 1) % (max_field + 1)
+			cur_pos = valid_fields.index(active_field) if active_field in valid_fields else 0
+			active_field = valid_fields[(cur_pos - 1) % len(valid_fields)]
 		elif k == curses.KEY_DOWN:
-			active_field = (active_field + 1) % (max_field + 1)
+			cur_pos = valid_fields.index(active_field) if active_field in valid_fields else 0
+			active_field = valid_fields[(cur_pos + 1) % len(valid_fields)]
 		elif active_field == 0 and k in (curses.KEY_LEFT, curses.KEY_RIGHT, 32):
 			fmt_idx = (fmt_idx + (-1 if k == curses.KEY_LEFT else 1)) % len(fitting)
 		elif active_field == 5 and k in (curses.KEY_LEFT, curses.KEY_RIGHT):
 			cur_s = (int("".join(dhd_res_buf) or "384") // 128) * 128
 			cur_s = max(0, cur_s + (-128 if k == curses.KEY_LEFT else 128))
 			dhd_res_buf[:] = list(str(cur_s))
+		elif active_field == 6 and k in (curses.KEY_LEFT, curses.KEY_RIGHT, 32):
+			dhd_dynamic = not dhd_dynamic
 		elif k in (8, 127, 263, curses.KEY_BACKSPACE):
 			buf_map = {1: fname_buf, 2: label_buf, 3: id_buf, 4: (dnp_tracks_buf if ext == "DNP" else dhd_mb_buf), 5: dhd_res_buf}
 			if active_field in buf_map and buf_map[active_field]:
@@ -173,12 +189,25 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 				label_buf.append(ch.upper())
 			elif active_field == 3 and len(id_buf) < 2:
 				id_buf.append(ch.upper())
-			elif active_field == 4 and ch.isdigit() and len(dnp_tracks_buf if ext == "DNP" else dhd_mb_buf) < 4:
-				(dnp_tracks_buf if ext == "DNP" else dhd_mb_buf).append(ch)
+			elif active_field == 4:
+				if ext == "DNP" and ch.isdigit() and len(dnp_tracks_buf) < 4:
+					dnp_tracks_buf.append(ch)
+				elif ext == "DHD" and (ch.isdigit() or ch.upper() in ("K", "M", "G", "B")) and len(dhd_mb_buf) < 8:
+					dhd_mb_buf.append(ch.upper())
 			elif active_field == 5 and ch.isdigit() and len(dhd_res_buf) < 5:
 				dhd_res_buf.append(ch)
 		elif k in (10, 13):
-			raw_fn = "".join(fname_buf).strip() or "NEWDISK"
+			raw_fn = "".join(fname_buf).strip()
+			if not raw_fn:
+				err_msg = "ERROR: Please enter a file name first."
+				continue
+			ext_dot = "." + ext.lower()
+			if raw_fn.lower().endswith(ext_dot):
+				raw_fn = raw_fn[:-len(ext_dot)].strip()
+			if not raw_fn:
+				err_msg = "ERROR: Please enter a file name first."
+				continue
+
 			lbl = "".join(label_buf).strip() or "NEW DISK"
 			did = ("".join(id_buf).strip() or spec["dos_ver"])[:2]
 
@@ -197,8 +226,11 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 			elif ext in ("D2M", "D4M"):
 				img_bytes = ImageCreatorEngine.build_cmd_container_bytes(ext, lbl)
 			else:
-				max_mb = min(8192, max(20, free_b // 1048576))
-				mb_val = max(20, min(max_mb, int("".join(dhd_mb_buf) or "20")))
+				avail_limit = (16777213 * 512) if dhd_dynamic else free_b
+				ok_sz, blocks_val, sz_err = ImageCreatorEngine.validate_dhd_size("".join(dhd_mb_buf), avail_limit)
+				if not ok_sz:
+					err_msg = sz_err
+					continue
 				res_val = (int("".join(dhd_res_buf) or "384") // 128) * 128
 				img_bytes = None
 
@@ -208,7 +240,7 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 
 			if panel.get("is_in_container") and panel.get("vfs_handler"):
 				if img_bytes is None:
-					img_bytes = ImageCreatorEngine.build_cmd_container_bytes("DHD", lbl, (mb_val * 1048576) // 512, res_val)
+					img_bytes = ImageCreatorEngine.build_cmd_container_bytes("DHD", lbl, blocks_val, res_val)
 				cbm_nm, _ = FileCopyEngine.sanitize_for_cbm_vfs(raw_fn, False, "PRG")
 				ok, msg = panel["vfs_handler"].write_file(cbm_nm, img_bytes, "PRG")
 				app_state["command_buffer"] = msg
@@ -218,8 +250,12 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 					app_state["command_buffer"] = "Create Image skipped."
 					return False
 				if ext == "DHD":
-					total_b = ImageCreatorEngine.write_dhd_to_file(out_path, lbl, (mb_val * 1048576) // 512, res_val)
-					app_state["command_buffer"] = f"SUCCESS: Created '{raw_fn}' ({total_b} bytes)."
+					total_b = ImageCreatorEngine.write_dhd_to_file(
+						out_path, lbl, blocks_val, res_val,
+						dynamic=dhd_dynamic,
+						progress_cb=lambda msg: tui_show_copy_progress(stdscr, 1, 1, msg)
+					)
+					app_state["command_buffer"] = f"SUCCESS: Created '{raw_fn}' ({total_b} bytes on disk)."
 				else:
 					with open(out_path, "wb") as f_out:
 						f_out.write(img_bytes)
@@ -1338,7 +1374,7 @@ def main_orchestration_loop(stdscr):
 					items.append(" Create Image ")
 
 			elif m_idx == 1:
-				items = [" View File ", " Copy File Out ", " Delete Node "]
+				items = [" View File ", " Copy File Out ", " Delete "]
 			elif m_idx == 2:
 				items = [" Mount Archive ", " Run Script Macro "]
 			elif m_idx == 3:
@@ -1764,7 +1800,10 @@ def main_orchestration_loop(stdscr):
 		elif key_stroke == 10 or key_stroke == 13 or key_stroke == 343: # Enter pressed on directory panels rows
 			# FIXED: All old duplicated code sections are swept out to run off our pristine, unified driver center core!
 			active_side_key = app_state["active_side"]
-			SharedVFSController.execute_file_activation(app_state, active_side_key)
+			SharedVFSController.execute_file_activation(
+				app_state, active_side_key,
+				lambda msg: tui_show_copy_progress(stdscr, 1, 1, msg)
+			)
 			continue
 		elif key_stroke == ord('m') or key_stroke == ord('M') or key_stroke == (curses.KEY_F0 + 2) or key_stroke == (curses.KEY_F0 + 9):
 			# If we are already running in standard TUI mode, open the native Curses action dropdown overlays!

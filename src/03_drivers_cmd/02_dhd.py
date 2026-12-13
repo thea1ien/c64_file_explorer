@@ -75,9 +75,9 @@ class DHDFileSystemPlugin(BaseVFSHandler):
 		dev_address_flag = active_config_block[0x1E1]
 		
 		# Pull the raw 24-bit split address registers from Zone 2 (For Master Slot d=0) [1.13]
-		max_platter_msb = active_config_block[0x138]
-		max_platter_mid = active_config_block[0x170]
-		max_platter_lsb = active_config_block[0x1A8]
+		max_platter_msb = active_config_block[0x139]
+		max_platter_mid = active_config_block[0x171]
+		max_platter_lsb = active_config_block[0x1A9]
 		
 		# Stitch the bytes together into a clean 24-bit logical block capacity integer
 		parsed_device_blocks = (max_platter_msb << 16) | (max_platter_mid << 8) | max_platter_lsb
@@ -131,8 +131,9 @@ class DHDFileSystemPlugin(BaseVFSHandler):
 					start_lba = (config_base_offset - 0x400) // 512
 					total_blocks = 0x90		 
 				else:
-					if p_type == 0x00 and all(b == 0 for b in sec_bytes[off+5:off+21]):
-						continue 
+					if p_type == 0x00:
+						continue
+
 						
 					p_name_raw = sec_bytes[off + 5 : off + 21]
 					p_name_chars = []

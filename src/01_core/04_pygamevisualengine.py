@@ -94,14 +94,17 @@ class PygameVisualEngine:
 				return False
 
 			fmt_idx, active_field = 0, 0
-			fname_buf, label_buf, id_buf = list("NEWDISK"), list("NEW DISK"), list("2A")
-			dnp_tracks_buf, dhd_mb_buf, dhd_res_buf = list("16"), list("20"), list("64")
+			fname_buf, label_buf, id_buf = [], list("NEW DISK"), list("2A")
+			dnp_tracks_buf, dhd_mb_buf, dhd_res_buf = list("16"), list("20MB"), list("384")
+			dhd_dynamic = True
+			err_msg = ""
 			px, py, pw, ph = char_w * 8, char_h * 6, char_w * 64, char_h * 18
+
 
 			while True:
 				spec = fitting[fmt_idx]
 				ext = spec["ext"]
-				max_field = 5 if ext == "DHD" else (4 if ext == "DNP" else 3)
+				max_field = 6 if ext == "DHD" else (4 if ext == "DNP" else 3)
 				active_field = min(active_field, max_field)
 
 				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
@@ -109,19 +112,26 @@ class PygameVisualEngine:
 				screen.blit(font_obj.render(f" CREATE DISK IMAGE ({target_side.upper()} PANEL) ", True, (255, 255, 85)), (px + char_w * 2, py + char_h))
 				screen.blit(font_obj.render("-" * 60, True, (170, 255, 238)), (px + char_w * 2, py + char_h * 2))
 
+				ext_suffix = "." + ext.lower()
 				rows = [
 					(0, f" Format	  : < {spec['label']} > "),
-					(1, f" File Name  : [ {''.join(fname_buf)} ] "),
-					(2, f" Disk Label : [ {''.join(label_buf)} ] "),
-					(3, f" Disk ID	  : [ {''.join(id_buf)} ] "),
+					(1, f" File Name  : [ {''.join(fname_buf):<16} ]{ext_suffix} "),
 				]
+				if ext not in ("D2M", "D4M", "DHD"):
+					rows.append((2, f" Disk Label : [ {''.join(label_buf)} ] "))
+					rows.append((3, f" Disk ID	  : [ {''.join(id_buf)} ] "))
+
 				if ext == "DNP":
 					max_t = min(255, max(2, free_b // 65536))
 					rows.append((4, f" Tracks	  : [ {''.join(dnp_tracks_buf)} ] (2-{max_t}, 64KB/trk) "))
 				elif ext == "DHD":
-					max_mb = min(8192, max(20, free_b // 1048576))
-					rows.append((4, f" Size (MB)  : [ {''.join(dhd_mb_buf)} ] (20-{max_mb} MB) "))
-					rows.append((5, f" Reserved	  : [ {''.join(dhd_res_buf)} ] (512B blks, 64=VICE safe) "))
+					rows.append((4, f" Drive Size : [ {''.join(dhd_mb_buf)} ] (75KB - 8G) "))
+					rows.append((5, f" Sys Start  : [ {''.join(dhd_res_buf)} ] (128-blk step, 384=def) "))
+					mode_lbl = "Dynamic (Expanding)" if dhd_dynamic else "Full Size (Pre-allocated)"
+					rows.append((6, f" Image Mode : < {mode_lbl} > "))
+				valid_fields = [r[0] for r in rows]
+				if active_field not in valid_fields:
+					active_field = valid_fields[0]
 
 				for idx, (f_id, txt) in enumerate(rows):
 					ry = py + char_h * (4 + idx)
@@ -133,33 +143,43 @@ class PygameVisualEngine:
 
 				if ext == "DHD" and int("".join(dhd_res_buf) or "0") < 384:
 					screen.blit(font_obj.render(" Warning: < 384 reserved blocks may fail in VICE.", True, (255, 255, 85)), (px + char_w * 2, py + char_h * 12))
+				if err_msg:
+					screen.blit(font_obj.render(f" {err_msg[:58]}", True, (255, 119, 119)), (px + char_w * 2, py + char_h * 13))
 
-				screen.blit(font_obj.render(" [UP/DN] Field | [L/R] Format | [ENTER] Create | [ESC] Cancel ", True, (170, 255, 255)), (px + char_w * 2, py + char_h * 15))
+				screen.blit(font_obj.render(" [UP/DN] Field | [L/R] Opt | [ENTER] Create | [ESC] Cancel ", True, (170, 255, 255)), (px + char_w * 2, py + char_h * 15))
 				pygame.display.flip()
 
 				for ev in pygame.event.get():
 					if ev.type == pygame.QUIT:
 						return False
 					if ev.type == pygame.KEYDOWN:
+						err_msg = ""
 						if ev.key == pygame.K_ESCAPE:
 							global_tui_state["command_buffer"] = "Create Image cancelled."
 							return False
 						if ev.key == pygame.K_UP:
-							active_field = (active_field - 1) % (max_field + 1)
+							cur_pos = valid_fields.index(active_field) if active_field in valid_fields else 0
+							active_field = valid_fields[(cur_pos - 1) % len(valid_fields)]
 						elif ev.key == pygame.K_DOWN:
-							active_field = (active_field + 1) % (max_field + 1)
+							cur_pos = valid_fields.index(active_field) if active_field in valid_fields else 0
+							active_field = valid_fields[(cur_pos + 1) % len(valid_fields)]
 						elif active_field == 0 and ev.key in (pygame.K_LEFT, pygame.K_RIGHT, pygame.K_SPACE):
 							fmt_idx = (fmt_idx + (-1 if ev.key == pygame.K_LEFT else 1)) % len(fitting)
 						elif active_field == 5 and ev.key in (pygame.K_LEFT, pygame.K_RIGHT):
 							cur_s = (int("".join(dhd_res_buf) or "384") // 128) * 128
 							cur_s = max(0, cur_s + (-128 if ev.key == pygame.K_LEFT else 128))
 							dhd_res_buf[:] = list(str(cur_s))
+						elif active_field == 6 and ev.key in (pygame.K_LEFT, pygame.K_RIGHT, pygame.K_SPACE):
+							dhd_dynamic = not dhd_dynamic
 						elif ev.key == pygame.K_BACKSPACE:
 							buf_map = {1: fname_buf, 2: label_buf, 3: id_buf, 4: (dnp_tracks_buf if ext == "DNP" else dhd_mb_buf), 5: dhd_res_buf}
 							if active_field in buf_map and buf_map[active_field]:
 								buf_map[active_field].pop()
 						elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
-							raw_fn = "".join(fname_buf).strip() or "NEWDISK"
+							raw_fn = "".join(fname_buf).strip()
+							if not raw_fn:
+								err_msg = "ERROR: Please enter a file name first."
+								continue
 							lbl = "".join(label_buf).strip() or "NEW DISK"
 							did = ("".join(id_buf).strip() or spec["dos_ver"])[:2]
 							if ext == "D64":
@@ -176,8 +196,7 @@ class PygameVisualEngine:
 							elif ext in ("D2M", "D4M"):
 								img_bytes = ImageCreatorEngine.build_cmd_container_bytes(ext, lbl)
 							else:
-								max_mb = min(8192, max(20, free_b // 1048576))
-								mb_v = max(20, min(max_mb, int("".join(dhd_mb_buf) or "20")))
+								blocks_val = ImageCreatorEngine.parse_dhd_size_to_blocks("".join(dhd_mb_buf), free_b)
 								res_v = (int("".join(dhd_res_buf) or "384") // 128) * 128
 								img_bytes = None
 
@@ -187,7 +206,7 @@ class PygameVisualEngine:
 
 							if panel.get("is_in_container") and panel.get("vfs_handler"):
 								if img_bytes is None:
-									img_bytes = ImageCreatorEngine.build_cmd_container_bytes("DHD", lbl, (mb_v * 1048576) // 512, res_v)
+									img_bytes = ImageCreatorEngine.build_cmd_container_bytes("DHD", lbl, blocks_val, res_v)
 								cbm_nm, _ = FileCopyEngine.sanitize_for_cbm_vfs(raw_fn, False, "PRG")
 								ok, msg = panel["vfs_handler"].write_file(cbm_nm, img_bytes, "PRG")
 								global_tui_state["command_buffer"] = msg
@@ -197,8 +216,12 @@ class PygameVisualEngine:
 									global_tui_state["command_buffer"] = "Create Image skipped."
 									return False
 								if ext == "DHD":
-									total_b = ImageCreatorEngine.write_dhd_to_file(out_path, lbl, (mb_v * 1048576) // 512, res_v)
-									global_tui_state["command_buffer"] = f"SUCCESS: Created '{raw_fn}' ({total_b} bytes)."
+									total_b = ImageCreatorEngine.write_dhd_to_file(
+										out_path, lbl, blocks_val, res_v,
+										dynamic=dhd_dynamic,
+										progress_cb=lambda msg: pg_show_copy_progress(1, 1, msg)
+									)
+									global_tui_state["command_buffer"] = f"SUCCESS: Created '{raw_fn}' ({total_b} bytes on disk)."
 								else:
 									with open(out_path, "wb") as f_out:
 										f_out.write(img_bytes)
@@ -214,8 +237,11 @@ class PygameVisualEngine:
 								label_buf.append(ch.upper())
 							elif active_field == 3 and len(id_buf) < 2:
 								id_buf.append(ch.upper())
-							elif active_field == 4 and ch.isdigit() and len(dnp_tracks_buf if ext == "DNP" else dhd_mb_buf) < 4:
-								(dnp_tracks_buf if ext == "DNP" else dhd_mb_buf).append(ch)
+						elif active_field == 4:
+							if ext == "DNP" and ch.isdigit() and len(dnp_tracks_buf) < 4:
+								dnp_tracks_buf.append(ch)
+							elif ext == "DHD" and (ch.isdigit() or ch.upper() in ("K", "M", "G", "B")) and len(dhd_mb_buf) < 8:
+								dhd_mb_buf.append(ch.upper())
 							elif active_field == 5 and ch.isdigit() and len(dhd_res_buf) < 5:
 								dhd_res_buf.append(ch)
 
@@ -635,6 +661,8 @@ class PygameVisualEngine:
 									global_tui_state["command_buffer"] = "ALERT: Mount a disk image first to open Sector Editor."
 							elif 30 <= col_c < 37:							# 5 Copy
 								FileCopyEngine.execute_copy(global_tui_state)
+							elif 47 <= col_c < 55:							# 8 Delete
+								FileDeleteEngine.execute_delete(global_tui_state, pg_confirm_delete)
 							elif 63 <= col_c < 74:							# 10 Quit
 								pygame.quit()
 								import sys
@@ -661,12 +689,18 @@ class PygameVisualEngine:
 												now_ms = pygame.time.get_ticks()
 												if last_updir_click["side"] == clicked_side and (now_ms - last_updir_click["ts"]) <= 450:
 														last_updir_click["side"] = None
-														SharedVFSController.execute_file_activation(global_tui_state, clicked_side)
+														SharedVFSController.execute_file_activation(
+															global_tui_state, active_side_key,
+															lambda msg: pg_show_copy_progress(1, 1, msg)
+														)
 												else:
 														last_updir_click["side"] = clicked_side
 														last_updir_click["ts"] = now_ms
 										elif already_sel:
-											SharedVFSController.execute_file_activation(global_tui_state, clicked_side)
+											SharedVFSController.execute_file_activation(
+												global_tui_state, active_side_key,
+												lambda msg: pg_show_copy_progress(1, 1, msg)
+											)
 							continue
 
 				elif event.type == pygame.MOUSEWHEEL:
@@ -899,6 +933,9 @@ class PygameVisualEngine:
 					elif event.key == pygame.K_F5:
 						FileCopyEngine.execute_copy(global_tui_state)
 						continue
+					elif event.key in (pygame.K_F8, pygame.K_DELETE):
+						FileDeleteEngine.execute_delete(global_tui_state, pg_confirm_delete)
+						continue
 					elif event.key in [pygame.K_F2, pygame.K_F9, pygame.K_m]:
 						global_tui_state["menu_mode"] = "MENU"
 						global_tui_state["active_menu_header_idx"] = 0
@@ -975,6 +1012,10 @@ class PygameVisualEngine:
 									global_tui_state["menu_mode"] = "PANELS"
 									FileCopyEngine.execute_copy(global_tui_state)
 									continue
+							elif m_idx == 1 and i_idx == 2:
+								global_tui_state["menu_mode"] = "PANELS"
+								FileDeleteEngine.execute_delete(global_tui_state, pg_confirm_delete)
+								continue
 					elif mm_mode == "PYGAME_VIEWER":
 						v_ctx = global_tui_state.get("viewer_runtime_context", {})
 						disp_m = v_ctx.get("display_mode", "PROMPT")
@@ -1010,7 +1051,10 @@ class PygameVisualEngine:
 					elif event.key in [pygame.K_RETURN, pygame.K_KP_ENTER]:
 						# FIXED: Strip away all duplicated code and pass calculations directly to our shared, bug-free driver tracks!
 						active_side_key = global_tui_state["active_side"]
-						SharedVFSController.execute_file_activation(global_tui_state, active_side_key)
+						SharedVFSController.execute_file_activation(
+							global_tui_state, active_side_key,
+							lambda msg: pg_show_copy_progress(1, 1, msg)
+						)
 						continue
 
 		# --- PROTECTED SHUTDOWN GATEWAY PASS ---

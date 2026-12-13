@@ -3,7 +3,7 @@ class SharedVFSController:
 	and path manipulation routines shared equally by both TUI and Pygame frontends.
 	"""
 	@staticmethod
-	def execute_file_activation(app_state, side_key):
+	def execute_file_activation(app_state, side_key, progress_fn=None):
 		"""Unified router handling Enter/Return operations across all interface modes."""
 		panel = app_state[side_key]
 		files = panel.get("file_list", [])
@@ -248,8 +248,25 @@ class SharedVFSController:
 				if panel.get("is_in_container") and panel.get("vfs_handler"):
 					container_payload_bytes = panel["vfs_handler"].extract_file_bytes(sel_item.get("vfs_meta", {}))
 				else:
-					with open(full_img_path, 'rb') as host_f:
-						container_payload_bytes = host_f.read()
+					f_sz = os.path.getsize(full_img_path)
+					if f_sz > 67108864 and progress_fn:
+						buf = bytearray(f_sz)
+						mv = memoryview(buf)
+						pos = 0
+						chunk_sz = 16 * 1024 * 1024
+						with open(full_img_path, "rb") as host_f:
+							while pos < f_sz:
+								step = min(chunk_sz, f_sz - pos)
+								n = host_f.readinto(mv[pos : pos + step])
+								if not n:
+									break
+								pos += n
+								pct = min(100, int((pos * 100) / f_sz))
+								progress_fn(f"Mounting large image ({f_sz // 1048576} MB)... {pct}%")
+						container_payload_bytes = buf
+					else:
+						with open(full_img_path, 'rb') as host_f:
+							container_payload_bytes = host_f.read()
 						
 							# FIXED: Combines your panel's current navigation folder string with the item name to preserve absolute paths!
 				# FIXED: Uses 'panel' to match the true local variable namespace of this function!

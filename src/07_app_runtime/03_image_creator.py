@@ -14,8 +14,8 @@ class ImageCreatorEngine:
 		{"ext": "D71", "label": "1571 Double-Sided (.d71)",	   "fixed_bytes": 349696,  "dos_ver": "2A"},
 		{"ext": "D81", "label": "1581 3.5-Inch Disk (.d81)",   "fixed_bytes": 819200,  "dos_ver": "3D"},
 		{"ext": "DNP", "label": "CMD Native Partition (.dnp)", "fixed_bytes": None,	   "dos_ver": "1H"},
-		{"ext": "D2M", "label": "CMD FD-2000 Image (.d2m)",	   "fixed_bytes": 1638400, "dos_ver": "1H"},
-		{"ext": "D4M", "label": "CMD FD-4000 Image (.d4m)",	   "fixed_bytes": 3276800, "dos_ver": "1H"},
+		{"ext": "D2M", "label": "CMD FD-2000 Image (.d2m)",	   "fixed_bytes": 1658880, "dos_ver": "1H"},
+		{"ext": "D4M", "label": "CMD FD-4000 Image (.d4m)",	   "fixed_bytes": 3317760, "dos_ver": "1H"},
 		{"ext": "DHD", "label": "CMD Hard Drive Image (.dhd)", "fixed_bytes": None,	   "dos_ver": "1H"},
 	]
 
@@ -55,7 +55,7 @@ class ImageCreatorEngine:
 		for spec in ImageCreatorEngine.FORMAT_SPECS:
 			min_req = spec["fixed_bytes"]
 			if min_req is None:
-				min_req = 131072 if spec["ext"] == "DNP" else 20971520
+				min_req = 131072 if spec["ext"] == "DNP" else 76800
 			if free_b >= min_req:
 				fitting.append(spec)
 		return fitting, free_b
@@ -256,19 +256,38 @@ class ImageCreatorEngine:
 	def build_cmd_container_bytes(ext, disk_label, total_blocks=40960, sys_start_lba=384):
 		fmt = ext.upper()
 		if fmt in ("D2M", "D4M"):
-			buf = bytearray(1638400 if fmt == "D2M" else 3276800)
-			pt_off = 0x190800 if fmt == "D2M" else 0x320800
-			dev_off = 0x190500 if fmt == "D2M" else 0x320500
-			sig_off = 0x190900 if fmt == "D2M" else 0x320900
-			sig_bytes = b"CMD FD-2000" if fmt == "D2M" else b"CMD FD-4000"
+			buf = bytearray(1658880 if fmt == "D2M" else 3317760)
+			t81 = 0x190000 if fmt == "D2M" else 0x320000
+			blocks = 3200 if fmt == "D2M" else 6400
 
-			buf[dev_off + 0xE1] = 12
-			buf[sig_off : sig_off + len(sig_bytes)] = sig_bytes
-			sys_lba, sys_len = pt_off // 512, 12
-			buf[pt_off + 2] = 0xFF
-			buf[pt_off + 5 : pt_off + 21] = ImageCreatorEngine._petscii_pad("SYSTEM", 16, 0xA0)
-			buf[pt_off + 21 : pt_off + 24] = bytes([(sys_lba >> 16) & 0xFF, (sys_lba >> 8) & 0xFF, sys_lba & 0xFF])
-			buf[pt_off + 29 : pt_off + 32] = bytes([(sys_len >> 16) & 0xFF, (sys_len >> 8) & 0xFF, sys_len & 0xFF])
+			cfg = t81 + 0x0500
+			for slot_i in range(4):
+				s_off = cfg + (slot_i * 56)
+				buf[s_off] = 0x00
+				buf[s_off + 1 : s_off + 56] = b"\xFF" * 55
+
+			buf[cfg + 0x38] = 0x00
+			buf[cfg + 0x39] = (blocks >> 16) & 0xFF
+			buf[cfg + 0x70] = 0x00
+			buf[cfg + 0x71] = (blocks >> 8) & 0xFF
+			buf[cfg + 0xA8] = 0x00
+			buf[cfg + 0xA9] = blocks & 0xFF
+
+			buf[cfg + 0xE0 : cfg + 0xF0] = bytes([0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+			buf[cfg + 0xF0 : cfg + 0x100] = b"CMD FD SERIES   "
+
+			pt_base = t81 + 0x0800
+			for sec_i in range(4):
+				sec_off = pt_base + (sec_i * 256)
+				if sec_i < 3:
+					buf[sec_off] = 0x01
+					buf[sec_off + 1] = sec_i + 1
+				else:
+					buf[sec_off] = 0x00
+					buf[sec_off + 1] = 0xFF
+
+			buf[pt_base + 2 : pt_base + 5] = bytes([0xFF, 0x00, 0x00])
+			buf[pt_base + 5 : pt_base + 21] = ImageCreatorEngine._petscii_pad("SYSTEM", 16, 0xA0)
 			return bytes(buf)
 
 		# DHD: Enforce 128-block increment for System Starting Block (default 384) & 20 MB minimum
@@ -291,29 +310,90 @@ class ImageCreatorEngine:
 		buf[base + 0x7E00 : base + 0x7E00 + len(geos_bin)] = geos_bin
 
 		# 2. Populate config+0x100..0x200 hardware table & CMD HD signature
+		# 2. Populate config+0x100..0x200 hardware table (verified against VICE CREATE SYS)
 		for slot_i in range(4):
 			s_off = cfg + 0x100 + (slot_i * 56)
 			buf[s_off] = 0x00
-			buf[s_off + 1] = 0xFE if slot_i == 3 else 0xFF
-			buf[s_off + 2 : s_off + 56] = b"\xFF" * 54
+			buf[s_off + 1 : s_off + 56] = b"\xFF" * 55
+
+		# Stamp 24-bit block capacity across the 3 striped 16-bit big-endian registers
+		buf[cfg + 0x138] = 0x00
+		buf[cfg + 0x139] = (blocks >> 16) & 0xFF
+		buf[cfg + 0x170] = 0x00
+		buf[cfg + 0x171] = (blocks >> 8) & 0xFF
+		buf[cfg + 0x1A8] = 0x00
+		buf[cfg + 0x1A9] = blocks & 0xFF
 
 		buf[cfg + 0x1E0 : cfg + 0x1F0] = bytes([0x00, 0x0C, 0x01, 0x01, 0x0C, 0x80, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
 		buf[cfg + 0x1F0 : cfg + 0x1F8] = b"CMD HD  "
 		buf[cfg + 0x1F8 : cfg + 0x200] = bytes([0x8D, 0x03, 0x88, 0x8E, 0x02, 0x88, 0xEA, 0x60])
 
-		# 3. Populate Master Partition Table Slot 0 (SYSTEM, 0x90 blocks) at base + 0x10000
-		pt_off = base + 0x10000
-		buf[pt_off : pt_off + 5] = bytes([0x01, 0x01, 0xFF, 0x00, 0x00])
-		buf[pt_off + 5 : pt_off + 21] = ImageCreatorEngine._petscii_pad("SYSTEM", 16, 0xA0)
-		buf[pt_off + 21 : pt_off + 24] = bytes([(start_lba >> 16) & 0xFF, (start_lba >> 8) & 0xFF, start_lba & 0xFF])
-		buf[pt_off + 29 : pt_off + 32] = bytes([0x00, 0x00, 0x90])
+		# 3. Populate Master Partition Table 32-sector chain (01 01 .. 01 1F .. 00 FF) & Slot 0 (SYSTEM)
+		pt_base = base + 0x10000
+		for sec_i in range(32):
+			sec_off = pt_base + (sec_i * 256)
+			if sec_i < 31:
+				buf[sec_off] = 0x01
+				buf[sec_off + 1] = sec_i + 1
+			else:
+				buf[sec_off] = 0x00
+				buf[sec_off + 1] = 0xFF
+
+		buf[pt_base + 2 : pt_base + 5] = bytes([0xFF, 0x00, 0x00])
+		buf[pt_base + 5 : pt_base + 21] = ImageCreatorEngine._petscii_pad("SYSTEM", 16, 0xA0)
+		buf[pt_base + 21 : pt_base + 24] = bytes([(start_lba >> 16) & 0xFF, (start_lba >> 8) & 0xFF, start_lba & 0xFF])
+		buf[pt_base + 29 : pt_base + 32] = bytes([0x00, 0x00, 0x90])
 		return bytes(buf)
 
 	@staticmethod
-	def build_dhd_system_prefix(disk_label, total_blocks=40960, sys_start_lba=384):
-		"""Builds just the initial SYSTEM prefix (up to base + 0x12000) and returns (prefix_bytes, total_bytes)."""
+	def validate_dhd_size(size_str, max_free_bytes):
+		raw = str(size_str or "").strip().upper()
+		digits = "".join(c for c in raw if c.isdigit())
+		if not digits:
+			return False, 0, "ERROR: Enter a valid size (e.g. 75KB, 20MB, 8G)."
+		val = int(digits)
+		if "K" in raw:
+			total_b = val * 1024
+		elif "G" in raw:
+			total_b = val * 1073741824
+		else:
+			total_b = val * 1048576
+
+		min_b = 76800
+		hw_max_b = 16777213 * 512	   # 8,589,933,056 bytes (24-bit CMD-HD limit)
+		user_8g_b = 8 * 1073741824	   # 8,589,934,592 bytes (nominal 8 GB)
+		if total_b < min_b:
+			return False, 0, "ERROR: Minimum DHD size is 75KB (76,800 bytes)."
+		if total_b > user_8g_b:
+			return False, 0, "ERROR: Maximum DHD size is 8G (8,589,933,056 bytes)."
+		if total_b > hw_max_b:
+			total_b = hw_max_b
+		if total_b > int(max_free_bytes):
+			return False, 0, "ERROR: Size exceeds available free space on destination."
+		return True, max(150, (total_b + 511) // 512), ""
+
+	@staticmethod
+	def parse_dhd_size_to_blocks(size_str, max_free_bytes):
+		raw = str(size_str or "20MB").strip().upper()
+		digits = "".join(c for c in raw if c.isdigit())
+		val = int(digits) if digits else 20
+		if "K" in raw:
+			total_b = val * 1024
+		elif "G" in raw:
+			total_b = val * 1073741824
+		else:
+			total_b = val * 1048576
+
+		min_b = 76800
+		max_b = min(16777213 * 512, max(min_b, int(max_free_bytes)))
+		clamped_b = max(min_b, min(max_b, total_b))
+		return max(150, (clamped_b + 511) // 512)
+
+	@staticmethod
+	def build_dhd_system_prefix(disk_label, total_blocks=40960, sys_start_lba=384, dynamic=True):
+		"""Builds the SYSTEM prefix and stamps logical platter size into Zone 2 registers."""
 		start_lba = max(0, (int(sys_start_lba) // 128) * 128)
-		blocks = max(40960, int(total_blocks))
+		blocks = max(150, min(16777213, int(total_blocks)))
 		base = start_lba * 512
 		if blocks * 512 < base + 0x12000:
 			blocks = ((base + 0x12000) + 511) // 512
@@ -329,29 +409,56 @@ class ImageCreatorEngine:
 		buf[base + 0x0E00 : base + 0x0E00 + len(hdos_bin)] = hdos_bin
 		buf[base + 0x7E00 : base + 0x7E00 + len(geos_bin)] = geos_bin
 
+		# 2. Populate config+0x100..0x200 hardware table (verified against VICE CREATE SYS)
 		for slot_i in range(4):
 			s_off = cfg + 0x100 + (slot_i * 56)
 			buf[s_off] = 0x00
-			buf[s_off + 1] = 0xFE if slot_i == 3 else 0xFF
-			buf[s_off + 2 : s_off + 56] = b"\xFF" * 54
+			buf[s_off + 1 : s_off + 56] = b"\xFF" * 55
+
+		# Stamp 24-bit block capacity across the 3 striped 16-bit big-endian registers
+		buf[cfg + 0x138] = 0x00
+		buf[cfg + 0x139] = (blocks >> 16) & 0xFF
+		buf[cfg + 0x170] = 0x00
+		buf[cfg + 0x171] = (blocks >> 8) & 0xFF
+		buf[cfg + 0x1A8] = 0x00
+		buf[cfg + 0x1A9] = blocks & 0xFF
 
 		buf[cfg + 0x1E0 : cfg + 0x1F0] = bytes([0x00, 0x0C, 0x01, 0x01, 0x0C, 0x80, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
 		buf[cfg + 0x1F0 : cfg + 0x1F8] = b"CMD HD  "
 		buf[cfg + 0x1F8 : cfg + 0x200] = bytes([0x8D, 0x03, 0x88, 0x8E, 0x02, 0x88, 0xEA, 0x60])
 
-		pt_off = base + 0x10000
-		buf[pt_off : pt_off + 5] = bytes([0x01, 0x01, 0xFF, 0x00, 0x00])
-		buf[pt_off + 5 : pt_off + 21] = ImageCreatorEngine._petscii_pad("SYSTEM", 16, 0xA0)
-		buf[pt_off + 21 : pt_off + 24] = bytes([(start_lba >> 16) & 0xFF, (start_lba >> 8) & 0xFF, start_lba & 0xFF])
-		buf[pt_off + 29 : pt_off + 32] = bytes([0x00, 0x00, 0x90])
+		# 3. Populate Master Partition Table 32-sector chain (01 01 .. 01 1F .. 00 FF) & Slot 0 (SYSTEM)
+		pt_base = base + 0x10000
+		for sec_i in range(32):
+			sec_off = pt_base + (sec_i * 256)
+			if sec_i < 31:
+				buf[sec_off] = 0x01
+				buf[sec_off + 1] = sec_i + 1
+			else:
+				buf[sec_off] = 0x00
+				buf[sec_off + 1] = 0xFF
+
+		buf[pt_base + 2 : pt_base + 5] = bytes([0xFF, 0x00, 0x00])
+		buf[pt_base + 5 : pt_base + 21] = ImageCreatorEngine._petscii_pad("SYSTEM", 16, 0xA0)
+		buf[pt_base + 21 : pt_base + 24] = bytes([(start_lba >> 16) & 0xFF, (start_lba >> 8) & 0xFF, start_lba & 0xFF])
+		buf[pt_base + 29 : pt_base + 32] = bytes([0x00, 0x00, 0x90])
 		return bytes(buf), blocks * 512
 
 	@staticmethod
-	def write_dhd_to_file(out_path, disk_label, total_blocks=40960, sys_start_lba=384):
-		prefix, total_bytes = ImageCreatorEngine.build_dhd_system_prefix(disk_label, total_blocks, sys_start_lba)
+	def write_dhd_to_file(out_path, disk_label, total_blocks=40960, sys_start_lba=384, dynamic=True, progress_cb=None):
+		prefix, total_bytes = ImageCreatorEngine.build_dhd_system_prefix(disk_label, total_blocks, sys_start_lba, dynamic=dynamic)
 		with open(out_path, "wb") as f_out:
 			f_out.write(prefix)
-			if total_bytes > len(prefix):
-				f_out.seek(total_bytes - 1)
-				f_out.write(b"\x00")
-		return total_bytes
+			if not dynamic and total_bytes > len(prefix):
+				remaining = total_bytes - len(prefix)
+				chunk = b"\x00" * (4 * 1024 * 1024)
+				written = 0
+				while remaining > 0:
+					step = min(len(chunk), remaining)
+					f_out.write(chunk if step == len(chunk) else (b"\x00" * step))
+					remaining -= step
+					written += step
+					if progress_cb and total_bytes > 67108864:
+						pct = min(100, int(((len(prefix) + written) * 100) / total_bytes))
+						progress_cb(f"Allocating Full-Size DHD... {pct}%")
+		return len(prefix) if dynamic else total_bytes

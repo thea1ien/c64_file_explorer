@@ -851,7 +851,7 @@ class SharedVFSController:
 	and path manipulation routines shared equally by both TUI and Pygame frontends.
 	"""
 	@staticmethod
-	def execute_file_activation(app_state, side_key):
+	def execute_file_activation(app_state, side_key, progress_fn=None):
 		"""Unified router handling Enter/Return operations across all interface modes."""
 		panel = app_state[side_key]
 		files = panel.get("file_list", [])
@@ -1096,8 +1096,25 @@ class SharedVFSController:
 				if panel.get("is_in_container") and panel.get("vfs_handler"):
 					container_payload_bytes = panel["vfs_handler"].extract_file_bytes(sel_item.get("vfs_meta", {}))
 				else:
-					with open(full_img_path, 'rb') as host_f:
-						container_payload_bytes = host_f.read()
+					f_sz = os.path.getsize(full_img_path)
+					if f_sz > 67108864 and progress_fn:
+						buf = bytearray(f_sz)
+						mv = memoryview(buf)
+						pos = 0
+						chunk_sz = 16 * 1024 * 1024
+						with open(full_img_path, "rb") as host_f:
+							while pos < f_sz:
+								step = min(chunk_sz, f_sz - pos)
+								n = host_f.readinto(mv[pos : pos + step])
+								if not n:
+									break
+								pos += n
+								pct = min(100, int((pos * 100) / f_sz))
+								progress_fn(f"Mounting large image ({f_sz // 1048576} MB)... {pct}%")
+						container_payload_bytes = buf
+					else:
+						with open(full_img_path, 'rb') as host_f:
+							container_payload_bytes = host_f.read()
 						
 							# FIXED: Combines your panel's current navigation folder string with the item name to preserve absolute paths!
 				# FIXED: Uses 'panel' to match the true local variable namespace of this function!
@@ -2263,14 +2280,17 @@ class PygameVisualEngine:
 				return False
 
 			fmt_idx, active_field = 0, 0
-			fname_buf, label_buf, id_buf = list("NEWDISK"), list("NEW DISK"), list("2A")
-			dnp_tracks_buf, dhd_mb_buf, dhd_res_buf = list("16"), list("20"), list("64")
+			fname_buf, label_buf, id_buf = [], list("NEW DISK"), list("2A")
+			dnp_tracks_buf, dhd_mb_buf, dhd_res_buf = list("16"), list("20MB"), list("384")
+			dhd_dynamic = True
+			err_msg = ""
 			px, py, pw, ph = char_w * 8, char_h * 6, char_w * 64, char_h * 18
+
 
 			while True:
 				spec = fitting[fmt_idx]
 				ext = spec["ext"]
-				max_field = 5 if ext == "DHD" else (4 if ext == "DNP" else 3)
+				max_field = 6 if ext == "DHD" else (4 if ext == "DNP" else 3)
 				active_field = min(active_field, max_field)
 
 				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
@@ -2278,19 +2298,26 @@ class PygameVisualEngine:
 				screen.blit(font_obj.render(f" CREATE DISK IMAGE ({target_side.upper()} PANEL) ", True, (255, 255, 85)), (px + char_w * 2, py + char_h))
 				screen.blit(font_obj.render("-" * 60, True, (170, 255, 238)), (px + char_w * 2, py + char_h * 2))
 
+				ext_suffix = "." + ext.lower()
 				rows = [
 					(0, f" Format	  : < {spec['label']} > "),
-					(1, f" File Name  : [ {''.join(fname_buf)} ] "),
-					(2, f" Disk Label : [ {''.join(label_buf)} ] "),
-					(3, f" Disk ID	  : [ {''.join(id_buf)} ] "),
+					(1, f" File Name  : [ {''.join(fname_buf):<16} ]{ext_suffix} "),
 				]
+				if ext not in ("D2M", "D4M", "DHD"):
+					rows.append((2, f" Disk Label : [ {''.join(label_buf)} ] "))
+					rows.append((3, f" Disk ID	  : [ {''.join(id_buf)} ] "))
+
 				if ext == "DNP":
 					max_t = min(255, max(2, free_b // 65536))
 					rows.append((4, f" Tracks	  : [ {''.join(dnp_tracks_buf)} ] (2-{max_t}, 64KB/trk) "))
 				elif ext == "DHD":
-					max_mb = min(8192, max(20, free_b // 1048576))
-					rows.append((4, f" Size (MB)  : [ {''.join(dhd_mb_buf)} ] (20-{max_mb} MB) "))
-					rows.append((5, f" Reserved	  : [ {''.join(dhd_res_buf)} ] (512B blks, 64=VICE safe) "))
+					rows.append((4, f" Drive Size : [ {''.join(dhd_mb_buf)} ] (75KB - 8G) "))
+					rows.append((5, f" Sys Start  : [ {''.join(dhd_res_buf)} ] (128-blk step, 384=def) "))
+					mode_lbl = "Dynamic (Expanding)" if dhd_dynamic else "Full Size (Pre-allocated)"
+					rows.append((6, f" Image Mode : < {mode_lbl} > "))
+				valid_fields = [r[0] for r in rows]
+				if active_field not in valid_fields:
+					active_field = valid_fields[0]
 
 				for idx, (f_id, txt) in enumerate(rows):
 					ry = py + char_h * (4 + idx)
@@ -2302,33 +2329,43 @@ class PygameVisualEngine:
 
 				if ext == "DHD" and int("".join(dhd_res_buf) or "0") < 384:
 					screen.blit(font_obj.render(" Warning: < 384 reserved blocks may fail in VICE.", True, (255, 255, 85)), (px + char_w * 2, py + char_h * 12))
+				if err_msg:
+					screen.blit(font_obj.render(f" {err_msg[:58]}", True, (255, 119, 119)), (px + char_w * 2, py + char_h * 13))
 
-				screen.blit(font_obj.render(" [UP/DN] Field | [L/R] Format | [ENTER] Create | [ESC] Cancel ", True, (170, 255, 255)), (px + char_w * 2, py + char_h * 15))
+				screen.blit(font_obj.render(" [UP/DN] Field | [L/R] Opt | [ENTER] Create | [ESC] Cancel ", True, (170, 255, 255)), (px + char_w * 2, py + char_h * 15))
 				pygame.display.flip()
 
 				for ev in pygame.event.get():
 					if ev.type == pygame.QUIT:
 						return False
 					if ev.type == pygame.KEYDOWN:
+						err_msg = ""
 						if ev.key == pygame.K_ESCAPE:
 							global_tui_state["command_buffer"] = "Create Image cancelled."
 							return False
 						if ev.key == pygame.K_UP:
-							active_field = (active_field - 1) % (max_field + 1)
+							cur_pos = valid_fields.index(active_field) if active_field in valid_fields else 0
+							active_field = valid_fields[(cur_pos - 1) % len(valid_fields)]
 						elif ev.key == pygame.K_DOWN:
-							active_field = (active_field + 1) % (max_field + 1)
+							cur_pos = valid_fields.index(active_field) if active_field in valid_fields else 0
+							active_field = valid_fields[(cur_pos + 1) % len(valid_fields)]
 						elif active_field == 0 and ev.key in (pygame.K_LEFT, pygame.K_RIGHT, pygame.K_SPACE):
 							fmt_idx = (fmt_idx + (-1 if ev.key == pygame.K_LEFT else 1)) % len(fitting)
 						elif active_field == 5 and ev.key in (pygame.K_LEFT, pygame.K_RIGHT):
 							cur_s = (int("".join(dhd_res_buf) or "384") // 128) * 128
 							cur_s = max(0, cur_s + (-128 if ev.key == pygame.K_LEFT else 128))
 							dhd_res_buf[:] = list(str(cur_s))
+						elif active_field == 6 and ev.key in (pygame.K_LEFT, pygame.K_RIGHT, pygame.K_SPACE):
+							dhd_dynamic = not dhd_dynamic
 						elif ev.key == pygame.K_BACKSPACE:
 							buf_map = {1: fname_buf, 2: label_buf, 3: id_buf, 4: (dnp_tracks_buf if ext == "DNP" else dhd_mb_buf), 5: dhd_res_buf}
 							if active_field in buf_map and buf_map[active_field]:
 								buf_map[active_field].pop()
 						elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
-							raw_fn = "".join(fname_buf).strip() or "NEWDISK"
+							raw_fn = "".join(fname_buf).strip()
+							if not raw_fn:
+								err_msg = "ERROR: Please enter a file name first."
+								continue
 							lbl = "".join(label_buf).strip() or "NEW DISK"
 							did = ("".join(id_buf).strip() or spec["dos_ver"])[:2]
 							if ext == "D64":
@@ -2345,8 +2382,7 @@ class PygameVisualEngine:
 							elif ext in ("D2M", "D4M"):
 								img_bytes = ImageCreatorEngine.build_cmd_container_bytes(ext, lbl)
 							else:
-								max_mb = min(8192, max(20, free_b // 1048576))
-								mb_v = max(20, min(max_mb, int("".join(dhd_mb_buf) or "20")))
+								blocks_val = ImageCreatorEngine.parse_dhd_size_to_blocks("".join(dhd_mb_buf), free_b)
 								res_v = (int("".join(dhd_res_buf) or "384") // 128) * 128
 								img_bytes = None
 
@@ -2356,7 +2392,7 @@ class PygameVisualEngine:
 
 							if panel.get("is_in_container") and panel.get("vfs_handler"):
 								if img_bytes is None:
-									img_bytes = ImageCreatorEngine.build_cmd_container_bytes("DHD", lbl, (mb_v * 1048576) // 512, res_v)
+									img_bytes = ImageCreatorEngine.build_cmd_container_bytes("DHD", lbl, blocks_val, res_v)
 								cbm_nm, _ = FileCopyEngine.sanitize_for_cbm_vfs(raw_fn, False, "PRG")
 								ok, msg = panel["vfs_handler"].write_file(cbm_nm, img_bytes, "PRG")
 								global_tui_state["command_buffer"] = msg
@@ -2366,8 +2402,12 @@ class PygameVisualEngine:
 									global_tui_state["command_buffer"] = "Create Image skipped."
 									return False
 								if ext == "DHD":
-									total_b = ImageCreatorEngine.write_dhd_to_file(out_path, lbl, (mb_v * 1048576) // 512, res_v)
-									global_tui_state["command_buffer"] = f"SUCCESS: Created '{raw_fn}' ({total_b} bytes)."
+									total_b = ImageCreatorEngine.write_dhd_to_file(
+										out_path, lbl, blocks_val, res_v,
+										dynamic=dhd_dynamic,
+										progress_cb=lambda msg: pg_show_copy_progress(1, 1, msg)
+									)
+									global_tui_state["command_buffer"] = f"SUCCESS: Created '{raw_fn}' ({total_b} bytes on disk)."
 								else:
 									with open(out_path, "wb") as f_out:
 										f_out.write(img_bytes)
@@ -2383,8 +2423,11 @@ class PygameVisualEngine:
 								label_buf.append(ch.upper())
 							elif active_field == 3 and len(id_buf) < 2:
 								id_buf.append(ch.upper())
-							elif active_field == 4 and ch.isdigit() and len(dnp_tracks_buf if ext == "DNP" else dhd_mb_buf) < 4:
-								(dnp_tracks_buf if ext == "DNP" else dhd_mb_buf).append(ch)
+						elif active_field == 4:
+							if ext == "DNP" and ch.isdigit() and len(dnp_tracks_buf) < 4:
+								dnp_tracks_buf.append(ch)
+							elif ext == "DHD" and (ch.isdigit() or ch.upper() in ("K", "M", "G", "B")) and len(dhd_mb_buf) < 8:
+								dhd_mb_buf.append(ch.upper())
 							elif active_field == 5 and ch.isdigit() and len(dhd_res_buf) < 5:
 								dhd_res_buf.append(ch)
 
@@ -2804,6 +2847,8 @@ class PygameVisualEngine:
 									global_tui_state["command_buffer"] = "ALERT: Mount a disk image first to open Sector Editor."
 							elif 30 <= col_c < 37:							# 5 Copy
 								FileCopyEngine.execute_copy(global_tui_state)
+							elif 47 <= col_c < 55:							# 8 Delete
+								FileDeleteEngine.execute_delete(global_tui_state, pg_confirm_delete)
 							elif 63 <= col_c < 74:							# 10 Quit
 								pygame.quit()
 								import sys
@@ -2830,12 +2875,18 @@ class PygameVisualEngine:
 												now_ms = pygame.time.get_ticks()
 												if last_updir_click["side"] == clicked_side and (now_ms - last_updir_click["ts"]) <= 450:
 														last_updir_click["side"] = None
-														SharedVFSController.execute_file_activation(global_tui_state, clicked_side)
+														SharedVFSController.execute_file_activation(
+															global_tui_state, active_side_key,
+															lambda msg: pg_show_copy_progress(1, 1, msg)
+														)
 												else:
 														last_updir_click["side"] = clicked_side
 														last_updir_click["ts"] = now_ms
 										elif already_sel:
-											SharedVFSController.execute_file_activation(global_tui_state, clicked_side)
+											SharedVFSController.execute_file_activation(
+												global_tui_state, active_side_key,
+												lambda msg: pg_show_copy_progress(1, 1, msg)
+											)
 							continue
 
 				elif event.type == pygame.MOUSEWHEEL:
@@ -3068,6 +3119,9 @@ class PygameVisualEngine:
 					elif event.key == pygame.K_F5:
 						FileCopyEngine.execute_copy(global_tui_state)
 						continue
+					elif event.key in (pygame.K_F8, pygame.K_DELETE):
+						FileDeleteEngine.execute_delete(global_tui_state, pg_confirm_delete)
+						continue
 					elif event.key in [pygame.K_F2, pygame.K_F9, pygame.K_m]:
 						global_tui_state["menu_mode"] = "MENU"
 						global_tui_state["active_menu_header_idx"] = 0
@@ -3144,6 +3198,10 @@ class PygameVisualEngine:
 									global_tui_state["menu_mode"] = "PANELS"
 									FileCopyEngine.execute_copy(global_tui_state)
 									continue
+							elif m_idx == 1 and i_idx == 2:
+								global_tui_state["menu_mode"] = "PANELS"
+								FileDeleteEngine.execute_delete(global_tui_state, pg_confirm_delete)
+								continue
 					elif mm_mode == "PYGAME_VIEWER":
 						v_ctx = global_tui_state.get("viewer_runtime_context", {})
 						disp_m = v_ctx.get("display_mode", "PROMPT")
@@ -3179,7 +3237,10 @@ class PygameVisualEngine:
 					elif event.key in [pygame.K_RETURN, pygame.K_KP_ENTER]:
 						# FIXED: Strip away all duplicated code and pass calculations directly to our shared, bug-free driver tracks!
 						active_side_key = global_tui_state["active_side"]
-						SharedVFSController.execute_file_activation(global_tui_state, active_side_key)
+						SharedVFSController.execute_file_activation(
+							global_tui_state, active_side_key,
+							lambda msg: pg_show_copy_progress(1, 1, msg)
+						)
 						continue
 
 		# --- PROTECTED SHUTDOWN GATEWAY PASS ---
@@ -7066,8 +7127,8 @@ class BaseCMDFloppyPlugin(BaseVFSHandler):
 					start_lba = self.sys_part_offset // 512
 					total_blocks = 12  
 				else:
-					if p_type == 0x00 and all(b == 0 for b in sec_bytes[off+5:off+21]):
-						continue 
+					if p_type == 0x00:
+						continue
 						
 					p_name_raw = sec_bytes[off + 5 : off + 21]
 					p_name_chars = []
@@ -7087,7 +7148,7 @@ class BaseCMDFloppyPlugin(BaseVFSHandler):
 					total_blocks = (sec_bytes[off + 29] << 16) | (sec_bytes[off + 30] << 8) | sec_bytes[off + 31]
 				
 				type_str = TYPE_LABELS.get(p_type, "FOR")
-				if p_type != 0x00:
+				if p_type not in (0x00, 0xFF):
 					total_allocated_blocks += total_blocks
 				
 				# Scale parameters precisely to 512-byte hardware blocks to match verified signatures
@@ -7120,7 +7181,9 @@ class BaseCMDFloppyPlugin(BaseVFSHandler):
 					"vfs_meta": part_node
 				})
 				p_count += 1
-				
+
+		total_fd_blocks = 3200 if self.format_type == "D2M" else 6400
+		self.free_sectors_count = max(0, total_fd_blocks - total_allocated_blocks)
 		return True
 
 	def navigate_forward(self, track, sector, name):
@@ -7352,9 +7415,9 @@ class DHDFileSystemPlugin(BaseVFSHandler):
 		dev_address_flag = active_config_block[0x1E1]
 		
 		# Pull the raw 24-bit split address registers from Zone 2 (For Master Slot d=0) [1.13]
-		max_platter_msb = active_config_block[0x138]
-		max_platter_mid = active_config_block[0x170]
-		max_platter_lsb = active_config_block[0x1A8]
+		max_platter_msb = active_config_block[0x139]
+		max_platter_mid = active_config_block[0x171]
+		max_platter_lsb = active_config_block[0x1A9]
 		
 		# Stitch the bytes together into a clean 24-bit logical block capacity integer
 		parsed_device_blocks = (max_platter_msb << 16) | (max_platter_mid << 8) | max_platter_lsb
@@ -7408,8 +7471,9 @@ class DHDFileSystemPlugin(BaseVFSHandler):
 					start_lba = (config_base_offset - 0x400) // 512
 					total_blocks = 0x90		 
 				else:
-					if p_type == 0x00 and all(b == 0 for b in sec_bytes[off+5:off+21]):
-						continue 
+					if p_type == 0x00:
+						continue
+
 						
 					p_name_raw = sec_bytes[off + 5 : off + 21]
 					p_name_chars = []
@@ -8353,12 +8417,14 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 
 	fmt_idx = 0
 	active_field = 0  # 0=Format, 1=Filename, 2=Label, 3=ID, 4=Size (DNP/DHD), 5=Reserved (DHD)
-	fname_buf = list("NEWDISK")
+	fname_buf = []
 	label_buf = list("NEW DISK")
 	id_buf = list("2A")
 	dnp_tracks_buf = list("16")
-	dhd_mb_buf = list("20")
+	dhd_mb_buf = list("20MB")
 	dhd_res_buf = list("384")
+	dhd_dynamic = True
+	err_msg = ""
 
 	max_y, max_x = stdscr.getmaxyx()
 	box_w, box_h = 64, 18
@@ -8368,7 +8434,7 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 	while True:
 		spec = fitting[fmt_idx]
 		ext = spec["ext"]
-		max_field = 5 if ext == "DHD" else (4 if ext == "DNP" else 3)
+		max_field = 6 if ext == "DHD" else (4 if ext == "DNP" else 3)
 		active_field = min(active_field, max_field)
 
 		stdscr.attron(curses.color_pair(4))
@@ -8383,19 +8449,26 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 		stdscr.addstr(sy + 1, sx + 3, f"CREATE DISK IMAGE ({target_side.upper()} PANEL)", curses.A_BOLD)
 		stdscr.addstr(sy + 2, sx + 2, "─" * (box_w - 4))
 
+		ext_suffix = "." + ext.lower()
 		rows = [
 			(0, f" Format	  : < {spec['label']} > "),
-			(1, f" File Name  : [ {''.join(fname_buf)} ] "),
-			(2, f" Disk Label : [ {''.join(label_buf)} ] "),
-			(3, f" Disk ID	  : [ {''.join(id_buf)} ] "),
+			(1, f" File Name  : [ {''.join(fname_buf):<16} ]{ext_suffix} "),
 		]
+		if ext not in ("D2M", "D4M", "DHD"):
+			rows.append((2, f" Disk Label : [ {''.join(label_buf)} ] "))
+			rows.append((3, f" Disk ID	  : [ {''.join(id_buf)} ] "))
+
 		if ext == "DNP":
 			max_t = min(255, max(2, free_b // 65536))
 			rows.append((4, f" Tracks	  : [ {''.join(dnp_tracks_buf)} ] (2-{max_t}, 64KB/trk) "))
 		elif ext == "DHD":
-			max_mb = min(8192, max(20, free_b // 1048576))
-			rows.append((4, f" Size (MB)  : [ {''.join(dhd_mb_buf)} ] (20-{max_mb} MB) "))
+			rows.append((4, f" Drive Size : [ {''.join(dhd_mb_buf)} ] (75KB - 8G) "))
 			rows.append((5, f" Sys Start  : [ {''.join(dhd_res_buf)} ] (128-blk step, 384=def) "))
+			mode_lbl = "Dynamic (Expanding)" if dhd_dynamic else "Full Size (Pre-allocated)"
+			rows.append((6, f" Image Mode : < {mode_lbl} > "))
+		valid_fields = [r[0] for r in rows]
+		if active_field not in valid_fields:
+			active_field = valid_fields[0]
 
 		for idx, (f_id, txt) in enumerate(rows):
 			attr = curses.color_pair(3) if active_field == f_id else curses.color_pair(4)
@@ -8405,26 +8478,33 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 			res_val = int("".join(dhd_res_buf) or "0")
 			if res_val < 384:
 				stdscr.addstr(sy + 12, sx + 3, "Warning: < 384 reserved blocks may fail in VICE.", curses.color_pair(4) | curses.A_BOLD)
+		if err_msg:
+			stdscr.addstr(sy + 13, sx + 3, f"{err_msg:<{box_w - 6}}"[:box_w - 6], curses.color_pair(2) | curses.A_BOLD)
 
-		footer = " [UP/DN] Field │ [L/R] Format │ [ENTER] Create │ [ESC] Cancel "
+		footer = " [UP/DN] Field | [L/R] Opt | [ENTER] Create | [ESC] Cancel "
 		stdscr.addstr(sy + 15, sx + max(2, (box_w - len(footer)) // 2), footer[:box_w - 4], curses.A_REVERSE)
 		stdscr.attroff(curses.color_pair(4))
 		stdscr.refresh()
 
 		k = stdscr.getch()
+		err_msg = ""
 		if k == 27:
 			app_state["command_buffer"] = "Create Image cancelled."
 			return False
 		if k == curses.KEY_UP:
-			active_field = (active_field - 1) % (max_field + 1)
+			cur_pos = valid_fields.index(active_field) if active_field in valid_fields else 0
+			active_field = valid_fields[(cur_pos - 1) % len(valid_fields)]
 		elif k == curses.KEY_DOWN:
-			active_field = (active_field + 1) % (max_field + 1)
+			cur_pos = valid_fields.index(active_field) if active_field in valid_fields else 0
+			active_field = valid_fields[(cur_pos + 1) % len(valid_fields)]
 		elif active_field == 0 and k in (curses.KEY_LEFT, curses.KEY_RIGHT, 32):
 			fmt_idx = (fmt_idx + (-1 if k == curses.KEY_LEFT else 1)) % len(fitting)
 		elif active_field == 5 and k in (curses.KEY_LEFT, curses.KEY_RIGHT):
 			cur_s = (int("".join(dhd_res_buf) or "384") // 128) * 128
 			cur_s = max(0, cur_s + (-128 if k == curses.KEY_LEFT else 128))
 			dhd_res_buf[:] = list(str(cur_s))
+		elif active_field == 6 and k in (curses.KEY_LEFT, curses.KEY_RIGHT, 32):
+			dhd_dynamic = not dhd_dynamic
 		elif k in (8, 127, 263, curses.KEY_BACKSPACE):
 			buf_map = {1: fname_buf, 2: label_buf, 3: id_buf, 4: (dnp_tracks_buf if ext == "DNP" else dhd_mb_buf), 5: dhd_res_buf}
 			if active_field in buf_map and buf_map[active_field]:
@@ -8437,12 +8517,25 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 				label_buf.append(ch.upper())
 			elif active_field == 3 and len(id_buf) < 2:
 				id_buf.append(ch.upper())
-			elif active_field == 4 and ch.isdigit() and len(dnp_tracks_buf if ext == "DNP" else dhd_mb_buf) < 4:
-				(dnp_tracks_buf if ext == "DNP" else dhd_mb_buf).append(ch)
+			elif active_field == 4:
+				if ext == "DNP" and ch.isdigit() and len(dnp_tracks_buf) < 4:
+					dnp_tracks_buf.append(ch)
+				elif ext == "DHD" and (ch.isdigit() or ch.upper() in ("K", "M", "G", "B")) and len(dhd_mb_buf) < 8:
+					dhd_mb_buf.append(ch.upper())
 			elif active_field == 5 and ch.isdigit() and len(dhd_res_buf) < 5:
 				dhd_res_buf.append(ch)
 		elif k in (10, 13):
-			raw_fn = "".join(fname_buf).strip() or "NEWDISK"
+			raw_fn = "".join(fname_buf).strip()
+			if not raw_fn:
+				err_msg = "ERROR: Please enter a file name first."
+				continue
+			ext_dot = "." + ext.lower()
+			if raw_fn.lower().endswith(ext_dot):
+				raw_fn = raw_fn[:-len(ext_dot)].strip()
+			if not raw_fn:
+				err_msg = "ERROR: Please enter a file name first."
+				continue
+
 			lbl = "".join(label_buf).strip() or "NEW DISK"
 			did = ("".join(id_buf).strip() or spec["dos_ver"])[:2]
 
@@ -8461,8 +8554,11 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 			elif ext in ("D2M", "D4M"):
 				img_bytes = ImageCreatorEngine.build_cmd_container_bytes(ext, lbl)
 			else:
-				max_mb = min(8192, max(20, free_b // 1048576))
-				mb_val = max(20, min(max_mb, int("".join(dhd_mb_buf) or "20")))
+				avail_limit = (16777213 * 512) if dhd_dynamic else free_b
+				ok_sz, blocks_val, sz_err = ImageCreatorEngine.validate_dhd_size("".join(dhd_mb_buf), avail_limit)
+				if not ok_sz:
+					err_msg = sz_err
+					continue
 				res_val = (int("".join(dhd_res_buf) or "384") // 128) * 128
 				img_bytes = None
 
@@ -8472,7 +8568,7 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 
 			if panel.get("is_in_container") and panel.get("vfs_handler"):
 				if img_bytes is None:
-					img_bytes = ImageCreatorEngine.build_cmd_container_bytes("DHD", lbl, (mb_val * 1048576) // 512, res_val)
+					img_bytes = ImageCreatorEngine.build_cmd_container_bytes("DHD", lbl, blocks_val, res_val)
 				cbm_nm, _ = FileCopyEngine.sanitize_for_cbm_vfs(raw_fn, False, "PRG")
 				ok, msg = panel["vfs_handler"].write_file(cbm_nm, img_bytes, "PRG")
 				app_state["command_buffer"] = msg
@@ -8482,8 +8578,12 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 					app_state["command_buffer"] = "Create Image skipped."
 					return False
 				if ext == "DHD":
-					total_b = ImageCreatorEngine.write_dhd_to_file(out_path, lbl, (mb_val * 1048576) // 512, res_val)
-					app_state["command_buffer"] = f"SUCCESS: Created '{raw_fn}' ({total_b} bytes)."
+					total_b = ImageCreatorEngine.write_dhd_to_file(
+						out_path, lbl, blocks_val, res_val,
+						dynamic=dhd_dynamic,
+						progress_cb=lambda msg: tui_show_copy_progress(stdscr, 1, 1, msg)
+					)
+					app_state["command_buffer"] = f"SUCCESS: Created '{raw_fn}' ({total_b} bytes on disk)."
 				else:
 					with open(out_path, "wb") as f_out:
 						f_out.write(img_bytes)
@@ -9602,7 +9702,7 @@ def main_orchestration_loop(stdscr):
 					items.append(" Create Image ")
 
 			elif m_idx == 1:
-				items = [" View File ", " Copy File Out ", " Delete Node "]
+				items = [" View File ", " Copy File Out ", " Delete "]
 			elif m_idx == 2:
 				items = [" Mount Archive ", " Run Script Macro "]
 			elif m_idx == 3:
@@ -10028,7 +10128,10 @@ def main_orchestration_loop(stdscr):
 		elif key_stroke == 10 or key_stroke == 13 or key_stroke == 343: # Enter pressed on directory panels rows
 			# FIXED: All old duplicated code sections are swept out to run off our pristine, unified driver center core!
 			active_side_key = app_state["active_side"]
-			SharedVFSController.execute_file_activation(app_state, active_side_key)
+			SharedVFSController.execute_file_activation(
+				app_state, active_side_key,
+				lambda msg: tui_show_copy_progress(stdscr, 1, 1, msg)
+			)
 			continue
 		elif key_stroke == ord('m') or key_stroke == ord('M') or key_stroke == (curses.KEY_F0 + 2) or key_stroke == (curses.KEY_F0 + 9):
 			# If we are already running in standard TUI mode, open the native Curses action dropdown overlays!
@@ -10456,8 +10559,8 @@ class ImageCreatorEngine:
 		{"ext": "D71", "label": "1571 Double-Sided (.d71)",	   "fixed_bytes": 349696,  "dos_ver": "2A"},
 		{"ext": "D81", "label": "1581 3.5-Inch Disk (.d81)",   "fixed_bytes": 819200,  "dos_ver": "3D"},
 		{"ext": "DNP", "label": "CMD Native Partition (.dnp)", "fixed_bytes": None,	   "dos_ver": "1H"},
-		{"ext": "D2M", "label": "CMD FD-2000 Image (.d2m)",	   "fixed_bytes": 1638400, "dos_ver": "1H"},
-		{"ext": "D4M", "label": "CMD FD-4000 Image (.d4m)",	   "fixed_bytes": 3276800, "dos_ver": "1H"},
+		{"ext": "D2M", "label": "CMD FD-2000 Image (.d2m)",	   "fixed_bytes": 1658880, "dos_ver": "1H"},
+		{"ext": "D4M", "label": "CMD FD-4000 Image (.d4m)",	   "fixed_bytes": 3317760, "dos_ver": "1H"},
 		{"ext": "DHD", "label": "CMD Hard Drive Image (.dhd)", "fixed_bytes": None,	   "dos_ver": "1H"},
 	]
 
@@ -10497,7 +10600,7 @@ class ImageCreatorEngine:
 		for spec in ImageCreatorEngine.FORMAT_SPECS:
 			min_req = spec["fixed_bytes"]
 			if min_req is None:
-				min_req = 131072 if spec["ext"] == "DNP" else 20971520
+				min_req = 131072 if spec["ext"] == "DNP" else 76800
 			if free_b >= min_req:
 				fitting.append(spec)
 		return fitting, free_b
@@ -10698,19 +10801,38 @@ class ImageCreatorEngine:
 	def build_cmd_container_bytes(ext, disk_label, total_blocks=40960, sys_start_lba=384):
 		fmt = ext.upper()
 		if fmt in ("D2M", "D4M"):
-			buf = bytearray(1638400 if fmt == "D2M" else 3276800)
-			pt_off = 0x190800 if fmt == "D2M" else 0x320800
-			dev_off = 0x190500 if fmt == "D2M" else 0x320500
-			sig_off = 0x190900 if fmt == "D2M" else 0x320900
-			sig_bytes = b"CMD FD-2000" if fmt == "D2M" else b"CMD FD-4000"
+			buf = bytearray(1658880 if fmt == "D2M" else 3317760)
+			t81 = 0x190000 if fmt == "D2M" else 0x320000
+			blocks = 3200 if fmt == "D2M" else 6400
 
-			buf[dev_off + 0xE1] = 12
-			buf[sig_off : sig_off + len(sig_bytes)] = sig_bytes
-			sys_lba, sys_len = pt_off // 512, 12
-			buf[pt_off + 2] = 0xFF
-			buf[pt_off + 5 : pt_off + 21] = ImageCreatorEngine._petscii_pad("SYSTEM", 16, 0xA0)
-			buf[pt_off + 21 : pt_off + 24] = bytes([(sys_lba >> 16) & 0xFF, (sys_lba >> 8) & 0xFF, sys_lba & 0xFF])
-			buf[pt_off + 29 : pt_off + 32] = bytes([(sys_len >> 16) & 0xFF, (sys_len >> 8) & 0xFF, sys_len & 0xFF])
+			cfg = t81 + 0x0500
+			for slot_i in range(4):
+				s_off = cfg + (slot_i * 56)
+				buf[s_off] = 0x00
+				buf[s_off + 1 : s_off + 56] = b"\xFF" * 55
+
+			buf[cfg + 0x38] = 0x00
+			buf[cfg + 0x39] = (blocks >> 16) & 0xFF
+			buf[cfg + 0x70] = 0x00
+			buf[cfg + 0x71] = (blocks >> 8) & 0xFF
+			buf[cfg + 0xA8] = 0x00
+			buf[cfg + 0xA9] = blocks & 0xFF
+
+			buf[cfg + 0xE0 : cfg + 0xF0] = bytes([0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+			buf[cfg + 0xF0 : cfg + 0x100] = b"CMD FD SERIES   "
+
+			pt_base = t81 + 0x0800
+			for sec_i in range(4):
+				sec_off = pt_base + (sec_i * 256)
+				if sec_i < 3:
+					buf[sec_off] = 0x01
+					buf[sec_off + 1] = sec_i + 1
+				else:
+					buf[sec_off] = 0x00
+					buf[sec_off + 1] = 0xFF
+
+			buf[pt_base + 2 : pt_base + 5] = bytes([0xFF, 0x00, 0x00])
+			buf[pt_base + 5 : pt_base + 21] = ImageCreatorEngine._petscii_pad("SYSTEM", 16, 0xA0)
 			return bytes(buf)
 
 		# DHD: Enforce 128-block increment for System Starting Block (default 384) & 20 MB minimum
@@ -10733,29 +10855,90 @@ class ImageCreatorEngine:
 		buf[base + 0x7E00 : base + 0x7E00 + len(geos_bin)] = geos_bin
 
 		# 2. Populate config+0x100..0x200 hardware table & CMD HD signature
+		# 2. Populate config+0x100..0x200 hardware table (verified against VICE CREATE SYS)
 		for slot_i in range(4):
 			s_off = cfg + 0x100 + (slot_i * 56)
 			buf[s_off] = 0x00
-			buf[s_off + 1] = 0xFE if slot_i == 3 else 0xFF
-			buf[s_off + 2 : s_off + 56] = b"\xFF" * 54
+			buf[s_off + 1 : s_off + 56] = b"\xFF" * 55
+
+		# Stamp 24-bit block capacity across the 3 striped 16-bit big-endian registers
+		buf[cfg + 0x138] = 0x00
+		buf[cfg + 0x139] = (blocks >> 16) & 0xFF
+		buf[cfg + 0x170] = 0x00
+		buf[cfg + 0x171] = (blocks >> 8) & 0xFF
+		buf[cfg + 0x1A8] = 0x00
+		buf[cfg + 0x1A9] = blocks & 0xFF
 
 		buf[cfg + 0x1E0 : cfg + 0x1F0] = bytes([0x00, 0x0C, 0x01, 0x01, 0x0C, 0x80, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
 		buf[cfg + 0x1F0 : cfg + 0x1F8] = b"CMD HD  "
 		buf[cfg + 0x1F8 : cfg + 0x200] = bytes([0x8D, 0x03, 0x88, 0x8E, 0x02, 0x88, 0xEA, 0x60])
 
-		# 3. Populate Master Partition Table Slot 0 (SYSTEM, 0x90 blocks) at base + 0x10000
-		pt_off = base + 0x10000
-		buf[pt_off : pt_off + 5] = bytes([0x01, 0x01, 0xFF, 0x00, 0x00])
-		buf[pt_off + 5 : pt_off + 21] = ImageCreatorEngine._petscii_pad("SYSTEM", 16, 0xA0)
-		buf[pt_off + 21 : pt_off + 24] = bytes([(start_lba >> 16) & 0xFF, (start_lba >> 8) & 0xFF, start_lba & 0xFF])
-		buf[pt_off + 29 : pt_off + 32] = bytes([0x00, 0x00, 0x90])
+		# 3. Populate Master Partition Table 32-sector chain (01 01 .. 01 1F .. 00 FF) & Slot 0 (SYSTEM)
+		pt_base = base + 0x10000
+		for sec_i in range(32):
+			sec_off = pt_base + (sec_i * 256)
+			if sec_i < 31:
+				buf[sec_off] = 0x01
+				buf[sec_off + 1] = sec_i + 1
+			else:
+				buf[sec_off] = 0x00
+				buf[sec_off + 1] = 0xFF
+
+		buf[pt_base + 2 : pt_base + 5] = bytes([0xFF, 0x00, 0x00])
+		buf[pt_base + 5 : pt_base + 21] = ImageCreatorEngine._petscii_pad("SYSTEM", 16, 0xA0)
+		buf[pt_base + 21 : pt_base + 24] = bytes([(start_lba >> 16) & 0xFF, (start_lba >> 8) & 0xFF, start_lba & 0xFF])
+		buf[pt_base + 29 : pt_base + 32] = bytes([0x00, 0x00, 0x90])
 		return bytes(buf)
 
 	@staticmethod
-	def build_dhd_system_prefix(disk_label, total_blocks=40960, sys_start_lba=384):
-		"""Builds just the initial SYSTEM prefix (up to base + 0x12000) and returns (prefix_bytes, total_bytes)."""
+	def validate_dhd_size(size_str, max_free_bytes):
+		raw = str(size_str or "").strip().upper()
+		digits = "".join(c for c in raw if c.isdigit())
+		if not digits:
+			return False, 0, "ERROR: Enter a valid size (e.g. 75KB, 20MB, 8G)."
+		val = int(digits)
+		if "K" in raw:
+			total_b = val * 1024
+		elif "G" in raw:
+			total_b = val * 1073741824
+		else:
+			total_b = val * 1048576
+
+		min_b = 76800
+		hw_max_b = 16777213 * 512	   # 8,589,933,056 bytes (24-bit CMD-HD limit)
+		user_8g_b = 8 * 1073741824	   # 8,589,934,592 bytes (nominal 8 GB)
+		if total_b < min_b:
+			return False, 0, "ERROR: Minimum DHD size is 75KB (76,800 bytes)."
+		if total_b > user_8g_b:
+			return False, 0, "ERROR: Maximum DHD size is 8G (8,589,933,056 bytes)."
+		if total_b > hw_max_b:
+			total_b = hw_max_b
+		if total_b > int(max_free_bytes):
+			return False, 0, "ERROR: Size exceeds available free space on destination."
+		return True, max(150, (total_b + 511) // 512), ""
+
+	@staticmethod
+	def parse_dhd_size_to_blocks(size_str, max_free_bytes):
+		raw = str(size_str or "20MB").strip().upper()
+		digits = "".join(c for c in raw if c.isdigit())
+		val = int(digits) if digits else 20
+		if "K" in raw:
+			total_b = val * 1024
+		elif "G" in raw:
+			total_b = val * 1073741824
+		else:
+			total_b = val * 1048576
+
+		min_b = 76800
+		max_b = min(16777213 * 512, max(min_b, int(max_free_bytes)))
+		clamped_b = max(min_b, min(max_b, total_b))
+		return max(150, (clamped_b + 511) // 512)
+
+	@staticmethod
+	def build_dhd_system_prefix(disk_label, total_blocks=40960, sys_start_lba=384, dynamic=True):
+		"""Builds the SYSTEM prefix and stamps logical platter size into Zone 2 registers."""
 		start_lba = max(0, (int(sys_start_lba) // 128) * 128)
-		blocks = max(40960, int(total_blocks))
+		blocks = max(150, min(16777213, int(total_blocks)))
 		base = start_lba * 512
 		if blocks * 512 < base + 0x12000:
 			blocks = ((base + 0x12000) + 511) // 512
@@ -10771,32 +10954,59 @@ class ImageCreatorEngine:
 		buf[base + 0x0E00 : base + 0x0E00 + len(hdos_bin)] = hdos_bin
 		buf[base + 0x7E00 : base + 0x7E00 + len(geos_bin)] = geos_bin
 
+		# 2. Populate config+0x100..0x200 hardware table (verified against VICE CREATE SYS)
 		for slot_i in range(4):
 			s_off = cfg + 0x100 + (slot_i * 56)
 			buf[s_off] = 0x00
-			buf[s_off + 1] = 0xFE if slot_i == 3 else 0xFF
-			buf[s_off + 2 : s_off + 56] = b"\xFF" * 54
+			buf[s_off + 1 : s_off + 56] = b"\xFF" * 55
+
+		# Stamp 24-bit block capacity across the 3 striped 16-bit big-endian registers
+		buf[cfg + 0x138] = 0x00
+		buf[cfg + 0x139] = (blocks >> 16) & 0xFF
+		buf[cfg + 0x170] = 0x00
+		buf[cfg + 0x171] = (blocks >> 8) & 0xFF
+		buf[cfg + 0x1A8] = 0x00
+		buf[cfg + 0x1A9] = blocks & 0xFF
 
 		buf[cfg + 0x1E0 : cfg + 0x1F0] = bytes([0x00, 0x0C, 0x01, 0x01, 0x0C, 0x80, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
 		buf[cfg + 0x1F0 : cfg + 0x1F8] = b"CMD HD  "
 		buf[cfg + 0x1F8 : cfg + 0x200] = bytes([0x8D, 0x03, 0x88, 0x8E, 0x02, 0x88, 0xEA, 0x60])
 
-		pt_off = base + 0x10000
-		buf[pt_off : pt_off + 5] = bytes([0x01, 0x01, 0xFF, 0x00, 0x00])
-		buf[pt_off + 5 : pt_off + 21] = ImageCreatorEngine._petscii_pad("SYSTEM", 16, 0xA0)
-		buf[pt_off + 21 : pt_off + 24] = bytes([(start_lba >> 16) & 0xFF, (start_lba >> 8) & 0xFF, start_lba & 0xFF])
-		buf[pt_off + 29 : pt_off + 32] = bytes([0x00, 0x00, 0x90])
+		# 3. Populate Master Partition Table 32-sector chain (01 01 .. 01 1F .. 00 FF) & Slot 0 (SYSTEM)
+		pt_base = base + 0x10000
+		for sec_i in range(32):
+			sec_off = pt_base + (sec_i * 256)
+			if sec_i < 31:
+				buf[sec_off] = 0x01
+				buf[sec_off + 1] = sec_i + 1
+			else:
+				buf[sec_off] = 0x00
+				buf[sec_off + 1] = 0xFF
+
+		buf[pt_base + 2 : pt_base + 5] = bytes([0xFF, 0x00, 0x00])
+		buf[pt_base + 5 : pt_base + 21] = ImageCreatorEngine._petscii_pad("SYSTEM", 16, 0xA0)
+		buf[pt_base + 21 : pt_base + 24] = bytes([(start_lba >> 16) & 0xFF, (start_lba >> 8) & 0xFF, start_lba & 0xFF])
+		buf[pt_base + 29 : pt_base + 32] = bytes([0x00, 0x00, 0x90])
 		return bytes(buf), blocks * 512
 
 	@staticmethod
-	def write_dhd_to_file(out_path, disk_label, total_blocks=40960, sys_start_lba=384):
-		prefix, total_bytes = ImageCreatorEngine.build_dhd_system_prefix(disk_label, total_blocks, sys_start_lba)
+	def write_dhd_to_file(out_path, disk_label, total_blocks=40960, sys_start_lba=384, dynamic=True, progress_cb=None):
+		prefix, total_bytes = ImageCreatorEngine.build_dhd_system_prefix(disk_label, total_blocks, sys_start_lba, dynamic=dynamic)
 		with open(out_path, "wb") as f_out:
 			f_out.write(prefix)
-			if total_bytes > len(prefix):
-				f_out.seek(total_bytes - 1)
-				f_out.write(b"\x00")
-		return total_bytes
+			if not dynamic and total_bytes > len(prefix):
+				remaining = total_bytes - len(prefix)
+				chunk = b"\x00" * (4 * 1024 * 1024)
+				written = 0
+				while remaining > 0:
+					step = min(len(chunk), remaining)
+					f_out.write(chunk if step == len(chunk) else (b"\x00" * step))
+					remaining -= step
+					written += step
+					if progress_cb and total_bytes > 67108864:
+						pct = min(100, int(((len(prefix) + written) * 100) / total_bytes))
+						progress_cb(f"Allocating Full-Size DHD... {pct}%")
+		return len(prefix) if dynamic else total_bytes
 
 # ----------------------------------------------------------------------------
 # MODULE: src/07_app_runtime/99_main_entry.py

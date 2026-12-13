@@ -82,8 +82,8 @@ class BaseCMDFloppyPlugin(BaseVFSHandler):
 					start_lba = self.sys_part_offset // 512
 					total_blocks = 12  
 				else:
-					if p_type == 0x00 and all(b == 0 for b in sec_bytes[off+5:off+21]):
-						continue 
+					if p_type == 0x00:
+						continue
 						
 					p_name_raw = sec_bytes[off + 5 : off + 21]
 					p_name_chars = []
@@ -103,7 +103,7 @@ class BaseCMDFloppyPlugin(BaseVFSHandler):
 					total_blocks = (sec_bytes[off + 29] << 16) | (sec_bytes[off + 30] << 8) | sec_bytes[off + 31]
 				
 				type_str = TYPE_LABELS.get(p_type, "FOR")
-				if p_type != 0x00:
+				if p_type not in (0x00, 0xFF):
 					total_allocated_blocks += total_blocks
 				
 				# Scale parameters precisely to 512-byte hardware blocks to match verified signatures
@@ -136,7 +136,9 @@ class BaseCMDFloppyPlugin(BaseVFSHandler):
 					"vfs_meta": part_node
 				})
 				p_count += 1
-				
+
+		total_fd_blocks = 3200 if self.format_type == "D2M" else 6400
+		self.free_sectors_count = max(0, total_fd_blocks - total_allocated_blocks)
 		return True
 
 	def navigate_forward(self, track, sector, name):

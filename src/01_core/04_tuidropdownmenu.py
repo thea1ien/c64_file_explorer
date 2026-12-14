@@ -38,6 +38,8 @@ class TUIDropDownMenu:
 				menu_items = [" Rescan Directory "]
 			if ImageCreatorEngine.is_panel_writable(true_panel):
 				menu_items.append(" Create Image ")
+			if SubdirCreatorEngine.get_panel_mkdir_mode(true_panel) is not None:
+				menu_items.append(" Make Subdir ")
 			if CMDPartitionManager.is_cmd_pt_view(true_panel):
 				menu_items.extend([" Create New Partition ", " Delete Partition ", " Partition Cleanup "])
 

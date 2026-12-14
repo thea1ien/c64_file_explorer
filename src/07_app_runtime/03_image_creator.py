@@ -61,6 +61,30 @@ class ImageCreatorEngine:
 		return fitting, free_b
 
 	@staticmethod
+	def get_all_formats_with_fit(panel):
+		"""Returns (all_specs_with_fit_meta, free_bytes, is_vfs)."""
+		free_b = ImageCreatorEngine.get_available_free_bytes(panel)
+		is_vfs = bool(panel and panel.get("is_in_container"))
+		out = []
+		for spec in ImageCreatorEngine.FORMAT_SPECS:
+			min_req = spec["fixed_bytes"]
+			if min_req is None:
+				min_req = 131072 if spec["ext"] == "DNP" else 76800
+			req_cbm = (min_req + 253) // 254
+			if is_vfs:
+				req_str = f"{req_cbm} free CBM blocks"
+			elif min_req >= 1048576:
+				req_str = f"{min_req / 1048576:.1f} MB free"
+			else:
+				req_str = f"{(min_req + 1023) // 1024} KB free"
+			entry = dict(spec)
+			entry["min_req_bytes"] = min_req
+			entry["can_fit"] = (free_b >= min_req)
+			entry["req_text"] = f"Need at least {req_str} to create {spec['ext']}."
+			out.append(entry)
+		return out, free_b, is_vfs
+
+	@staticmethod
 	def _petscii_pad(text, length=16, pad_byte=0xA0):
 		clean = str(text or "").upper()[:length]
 		out = bytearray([pad_byte] * length)
@@ -290,9 +314,9 @@ class ImageCreatorEngine:
 			buf[pt_base + 5 : pt_base + 21] = ImageCreatorEngine._petscii_pad("SYSTEM", 16, 0xA0)
 			return bytes(buf)
 
-		# DHD: Enforce 128-block increment for System Starting Block (default 384) & 20 MB minimum
+		# DHD: Enforce 128-block increment for System Starting Block & 150-block (75KB) minimum
 		start_lba = max(0, (int(sys_start_lba) // 128) * 128)
-		blocks = max(40960, int(total_blocks))
+		blocks = max(150, min(16777213, int(total_blocks)))
 		base = start_lba * 512
 		if blocks * 512 < base + 0x12000:
 			blocks = ((base + 0x12000) + 511) // 512
@@ -346,7 +370,7 @@ class ImageCreatorEngine:
 		return bytes(buf)
 
 	@staticmethod
-	def validate_dhd_size(size_str, max_free_bytes):
+	def validate_dhd_size(size_str, max_free_bytes, sys_start_lba=384):
 		raw = str(size_str or "").strip().upper()
 		digits = "".join(c for c in raw if c.isdigit())
 		if not digits:
@@ -360,8 +384,8 @@ class ImageCreatorEngine:
 			total_b = val * 1048576
 
 		min_b = 76800
-		hw_max_b = 16777213 * 512	   # 8,589,933,056 bytes (24-bit CMD-HD limit)
-		user_8g_b = 8 * 1073741824	   # 8,589,934,592 bytes (nominal 8 GB)
+		hw_max_b = 16777213 * 512	   # 8,589,933,056 bytes
+		user_8g_b = 8 * 1073741824	   # 8,589,934,592 bytes
 		if total_b < min_b:
 			return False, 0, "ERROR: Minimum DHD size is 75KB (76,800 bytes)."
 		if total_b > user_8g_b:
@@ -370,7 +394,13 @@ class ImageCreatorEngine:
 			total_b = hw_max_b
 		if total_b > int(max_free_bytes):
 			return False, 0, "ERROR: Size exceeds available free space on destination."
-		return True, max(150, (total_b + 511) // 512), ""
+
+		blocks = max(150, (total_b + 511) // 512)
+		start_lba = max(0, (int(sys_start_lba) // 128) * 128)
+		if start_lba + 144 > blocks:
+			min_req_kb = ((start_lba + 144) * 512 + 1023) // 1024
+			return False, 0, f"ERROR: Sys Start {start_lba} requires >= {min_req_kb}KB drive size."
+		return True, blocks, ""
 
 	@staticmethod
 	def parse_dhd_size_to_blocks(size_str, max_free_bytes):

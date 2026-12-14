@@ -851,6 +851,19 @@ class SharedVFSController:
 	and path manipulation routines shared equally by both TUI and Pygame frontends.
 	"""
 	@staticmethod
+	def _sync_dnp_header_label(panel, app_state, inner_h):
+		hdr_sec = inner_h.read_virtual_sector(inner_h.current_track, inner_h.current_sector)
+		if hdr_sec and len(hdr_sec) >= 28:
+			lbl_chars = [chr(b) if 32 <= b <= 126 else " " for b in hdr_sec[4:20]]
+			id_chars = [chr(b) if 32 <= b <= 126 else " " for b in hdr_sec[22:27]]
+			lbl_str = "".join(lbl_chars).ljust(16)[:16]
+			id_str = "".join(id_chars).strip() or "1H"
+			msg = f'0 "{lbl_str}" {id_str}'
+			panel["disk_label_msg"] = msg
+			if "active_panel" in app_state and app_state["active_panel"] in app_state:
+				app_state[app_state["active_panel"]]["disk_label_msg"] = msg
+
+	@staticmethod
 	def execute_file_activation(app_state, side_key, progress_fn=None):
 		"""Unified router handling Enter/Return operations across all interface modes."""
 		panel = app_state[side_key]
@@ -876,14 +889,17 @@ class SharedVFSController:
 					panel["file_list"] = parent_container.file_list
 					panel["disk_label_msg"] = getattr(parent_container, "disk_label_msg", f"12 \"{parent_container.format_type} SYSTEM\"")
 					panel["free_sectors_count"] = getattr(parent_container, "free_sectors_count", 0)
-					
+					panel["active_partition_prefix"] = ""
+					panel["current_path"] = f"VFS://{panel.get('archive_root', '')}"
 					if "active_panel" in app_state and app_state["active_panel"] in app_state:
 						target_panel_state = app_state[app_state["active_panel"]]
 						target_panel_state["vfs_handler"] = parent_container
 						target_panel_state["file_list"] = parent_container.file_list
 						target_panel_state["disk_label_msg"] = panel["disk_label_msg"]
 						target_panel_state["free_sectors_count"] = panel["free_sectors_count"]
-						
+						target_panel_state["active_partition_prefix"] = ""
+						target_panel_state["current_path"] = panel["current_path"]
+
 					panel["highlight_index"] = 0
 					panel["top_visible_row"] = 0
 					return True
@@ -902,14 +918,19 @@ class SharedVFSController:
 					panel["file_list"] = nested_res.file_list
 					panel["disk_label_msg"] = getattr(nested_res, "disk_label_msg", panel.get("disk_label_msg", ""))
 					panel["free_sectors_count"] = getattr(nested_res, "free_sectors_count", 0)
-					
+					part_num = int(sel_item.get("sector", 0))
+					part_clean = str(sel_item.get("name", "")).strip()
+					part_prefix = f"VFS://{panel.get('archive_root', '')}/{part_num:03d}-{part_clean}"
+					panel["active_partition_prefix"] = part_prefix
+					panel["current_path"] = part_prefix
 					if "active_panel" in app_state and app_state["active_panel"] in app_state:
 						target_panel_state = app_state[app_state["active_panel"]]
 						target_panel_state["vfs_handler"] = nested_res
 						target_panel_state["file_list"] = nested_res.file_list
 						target_panel_state["disk_label_msg"] = panel["disk_label_msg"]
 						target_panel_state["free_sectors_count"] = panel["free_sectors_count"]
-						
+						target_panel_state["active_partition_prefix"] = part_prefix
+						target_panel_state["current_path"] = part_prefix
 					panel["highlight_index"] = 0
 					panel["top_visible_row"] = 0
 					return True
@@ -1020,15 +1041,14 @@ class SharedVFSController:
 						# FIXED: Drops "ROOT" placeholder completely to prevent path array bloat
 						inner_h.current_path = "\\".join(path_segments[:-1]) if len(path_segments) > 1 else ""
 						
-					# FIXED: Enforces clear single-backslash separators and strips out rogue duplicate empty nodes completely
+					base_vfs = panel.get("active_partition_prefix") or f"VFS://{panel['archive_root']}"
 					if inner_h.current_path == "" or inner_h.current_path == "\\":
-						panel["current_path"] = f"VFS://{panel['archive_root']}"
+						panel["current_path"] = base_vfs
 					else:
-						# Strip off any accidental double backslashes gracefully during generation sweeps
 						clean_sub_path = inner_h.current_path.lstrip("\\")
-						panel["current_path"] = f"VFS://{panel['archive_root']}\\{clean_sub_path}"
-						
+						panel["current_path"] = f"{base_vfs}\\{clean_sub_path}"
 					panel["file_list"] = TUIController.mine_dnp_entries(inner_h, inner_h.current_track, inner_h.current_sector)
+					SharedVFSController._sync_dnp_header_label(panel, app_state, inner_h)
 				else:
 					# Clean .d64 exit strategy: drop back directly into the physical host path location
 					panel["current_path"] = panel["backed_host_path"]
@@ -1067,14 +1087,15 @@ class SharedVFSController:
 					inner_h.current_path = sanitized_path
 					
 					# FIXED: Enforces clear single-backslash separators and strips out rogue duplicate empty nodes completely
+					base_vfs = panel.get("active_partition_prefix") or f"VFS://{panel['archive_root']}"
 					if inner_h.current_path == "" or inner_h.current_path == "\\":
-						panel["current_path"] = f"VFS://{panel['archive_root']}"
+						panel["current_path"] = base_vfs
 					else:
-						# Strip off any accidental double backslashes gracefully during generation sweeps
 						clean_sub_path = inner_h.current_path.lstrip("\\")
-						panel["current_path"] = f"VFS://{panel['archive_root']}\\{clean_sub_path}"
+						panel["current_path"] = f"{base_vfs}\\{clean_sub_path}"
 						
 					panel["file_list"] = TUIController.mine_dnp_entries(inner_h, inner_h.current_track, inner_h.current_sector)
+					SharedVFSController._sync_dnp_header_label(panel, app_state, inner_h)
 			else:
 				# Native workstation folder dive forward 
 				target_folder_path = os.path.join(panel["current_path"], sel_item["name"])
@@ -2274,31 +2295,23 @@ class PygameVisualEngine:
 
 		def pg_create_image_wizard(target_side):
 			panel = global_tui_state[target_side]
-			fitting, free_b = ImageCreatorEngine.get_fitting_formats(panel)
-			if not fitting:
-				global_tui_state["command_buffer"] = "ALERT: Insufficient free space to create a disk image."
-				return False
+			all_specs, free_b, _ = ImageCreatorEngine.get_all_formats_with_fit(panel)
 
-			fmt_idx, active_field = 0, 0
+			fmt_idx = next((i for i, s in enumerate(all_specs) if s["can_fit"]), 0)
+			active_field = 0
 			fname_buf, label_buf, id_buf = [], list("NEW DISK"), list("2A")
-			dnp_tracks_buf, dhd_mb_buf, dhd_res_buf = list("16"), list("20MB"), list("384")
+			dnp_tracks = min(255, max(2, free_b // 65536))
+			dhd_mb_buf, dhd_res_buf = list("20MB"), list("384")
 			dhd_dynamic = True
 			err_msg = ""
-			px, py, pw, ph = char_w * 8, char_h * 6, char_w * 64, char_h * 18
-
+			px, py, pw, ph = char_w * 6, char_h * 6, char_w * 68, char_h * 18
 
 			while True:
-				spec = fitting[fmt_idx]
+				spec = all_specs[fmt_idx]
 				ext = spec["ext"]
-				max_field = 6 if ext == "DHD" else (4 if ext == "DNP" else 3)
-				active_field = min(active_field, max_field)
-
-				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
-				pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
-				screen.blit(font_obj.render(f" CREATE DISK IMAGE ({target_side.upper()} PANEL) ", True, (255, 255, 85)), (px + char_w * 2, py + char_h))
-				screen.blit(font_obj.render("-" * 60, True, (170, 255, 238)), (px + char_w * 2, py + char_h * 2))
-
+				can_fit = spec["can_fit"]
 				ext_suffix = "." + ext.lower()
+
 				rows = [
 					(0, f" Format	  : < {spec['label']} > "),
 					(1, f" File Name  : [ {''.join(fname_buf):<16} ]{ext_suffix} "),
@@ -2306,33 +2319,45 @@ class PygameVisualEngine:
 				if ext not in ("D2M", "D4M", "DHD"):
 					rows.append((2, f" Disk Label : [ {''.join(label_buf)} ] "))
 					rows.append((3, f" Disk ID	  : [ {''.join(id_buf)} ] "))
-
 				if ext == "DNP":
 					max_t = min(255, max(2, free_b // 65536))
-					rows.append((4, f" Tracks	  : [ {''.join(dnp_tracks_buf)} ] (2-{max_t}, 64KB/trk) "))
+					dnp_tracks = max(2, min(max_t, dnp_tracks))
+					file_cbm_blks = (dnp_tracks * 65536 + 253) // 254
+					inner_free_blks = max(0, (dnp_tracks * 256) - 64)
+					rows.append((4, f" Tracks	  : < {dnp_tracks:>3} > (2-{max_t} | {file_cbm_blks}B file, {inner_free_blks} free) "))
 				elif ext == "DHD":
 					rows.append((4, f" Drive Size : [ {''.join(dhd_mb_buf)} ] (75KB - 8G) "))
 					rows.append((5, f" Sys Start  : [ {''.join(dhd_res_buf)} ] (128-blk step, 384=def) "))
 					mode_lbl = "Dynamic (Expanding)" if dhd_dynamic else "Full Size (Pre-allocated)"
 					rows.append((6, f" Image Mode : < {mode_lbl} > "))
-				valid_fields = [r[0] for r in rows]
+
+				valid_fields = [0] if not can_fit else [r[0] for r in rows]
 				if active_field not in valid_fields:
-					active_field = valid_fields[0]
+					active_field = 0
+
+				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
+				pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
+				screen.blit(font_obj.render(f" CREATE DISK IMAGE ({target_side.upper()} PANEL) ", True, (255, 255, 85)), (px + char_w * 2, py + char_h))
+				screen.blit(font_obj.render("-" * 64, True, (170, 255, 238)), (px + char_w * 2, py + char_h * 2))
 
 				for idx, (f_id, txt) in enumerate(rows):
 					ry = py + char_h * (4 + idx)
-					if active_field == f_id:
+					if not can_fit and f_id != 0:
+						screen.blit(font_obj.render(txt[:64], True, (130, 130, 155)), (px + char_w * 2, ry))
+					elif active_field == f_id:
 						pygame.draw.rect(screen, (255, 255, 255), (px + char_w * 2, ry, pw - char_w * 4, char_h))
-						screen.blit(font_obj.render(txt[:60], True, (0, 0, 0)), (px + char_w * 2, ry))
+						screen.blit(font_obj.render(txt[:64], True, (0, 0, 0)), (px + char_w * 2, ry))
 					else:
-						screen.blit(font_obj.render(txt[:60], True, (255, 255, 255)), (px + char_w * 2, ry))
+						screen.blit(font_obj.render(txt[:64], True, (255, 255, 255)), (px + char_w * 2, ry))
 
-				if ext == "DHD" and int("".join(dhd_res_buf) or "0") < 384:
+				if not can_fit:
+					screen.blit(font_obj.render(f" {spec['req_text'][:62]}", True, (255, 119, 119)), (px + char_w * 2, py + char_h * 12))
+				elif ext == "DHD" and int("".join(dhd_res_buf) or "0") < 384:
 					screen.blit(font_obj.render(" Warning: < 384 reserved blocks may fail in VICE.", True, (255, 255, 85)), (px + char_w * 2, py + char_h * 12))
 				if err_msg:
-					screen.blit(font_obj.render(f" {err_msg[:58]}", True, (255, 119, 119)), (px + char_w * 2, py + char_h * 13))
+					screen.blit(font_obj.render(f" {err_msg[:62]}", True, (255, 119, 119)), (px + char_w * 2, py + char_h * 13))
 
-				screen.blit(font_obj.render(" [UP/DN] Field | [L/R] Opt | [ENTER] Create | [ESC] Cancel ", True, (170, 255, 255)), (px + char_w * 2, py + char_h * 15))
+				screen.blit(font_obj.render(" [UP/DN] Field | [L/R] Opt | [ENTER] Create | [ESC] Cancel ", True, (170, 255, 255)), (px + char_w * 3, py + char_h * 15))
 				pygame.display.flip()
 
 				for ev in pygame.event.get():
@@ -2344,21 +2369,35 @@ class PygameVisualEngine:
 							global_tui_state["command_buffer"] = "Create Image cancelled."
 							return False
 						if ev.key == pygame.K_UP:
-							cur_pos = valid_fields.index(active_field) if active_field in valid_fields else 0
+							cur_pos = valid_fields.index(active_field)
 							active_field = valid_fields[(cur_pos - 1) % len(valid_fields)]
 						elif ev.key == pygame.K_DOWN:
-							cur_pos = valid_fields.index(active_field) if active_field in valid_fields else 0
+							cur_pos = valid_fields.index(active_field)
 							active_field = valid_fields[(cur_pos + 1) % len(valid_fields)]
 						elif active_field == 0 and ev.key in (pygame.K_LEFT, pygame.K_RIGHT, pygame.K_SPACE):
-							fmt_idx = (fmt_idx + (-1 if ev.key == pygame.K_LEFT else 1)) % len(fitting)
-						elif active_field == 5 and ev.key in (pygame.K_LEFT, pygame.K_RIGHT):
+							fmt_idx = (fmt_idx + (-1 if ev.key == pygame.K_LEFT else 1)) % len(all_specs)
+							if all_specs[fmt_idx]["ext"] == "DNP":
+								dnp_tracks = min(255, max(2, free_b // 65536))
+						elif not can_fit:
+							if ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+								err_msg = spec["req_text"]
+							continue
+						elif active_field == 4 and ext == "DNP" and ev.key in (pygame.K_LEFT, pygame.K_RIGHT, pygame.K_SPACE):
+							max_t = min(255, max(2, free_b // 65536))
+							if ev.key == pygame.K_LEFT:
+								dnp_tracks = max_t if dnp_tracks <= 2 else (dnp_tracks - 1)
+							else:
+								dnp_tracks = 2 if dnp_tracks >= max_t else (dnp_tracks + 1)
+						elif active_field == 5 and ext == "DHD" and ev.key in (pygame.K_LEFT, pygame.K_RIGHT):
 							cur_s = (int("".join(dhd_res_buf) or "384") // 128) * 128
 							cur_s = max(0, cur_s + (-128 if ev.key == pygame.K_LEFT else 128))
 							dhd_res_buf[:] = list(str(cur_s))
-						elif active_field == 6 and ev.key in (pygame.K_LEFT, pygame.K_RIGHT, pygame.K_SPACE):
+						elif active_field == 6 and ext == "DHD" and ev.key in (pygame.K_LEFT, pygame.K_RIGHT, pygame.K_SPACE):
 							dhd_dynamic = not dhd_dynamic
 						elif ev.key == pygame.K_BACKSPACE:
-							buf_map = {1: fname_buf, 2: label_buf, 3: id_buf, 4: (dnp_tracks_buf if ext == "DNP" else dhd_mb_buf), 5: dhd_res_buf}
+							buf_map = {1: fname_buf, 2: label_buf, 3: id_buf, 5: dhd_res_buf}
+							if ext == "DHD":
+								buf_map[4] = dhd_mb_buf
 							if active_field in buf_map and buf_map[active_field]:
 								buf_map[active_field].pop()
 						elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
@@ -2366,6 +2405,13 @@ class PygameVisualEngine:
 							if not raw_fn:
 								err_msg = "ERROR: Please enter a file name first."
 								continue
+							ext_dot = "." + ext.lower()
+							if raw_fn.lower().endswith(ext_dot):
+								raw_fn = raw_fn[:-len(ext_dot)].strip()
+							if not raw_fn:
+								err_msg = "ERROR: Please enter a file name first."
+								continue
+
 							lbl = "".join(label_buf).strip() or "NEW DISK"
 							did = ("".join(id_buf).strip() or spec["dos_ver"])[:2]
 							if ext == "D64":
@@ -2377,19 +2423,19 @@ class PygameVisualEngine:
 							elif ext == "D81":
 								img_bytes = ImageCreatorEngine.build_d81_bytes(lbl, did)
 							elif ext == "DNP":
-								max_t = min(255, max(2, free_b // 65536))
-								img_bytes = ImageCreatorEngine.build_dnp_bytes(lbl, did, max(2, min(max_t, int("".join(dnp_tracks_buf) or "16"))))
+								img_bytes = ImageCreatorEngine.build_dnp_bytes(lbl, did, dnp_tracks)
 							elif ext in ("D2M", "D4M"):
 								img_bytes = ImageCreatorEngine.build_cmd_container_bytes(ext, lbl)
 							else:
-								blocks_val = ImageCreatorEngine.parse_dhd_size_to_blocks("".join(dhd_mb_buf), free_b)
+								avail_limit = free_b if panel.get("is_in_container") else ((16777213 * 512) if dhd_dynamic else free_b)
+								ok_sz, blocks_val, sz_err = ImageCreatorEngine.validate_dhd_size("".join(dhd_mb_buf), avail_limit, (int("".join(dhd_res_buf) or "384") // 128) * 128)
+								if not ok_sz:
+									err_msg = sz_err
+									continue
 								res_v = (int("".join(dhd_res_buf) or "384") // 128) * 128
 								img_bytes = None
 
-							ext_dot = "." + ext.lower()
-							if not raw_fn.lower().endswith(ext_dot):
-								raw_fn += ext_dot
-
+							raw_fn += ext_dot
 							if panel.get("is_in_container") and panel.get("vfs_handler"):
 								if img_bytes is None:
 									img_bytes = ImageCreatorEngine.build_cmd_container_bytes("DHD", lbl, blocks_val, res_v)
@@ -2423,12 +2469,9 @@ class PygameVisualEngine:
 								label_buf.append(ch.upper())
 							elif active_field == 3 and len(id_buf) < 2:
 								id_buf.append(ch.upper())
-						elif active_field == 4:
-							if ext == "DNP" and ch.isdigit() and len(dnp_tracks_buf) < 4:
-								dnp_tracks_buf.append(ch)
-							elif ext == "DHD" and (ch.isdigit() or ch.upper() in ("K", "M", "G", "B")) and len(dhd_mb_buf) < 8:
+							elif active_field == 4 and ext == "DHD" and (ch.isdigit() or ch.upper() in ("K", "M", "G", "B")) and len(dhd_mb_buf) < 8:
 								dhd_mb_buf.append(ch.upper())
-							elif active_field == 5 and ch.isdigit() and len(dhd_res_buf) < 5:
+							elif active_field == 5 and ext == "DHD" and ch.isdigit() and len(dhd_res_buf) < 5:
 								dhd_res_buf.append(ch)
 
 		def pg_cmd_partition_wizard(target_side):
@@ -2548,6 +2591,69 @@ class PygameVisualEngine:
 							elif active_field == 2 and fixed_b is None and not is_nat and ch.isdigit() and len(size_buf) < 8:
 								size_buf.append(ch)
 
+		def pg_make_subdir_wizard(target_side):
+			panel = global_tui_state[target_side]
+			mode = SubdirCreatorEngine.get_panel_mkdir_mode(panel)
+			if mode is None:
+				global_tui_state["command_buffer"] = "ALERT: Subdirectories are only supported on Host OS, Native (DNP), and 1581 (D81)."
+				return False
+			if mode == "D81":
+				global_tui_state["command_buffer"] = "ALERT: 1581 Partition Architect is available in Standard TUI mode ([F7] or Left/Right menu)."
+				return False
+
+			max_len = 16 if mode == "DNP" else 48
+			title_lbl = " CREATE NATIVE SUBDIRECTORY (DNP) " if mode == "DNP" else " CREATE HOST OS FOLDER "
+			name_buf = []
+			err_msg = ""
+			px, py, pw, ph = char_w * 9, char_h * 9, char_w * 62, char_h * 11
+
+			while True:
+				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
+				pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
+				screen.blit(font_obj.render(title_lbl, True, (255, 255, 85)), (px + char_w * 2, py + char_h))
+				screen.blit(font_obj.render("-" * 58, True, (170, 255, 238)), (px + char_w * 2, py + char_h * 2))
+
+				disp_nm = "".join(name_buf)[-36:]
+				ry = py + char_h * 4
+				pygame.draw.rect(screen, (255, 255, 255), (px + char_w * 2, ry, pw - char_w * 4, char_h))
+				screen.blit(font_obj.render(f" Folder Name : [ {disp_nm:<36} ] ", True, (0, 0, 0)), (px + char_w * 2, ry))
+
+				if err_msg:
+					screen.blit(font_obj.render(f" {err_msg[:56]}", True, (255, 119, 119)), (px + char_w * 2, py + char_h * 6))
+
+				screen.blit(font_obj.render(" [ENTER] Create | [ESC] Cancel ", True, (170, 255, 255)), (px + char_w * 15, py + char_h * 8))
+				pygame.display.flip()
+
+				for ev in pygame.event.get():
+					if ev.type == pygame.QUIT:
+						return False
+					if ev.type == pygame.KEYDOWN:
+						err_msg = ""
+						if ev.key == pygame.K_ESCAPE:
+							global_tui_state["command_buffer"] = "Make Subdir cancelled."
+							return False
+						elif ev.key == pygame.K_BACKSPACE:
+							if name_buf:
+								name_buf.pop()
+						elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+							raw_nm = "".join(name_buf).strip()
+							if mode == "DNP":
+								ok, msg = SubdirCreatorEngine.create_dnp_subdir(panel.get("vfs_handler"), raw_nm)
+							else:
+								ok, msg = SubdirCreatorEngine.create_host_subdir(panel, raw_nm)
+							if not ok:
+								err_msg = msg
+								continue
+							FileCopyEngine._refresh_panel_view(panel)
+							if panel.get("vfs_handler"):
+								panel["free_sectors_count"] = getattr(panel["vfs_handler"], "free_sectors_count", panel.get("free_sectors_count", 0))
+							global_tui_state["command_buffer"] = msg
+							return True
+						elif ev.unicode and ev.unicode.isprintable():
+							ch = ev.unicode
+							if len(name_buf) < max_len and ch not in '\\/:*?"<>|':
+								name_buf.append(ch.upper() if mode == "DNP" else ch)
+
 		last_updir_click = {"side": None, "ts": 0}
 		running_mirror = True
 		while running_mirror:
@@ -2664,6 +2770,8 @@ class PygameVisualEngine:
 						items = [" Rescan Directory ", " View Sector Editor "] if show_editor else [" Rescan Directory "]
 					if ImageCreatorEngine.is_panel_writable(active_p_dict):
 						items.append(" Create Image ")
+					if SubdirCreatorEngine.get_panel_mkdir_mode(active_p_dict) is not None:
+						items.append(" Make Subdir ")
 					if CMDPartitionManager.is_cmd_pt_view(active_p_dict):
 						items.extend([" Create New Partition ", " Delete Partition ", " Partition Cleanup "])
 
@@ -2966,6 +3074,8 @@ class PygameVisualEngine:
 									global_tui_state["command_buffer"] = "ALERT: Mount a disk image first to open Sector Editor."
 							elif 30 <= col_c < 37:							# 5 Copy
 								FileCopyEngine.execute_copy(global_tui_state)
+							elif 41 <= col_c < 47:							# 7 Mkdir
+								pg_make_subdir_wizard(global_tui_state.get("active_side", "left"))
 							elif 47 <= col_c < 55:							# 8 Delete
 								FileDeleteEngine.execute_delete(global_tui_state, pg_confirm_delete)
 							elif 63 <= col_c < 74:							# 10 Quit
@@ -3238,6 +3348,9 @@ class PygameVisualEngine:
 					elif event.key == pygame.K_F5:
 						FileCopyEngine.execute_copy(global_tui_state)
 						continue
+					elif event.key == pygame.K_F7:
+						pg_make_subdir_wizard(global_tui_state.get("active_side", "left"))
+						continue
 					elif event.key in (pygame.K_F8, pygame.K_DELETE):
 						FileDeleteEngine.execute_delete(global_tui_state, pg_confirm_delete)
 						continue
@@ -3292,6 +3405,10 @@ class PygameVisualEngine:
 							elif (m_idx == 0 or m_idx == 4) and "Create Image" in items[i_idx]:
 								global_tui_state["menu_mode"] = "PANELS"
 								pg_create_image_wizard("left" if m_idx == 0 else "right")
+								continue
+							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Make Subdir" in items[i_idx]:
+								global_tui_state["menu_mode"] = "PANELS"
+								pg_make_subdir_wizard("left" if m_idx == 0 else "right")
 								continue
 							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and any(k in items[i_idx] for k in ("Create New Partition", "Delete Partition", "Partition Cleanup")):
 								sel_txt = items[i_idx]
@@ -3687,6 +3804,8 @@ class TUIDropDownMenu:
 				menu_items = [" Rescan Directory "]
 			if ImageCreatorEngine.is_panel_writable(true_panel):
 				menu_items.append(" Create Image ")
+			if SubdirCreatorEngine.get_panel_mkdir_mode(true_panel) is not None:
+				menu_items.append(" Make Subdir ")
 			if CMDPartitionManager.is_cmd_pt_view(true_panel):
 				menu_items.extend([" Create New Partition ", " Delete Partition ", " Partition Cleanup "])
 
@@ -7970,7 +8089,15 @@ class DNPFileSystemPlugin(BaseVFSHandler):
 					# Enforce mutable type conformity on the parent payload container stream
 					if isinstance(parent_dhd.payload, bytes):
 						parent_dhd.payload = bytearray(parent_dhd.payload)
-						
+					# Enforce mutable type conformity on the parent payload container stream
+					if isinstance(parent_dhd.payload, bytes):
+						parent_dhd.payload = bytearray(parent_dhd.payload)
+					if len(parent_dhd.payload) < b_start + b_len:
+						parent_dhd.payload.extend(b"\x00" * ((b_start + b_len) - len(parent_dhd.payload)))
+
+					# Safely patch our modified 16MB sub-image buffer right into the parent's layout window!
+					parent_dhd.payload[b_start : b_start + b_len] = self.payload[:b_len]
+
 					# Safely patch our modified 16MB sub-image buffer right into the parent's layout window!
 					parent_dhd.payload[b_start : b_start + b_len] = self.payload[:b_len]
 					
@@ -8358,6 +8485,13 @@ class DNPNativeHandler(BaseContainerHandler):
 		return False
 		
 
+	def list_directory(self):
+		self.file_list = TUIController.mine_dnp_entries(self, self.current_track, self.current_sector)
+		bam_info = self.get_dnp_bam_matrix()
+		if bam_info and "blocks_free" in bam_info:
+			self.free_sectors_count = bam_info["blocks_free"]
+		return self.file_list
+
 	def list_directory_entries(self, track, sector):
 		entries = []
 		lt, ls = track, sector
@@ -8553,32 +8687,53 @@ def tui_confirm_delete(stdscr, prompt_text):
 
 def tui_create_image_wizard(stdscr, app_state, target_side):
 	panel = app_state[target_side]
-	fitting, free_b = ImageCreatorEngine.get_fitting_formats(panel)
-	if not fitting:
-		app_state["command_buffer"] = "ALERT: Insufficient free space to create a disk image."
-		return False
+	all_specs, free_b, _ = ImageCreatorEngine.get_all_formats_with_fit(panel)
 
-	fmt_idx = 0
-	active_field = 0  # 0=Format, 1=Filename, 2=Label, 3=ID, 4=Size (DNP/DHD), 5=Reserved (DHD)
+	fmt_idx = next((i for i, s in enumerate(all_specs) if s["can_fit"]), 0)
+	active_field = 0
 	fname_buf = []
 	label_buf = list("NEW DISK")
 	id_buf = list("2A")
-	dnp_tracks_buf = list("16")
+	max_dnp_init = min(255, max(2, free_b // 65536))
+	dnp_tracks = max_dnp_init
 	dhd_mb_buf = list("20MB")
 	dhd_res_buf = list("384")
 	dhd_dynamic = True
 	err_msg = ""
 
 	max_y, max_x = stdscr.getmaxyx()
-	box_w, box_h = 64, 18
+	box_w, box_h = 68, 18
 	sx = max(0, (max_x - box_w) // 2)
 	sy = max(0, (max_y - box_h) // 2)
 
 	while True:
-		spec = fitting[fmt_idx]
+		spec = all_specs[fmt_idx]
 		ext = spec["ext"]
-		max_field = 6 if ext == "DHD" else (4 if ext == "DNP" else 3)
-		active_field = min(active_field, max_field)
+		can_fit = spec["can_fit"]
+		ext_suffix = "." + ext.lower()
+
+		rows = [
+			(0, f" Format	  : < {spec['label']} > "),
+			(1, f" File Name  : [ {''.join(fname_buf):<16} ]{ext_suffix} "),
+		]
+		if ext not in ("D2M", "D4M", "DHD"):
+			rows.append((2, f" Disk Label : [ {''.join(label_buf)} ] "))
+			rows.append((3, f" Disk ID	  : [ {''.join(id_buf)} ] "))
+		if ext == "DNP":
+			max_t = min(255, max(2, free_b // 65536))
+			dnp_tracks = max(2, min(max_t, dnp_tracks))
+			file_cbm_blks = (dnp_tracks * 65536 + 253) // 254
+			inner_free_blks = max(0, (dnp_tracks * 256) - 64)
+			rows.append((4, f" Tracks	  : < {dnp_tracks:>3} > (2-{max_t} | {file_cbm_blks}B file, {inner_free_blks} free) "))
+		elif ext == "DHD":
+			rows.append((4, f" Drive Size : [ {''.join(dhd_mb_buf)} ] (75KB - 8G) "))
+			rows.append((5, f" Sys Start  : [ {''.join(dhd_res_buf)} ] (128-blk step, 384=def) "))
+			mode_lbl = "Dynamic (Expanding)" if dhd_dynamic else "Full Size (Pre-allocated)"
+			rows.append((6, f" Image Mode : < {mode_lbl} > "))
+
+		valid_fields = [0] if not can_fit else [r[0] for r in rows]
+		if active_field not in valid_fields:
+			active_field = 0
 
 		stdscr.attron(curses.color_pair(4))
 		for r in range(box_h):
@@ -8592,35 +8747,19 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 		stdscr.addstr(sy + 1, sx + 3, f"CREATE DISK IMAGE ({target_side.upper()} PANEL)", curses.A_BOLD)
 		stdscr.addstr(sy + 2, sx + 2, "─" * (box_w - 4))
 
-		ext_suffix = "." + ext.lower()
-		rows = [
-			(0, f" Format	  : < {spec['label']} > "),
-			(1, f" File Name  : [ {''.join(fname_buf):<16} ]{ext_suffix} "),
-		]
-		if ext not in ("D2M", "D4M", "DHD"):
-			rows.append((2, f" Disk Label : [ {''.join(label_buf)} ] "))
-			rows.append((3, f" Disk ID	  : [ {''.join(id_buf)} ] "))
-
-		if ext == "DNP":
-			max_t = min(255, max(2, free_b // 65536))
-			rows.append((4, f" Tracks	  : [ {''.join(dnp_tracks_buf)} ] (2-{max_t}, 64KB/trk) "))
-		elif ext == "DHD":
-			rows.append((4, f" Drive Size : [ {''.join(dhd_mb_buf)} ] (75KB - 8G) "))
-			rows.append((5, f" Sys Start  : [ {''.join(dhd_res_buf)} ] (128-blk step, 384=def) "))
-			mode_lbl = "Dynamic (Expanding)" if dhd_dynamic else "Full Size (Pre-allocated)"
-			rows.append((6, f" Image Mode : < {mode_lbl} > "))
-		valid_fields = [r[0] for r in rows]
-		if active_field not in valid_fields:
-			active_field = valid_fields[0]
-
 		for idx, (f_id, txt) in enumerate(rows):
-			attr = curses.color_pair(3) if active_field == f_id else curses.color_pair(4)
-			stdscr.addstr(sy + 4 + idx, sx + 3, f"{txt:<{box_w - 6}}", attr)
+			if not can_fit and f_id != 0:
+				attr = curses.color_pair(4) | curses.A_DIM
+			elif active_field == f_id:
+				attr = curses.color_pair(3)
+			else:
+				attr = curses.color_pair(4)
+			stdscr.addstr(sy + 4 + idx, sx + 3, f"{txt:<{box_w - 6}}"[:box_w - 6], attr)
 
-		if ext == "DHD":
-			res_val = int("".join(dhd_res_buf) or "0")
-			if res_val < 384:
-				stdscr.addstr(sy + 12, sx + 3, "Warning: < 384 reserved blocks may fail in VICE.", curses.color_pair(4) | curses.A_BOLD)
+		if not can_fit:
+			stdscr.addstr(sy + 12, sx + 3, f"{spec['req_text']:<{box_w - 6}}"[:box_w - 6], curses.color_pair(2) | curses.A_BOLD)
+		elif ext == "DHD" and int("".join(dhd_res_buf) or "0") < 384:
+			stdscr.addstr(sy + 12, sx + 3, "Warning: < 384 reserved blocks may fail in VICE.", curses.color_pair(4) | curses.A_BOLD)
 		if err_msg:
 			stdscr.addstr(sy + 13, sx + 3, f"{err_msg:<{box_w - 6}}"[:box_w - 6], curses.color_pair(2) | curses.A_BOLD)
 
@@ -8635,21 +8774,35 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 			app_state["command_buffer"] = "Create Image cancelled."
 			return False
 		if k == curses.KEY_UP:
-			cur_pos = valid_fields.index(active_field) if active_field in valid_fields else 0
+			cur_pos = valid_fields.index(active_field)
 			active_field = valid_fields[(cur_pos - 1) % len(valid_fields)]
 		elif k == curses.KEY_DOWN:
-			cur_pos = valid_fields.index(active_field) if active_field in valid_fields else 0
+			cur_pos = valid_fields.index(active_field)
 			active_field = valid_fields[(cur_pos + 1) % len(valid_fields)]
 		elif active_field == 0 and k in (curses.KEY_LEFT, curses.KEY_RIGHT, 32):
-			fmt_idx = (fmt_idx + (-1 if k == curses.KEY_LEFT else 1)) % len(fitting)
-		elif active_field == 5 and k in (curses.KEY_LEFT, curses.KEY_RIGHT):
+			fmt_idx = (fmt_idx + (-1 if k == curses.KEY_LEFT else 1)) % len(all_specs)
+			if all_specs[fmt_idx]["ext"] == "DNP":
+				dnp_tracks = min(255, max(2, free_b // 65536))
+		elif not can_fit:
+			if k in (10, 13):
+				err_msg = spec["req_text"]
+			continue
+		elif active_field == 4 and ext == "DNP" and k in (curses.KEY_LEFT, curses.KEY_RIGHT, 32):
+			max_t = min(255, max(2, free_b // 65536))
+			if k == curses.KEY_LEFT:
+				dnp_tracks = max_t if dnp_tracks <= 2 else (dnp_tracks - 1)
+			else:
+				dnp_tracks = 2 if dnp_tracks >= max_t else (dnp_tracks + 1)
+		elif active_field == 5 and ext == "DHD" and k in (curses.KEY_LEFT, curses.KEY_RIGHT):
 			cur_s = (int("".join(dhd_res_buf) or "384") // 128) * 128
 			cur_s = max(0, cur_s + (-128 if k == curses.KEY_LEFT else 128))
 			dhd_res_buf[:] = list(str(cur_s))
-		elif active_field == 6 and k in (curses.KEY_LEFT, curses.KEY_RIGHT, 32):
+		elif active_field == 6 and ext == "DHD" and k in (curses.KEY_LEFT, curses.KEY_RIGHT, 32):
 			dhd_dynamic = not dhd_dynamic
 		elif k in (8, 127, 263, curses.KEY_BACKSPACE):
-			buf_map = {1: fname_buf, 2: label_buf, 3: id_buf, 4: (dnp_tracks_buf if ext == "DNP" else dhd_mb_buf), 5: dhd_res_buf}
+			buf_map = {1: fname_buf, 2: label_buf, 3: id_buf, 5: dhd_res_buf}
+			if ext == "DHD":
+				buf_map[4] = dhd_mb_buf
 			if active_field in buf_map and buf_map[active_field]:
 				buf_map[active_field].pop()
 		elif 32 <= k <= 126:
@@ -8660,12 +8813,9 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 				label_buf.append(ch.upper())
 			elif active_field == 3 and len(id_buf) < 2:
 				id_buf.append(ch.upper())
-			elif active_field == 4:
-				if ext == "DNP" and ch.isdigit() and len(dnp_tracks_buf) < 4:
-					dnp_tracks_buf.append(ch)
-				elif ext == "DHD" and (ch.isdigit() or ch.upper() in ("K", "M", "G", "B")) and len(dhd_mb_buf) < 8:
-					dhd_mb_buf.append(ch.upper())
-			elif active_field == 5 and ch.isdigit() and len(dhd_res_buf) < 5:
+			elif active_field == 4 and ext == "DHD" and (ch.isdigit() or ch.upper() in ("K", "M", "G", "B")) and len(dhd_mb_buf) < 8:
+				dhd_mb_buf.append(ch.upper())
+			elif active_field == 5 and ext == "DHD" and ch.isdigit() and len(dhd_res_buf) < 5:
 				dhd_res_buf.append(ch)
 		elif k in (10, 13):
 			raw_fn = "".join(fname_buf).strip()
@@ -8691,24 +8841,19 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 			elif ext == "D81":
 				img_bytes = ImageCreatorEngine.build_d81_bytes(lbl, did)
 			elif ext == "DNP":
-				max_t = min(255, max(2, free_b // 65536))
-				trks = max(2, min(max_t, int("".join(dnp_tracks_buf) or "16")))
-				img_bytes = ImageCreatorEngine.build_dnp_bytes(lbl, did, trks)
+				img_bytes = ImageCreatorEngine.build_dnp_bytes(lbl, did, dnp_tracks)
 			elif ext in ("D2M", "D4M"):
 				img_bytes = ImageCreatorEngine.build_cmd_container_bytes(ext, lbl)
 			else:
-				avail_limit = (16777213 * 512) if dhd_dynamic else free_b
-				ok_sz, blocks_val, sz_err = ImageCreatorEngine.validate_dhd_size("".join(dhd_mb_buf), avail_limit)
+				avail_limit = free_b if panel.get("is_in_container") else ((16777213 * 512) if dhd_dynamic else free_b)
+				ok_sz, blocks_val, sz_err = ImageCreatorEngine.validate_dhd_size("".join(dhd_mb_buf), avail_limit, (int("".join(dhd_res_buf) or "384") // 128) * 128)
 				if not ok_sz:
 					err_msg = sz_err
 					continue
 				res_val = (int("".join(dhd_res_buf) or "384") // 128) * 128
 				img_bytes = None
 
-			ext_dot = "." + ext.lower()
-			if not raw_fn.lower().endswith(ext_dot):
-				raw_fn += ext_dot
-
+			raw_fn += ext_dot
 			if panel.get("is_in_container") and panel.get("vfs_handler"):
 				if img_bytes is None:
 					img_bytes = ImageCreatorEngine.build_cmd_container_bytes("DHD", lbl, blocks_val, res_val)
@@ -8855,6 +9000,79 @@ def tui_cmd_partition_wizard(stdscr, app_state, target_side):
 				err_msg = msg
 				continue
 			FileCopyEngine._refresh_panel_view(panel)
+			app_state["command_buffer"] = msg
+			return True
+
+def tui_make_subdir_wizard(stdscr, app_state, target_side):
+	panel = app_state[target_side]
+	mode = SubdirCreatorEngine.get_panel_mkdir_mode(panel)
+	if mode is None:
+		app_state["command_buffer"] = "ALERT: Subdirectories are only supported on Host OS, Native (DNP), and 1581 (D81)."
+		return False
+
+	# 1581 (D81): hand off directly to the existing 1581 Virtual Partition Architect
+	if mode == "D81":
+		app_state["menu_mode"] = "MENU"
+		app_state["active_menu_header_idx"] = 0 if target_side == "left" else 4
+		app_state["active_menu_item_idx"] = 3
+		return "LAUNCH_D81_WIZARD"
+
+	max_len = 16 if mode == "DNP" else 48
+	title_lbl = "CREATE NATIVE SUBDIRECTORY (DNP)" if mode == "DNP" else "CREATE HOST OS FOLDER"
+	name_buf = []
+	err_msg = ""
+
+	max_y, max_x = stdscr.getmaxyx()
+	box_w, box_h = 62, 11
+	sx = max(0, (max_x - box_w) // 2)
+	sy = max(0, (max_y - box_h) // 2)
+
+	while True:
+		stdscr.attron(curses.color_pair(4))
+		for r in range(box_h):
+			if r == 0:
+				stdscr.addstr(sy + r, sx, "┌" + "─" * (box_w - 2) + "┐")
+			elif r == box_h - 1:
+				stdscr.addstr(sy + r, sx, "└" + "─" * (box_w - 2) + "┘")
+			else:
+				stdscr.addstr(sy + r, sx, "│" + " " * (box_w - 2) + "│")
+
+		stdscr.addstr(sy + 1, sx + 3, title_lbl, curses.A_BOLD)
+		stdscr.addstr(sy + 2, sx + 2, "─" * (box_w - 4))
+		disp_nm = "".join(name_buf)[-36:]
+		stdscr.addstr(sy + 4, sx + 3, f" Folder Name : [ {disp_nm:<36} ] ", curses.color_pair(3))
+		if err_msg:
+			stdscr.addstr(sy + 6, sx + 3, f"{err_msg:<{box_w - 6}}"[:box_w - 6], curses.color_pair(2) | curses.A_BOLD)
+
+		footer = " [ENTER] Create | [ESC] Cancel "
+		stdscr.addstr(sy + 8, sx + max(2, (box_w - len(footer)) // 2), footer, curses.A_REVERSE)
+		stdscr.attroff(curses.color_pair(4))
+		stdscr.refresh()
+
+		k = stdscr.getch()
+		err_msg = ""
+		if k == 27:
+			app_state["command_buffer"] = "Make Subdir cancelled."
+			return False
+		elif k in (8, 127, 263, curses.KEY_BACKSPACE):
+			if name_buf:
+				name_buf.pop()
+		elif 32 <= k <= 126:
+			ch = chr(k)
+			if len(name_buf) < max_len and ch not in '\\/:*?"<>|':
+				name_buf.append(ch.upper() if mode == "DNP" else ch)
+		elif k in (10, 13):
+			raw_nm = "".join(name_buf).strip()
+			if mode == "DNP":
+				ok, msg = SubdirCreatorEngine.create_dnp_subdir(panel.get("vfs_handler"), raw_nm)
+			else:
+				ok, msg = SubdirCreatorEngine.create_host_subdir(panel, raw_nm)
+			if not ok:
+				err_msg = msg
+				continue
+			FileCopyEngine._refresh_panel_view(panel)
+			if panel.get("vfs_handler"):
+				panel["free_sectors_count"] = getattr(panel["vfs_handler"], "free_sectors_count", panel.get("free_sectors_count", 0))
 			app_state["command_buffer"] = msg
 			return True
 
@@ -9479,6 +9697,8 @@ def main_orchestration_loop(stdscr):
 							key_stroke = 10
 						elif slot == 4:			# 5 Copy
 							key_stroke = curses.KEY_F0 + 5
+						elif slot == 6: # 7 Mkdir
+							key_stroke = curses.KEY_F0 + 7
 						elif slot == 7:			# 8 Delete
 							key_stroke = curses.KEY_F0 + 8
 						elif slot == 9:			# 10 Quit
@@ -9966,6 +10186,8 @@ def main_orchestration_loop(stdscr):
 					items = [" Rescan Directory "]
 				if ImageCreatorEngine.is_panel_writable(live_panel_state):
 					items.append(" Create Image ")
+				if SubdirCreatorEngine.get_panel_mkdir_mode(live_panel_state) is not None:
+					items.append(" Make Subdir ")
 				if CMDPartitionManager.is_cmd_pt_view(live_panel_state):
 					items.extend([" Create New Partition ", " Delete Partition ", " Partition Cleanup "])
 
@@ -10044,6 +10266,12 @@ def main_orchestration_loop(stdscr):
 						app_state["menu_mode"] = "PANELS"
 						tui_create_image_wizard(stdscr, app_state, target_side)
 						continue
+					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Make Subdir" in items[i_idx]:
+						target_side = "left" if m_idx == 0 else "right"
+						app_state["menu_mode"] = "PANELS"
+						res = tui_make_subdir_wizard(stdscr, app_state, target_side)
+						if res != "LAUNCH_D81_WIZARD":
+							continue					   
 					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items):
 						sel_txt = items[i_idx]
 						target_side = "left" if m_idx == 0 else "right"
@@ -10453,6 +10681,19 @@ def main_orchestration_loop(stdscr):
 				app_state,
 				lambda msg: tui_confirm_delete(stdscr, msg)
 			)
+			continue
+		elif key_stroke == (curses.KEY_F0 + 7):
+			t_side = app_state.get("active_side", "left")
+			res = tui_make_subdir_wizard(stdscr, app_state, t_side)
+			if res == "LAUNCH_D81_WIZARD":
+				app_state["menu_mode"] = "MENU"
+				app_state["active_menu_header_idx"] = 0 if t_side == "left" else 4
+				app_state["active_menu_item_idx"] = 3
+				# Trigger D81 wizard immediately
+				h_inst = app_state[t_side].get("vfs_handler")
+				if h_inst and getattr(h_inst, "format_type", "") == "D81":
+					app_state["menu_mode"] = "PANELS"
+					app_state["command_buffer"] = "Select 'Create 1581 Partition' from Left/Right menu for D81."
 			continue
 
 
@@ -10905,6 +11146,30 @@ class ImageCreatorEngine:
 		return fitting, free_b
 
 	@staticmethod
+	def get_all_formats_with_fit(panel):
+		"""Returns (all_specs_with_fit_meta, free_bytes, is_vfs)."""
+		free_b = ImageCreatorEngine.get_available_free_bytes(panel)
+		is_vfs = bool(panel and panel.get("is_in_container"))
+		out = []
+		for spec in ImageCreatorEngine.FORMAT_SPECS:
+			min_req = spec["fixed_bytes"]
+			if min_req is None:
+				min_req = 131072 if spec["ext"] == "DNP" else 76800
+			req_cbm = (min_req + 253) // 254
+			if is_vfs:
+				req_str = f"{req_cbm} free CBM blocks"
+			elif min_req >= 1048576:
+				req_str = f"{min_req / 1048576:.1f} MB free"
+			else:
+				req_str = f"{(min_req + 1023) // 1024} KB free"
+			entry = dict(spec)
+			entry["min_req_bytes"] = min_req
+			entry["can_fit"] = (free_b >= min_req)
+			entry["req_text"] = f"Need at least {req_str} to create {spec['ext']}."
+			out.append(entry)
+		return out, free_b, is_vfs
+
+	@staticmethod
 	def _petscii_pad(text, length=16, pad_byte=0xA0):
 		clean = str(text or "").upper()[:length]
 		out = bytearray([pad_byte] * length)
@@ -11134,9 +11399,9 @@ class ImageCreatorEngine:
 			buf[pt_base + 5 : pt_base + 21] = ImageCreatorEngine._petscii_pad("SYSTEM", 16, 0xA0)
 			return bytes(buf)
 
-		# DHD: Enforce 128-block increment for System Starting Block (default 384) & 20 MB minimum
+		# DHD: Enforce 128-block increment for System Starting Block & 150-block (75KB) minimum
 		start_lba = max(0, (int(sys_start_lba) // 128) * 128)
-		blocks = max(40960, int(total_blocks))
+		blocks = max(150, min(16777213, int(total_blocks)))
 		base = start_lba * 512
 		if blocks * 512 < base + 0x12000:
 			blocks = ((base + 0x12000) + 511) // 512
@@ -11190,7 +11455,7 @@ class ImageCreatorEngine:
 		return bytes(buf)
 
 	@staticmethod
-	def validate_dhd_size(size_str, max_free_bytes):
+	def validate_dhd_size(size_str, max_free_bytes, sys_start_lba=384):
 		raw = str(size_str or "").strip().upper()
 		digits = "".join(c for c in raw if c.isdigit())
 		if not digits:
@@ -11204,8 +11469,8 @@ class ImageCreatorEngine:
 			total_b = val * 1048576
 
 		min_b = 76800
-		hw_max_b = 16777213 * 512	   # 8,589,933,056 bytes (24-bit CMD-HD limit)
-		user_8g_b = 8 * 1073741824	   # 8,589,934,592 bytes (nominal 8 GB)
+		hw_max_b = 16777213 * 512	   # 8,589,933,056 bytes
+		user_8g_b = 8 * 1073741824	   # 8,589,934,592 bytes
 		if total_b < min_b:
 			return False, 0, "ERROR: Minimum DHD size is 75KB (76,800 bytes)."
 		if total_b > user_8g_b:
@@ -11214,7 +11479,13 @@ class ImageCreatorEngine:
 			total_b = hw_max_b
 		if total_b > int(max_free_bytes):
 			return False, 0, "ERROR: Size exceeds available free space on destination."
-		return True, max(150, (total_b + 511) // 512), ""
+
+		blocks = max(150, (total_b + 511) // 512)
+		start_lba = max(0, (int(sys_start_lba) // 128) * 128)
+		if start_lba + 144 > blocks:
+			min_req_kb = ((start_lba + 144) * 512 + 1023) // 1024
+			return False, 0, f"ERROR: Sys Start {start_lba} requires >= {min_req_kb}KB drive size."
+		return True, blocks, ""
 
 	@staticmethod
 	def parse_dhd_size_to_blocks(size_str, max_free_bytes):
@@ -11616,6 +11887,249 @@ class CMDPartitionManager:
 		handler.flush_dhd_to_disk()
 		handler.mount()
 		return True, f"Partition Cleanup complete ({moved_count} partition(s) compacted)."
+
+# ----------------------------------------------------------------------------
+# MODULE: src/07_app_runtime/05_subdir_creator.py
+# ----------------------------------------------------------------------------
+
+
+class SubdirCreatorEngine:
+	"""Context-aware subdirectory creation for Host OS, CMD Native (DNP), and 1581 (D81)."""
+
+	@staticmethod
+	def get_panel_mkdir_mode(panel):
+		"""Returns 'HOST', 'DNP', 'D81', or None if read-only / unsupported."""
+		if not panel:
+			return None
+		if not panel.get("is_in_container"):
+			c_path = panel.get("current_path", "")
+			if c_path and os.path.isdir(c_path) and os.access(c_path, os.W_OK):
+				return "HOST"
+			return None
+		if panel.get("read_only_container", False):
+			return None
+		h = panel.get("vfs_handler")
+		if not h or getattr(h, "read_only", False):
+			return None
+		fmt = getattr(h, "format_type", "")
+		if fmt in ("DNP", "D81"):
+			return fmt
+		return None
+
+	@staticmethod
+	def create_host_subdir(panel, folder_name):
+		clean = str(folder_name or "").strip()
+		if not clean or clean in (".", ".."):
+			return False, "ERROR: Enter a valid folder name."
+		if any(ch in clean for ch in '\\/:*?"<>|'):
+			return False, "ERROR: Name cannot contain \\ / : * ? \" < > |"
+		base_dir = panel.get("current_path", "")
+		if not base_dir or not os.path.isdir(base_dir):
+			return False, "ERROR: Destination directory is unavailable."
+		target_path = os.path.join(base_dir, clean)
+		if os.path.exists(target_path):
+			return False, f"ERROR: '{clean}' already exists."
+		try:
+			os.makedirs(target_path, exist_ok=False)
+			return True, f"SUCCESS: Created folder '{clean}'."
+		except Exception as err:
+			return False, f"ERROR: {str(err)}"
+
+	@staticmethod
+	def _dnp_alloc_next_free(handler, dnp_core, exclude_set):
+		"""Finds the next free (track, sector) using exact CMD Native BAM offsets ($20 on T1 S2 for Tracks 1-7)."""
+		max_tracks = max(1, len(dnp_core.stream.buffer) // 65536) if hasattr(dnp_core, "stream") else 1
+		for trk in range(1, max_tracks + 1):
+			if trk <= 7:
+				dnp_sec = 2
+				trk_off = 0x20 + ((trk - 1) * 32)
+			else:
+				dnp_sec = 3 + ((trk - 8) // 8)
+				trk_off = ((trk - 8) % 8) * 32
+			bam_buf = bytearray(dnp_core.read_virtual_sector(1, dnp_sec))
+			for sec in range(256):
+				if trk == 1 and sec < 64:
+					continue
+				if (trk, sec) in exclude_set:
+					continue
+				byte_idx = sec // 8
+				bit_idx = sec % 8
+				if bam_buf[trk_off + byte_idx] & (1 << bit_idx):
+					bam_buf[trk_off + byte_idx] &= ~(1 << bit_idx)
+					dnp_core.write_virtual_sector(1, dnp_sec, bytes(bam_buf))
+					if handler is not dnp_core and hasattr(handler, "write_virtual_sector"):
+						handler.write_virtual_sector(1, dnp_sec, bytes(bam_buf))
+					exclude_set.add((trk, sec))
+					return (trk, sec)
+		return None
+
+	@staticmethod
+	def _flush_dnp_to_parent(handler, dnp_core):
+		"""Persists modified DNP stream bytes back into a parent .dhd/.d2m/.d4m or standalone .dnp file."""
+		buf = dnp_core.stream.buffer if hasattr(dnp_core, "stream") else getattr(handler, "payload", None)
+		if buf is None:
+			return
+		if handler is not dnp_core and hasattr(handler, "payload"):
+			handler.payload = bytearray(buf)
+		parent_dhd = getattr(handler, "parent_dhd_handler", None) or getattr(dnp_core, "parent_dhd_handler", None)
+		part_id = getattr(handler, "parent_partition_id", None)
+		if part_id is None:
+			part_id = getattr(dnp_core, "parent_partition_id", None)
+		if parent_dhd and part_id is not None:
+			part_info = getattr(parent_dhd, "partitions_registry", {}).get(part_id)
+			if part_info:
+				b_start = part_info["byte_start"]
+				b_len = part_info["byte_length"]
+				if isinstance(parent_dhd.payload, bytes):
+					parent_dhd.payload = bytearray(parent_dhd.payload)
+				if len(parent_dhd.payload) < b_start + b_len:
+					parent_dhd.payload.extend(b"\x00" * ((b_start + b_len) - len(parent_dhd.payload)))
+				parent_dhd.payload[b_start : b_start + b_len] = buf[:b_len]
+				parent_dhd.is_dirty = True
+				if hasattr(parent_dhd, "flush_dhd_to_disk"):
+					parent_dhd.flush_dhd_to_disk()
+				return
+		if hasattr(handler, "cascade_save_to_parent") and getattr(handler, "parent_vfs_handler", None):
+			handler.cascade_save_to_parent()
+			return
+		arch_path = getattr(handler, "archive_name", "") or getattr(dnp_core, "archive_name", "")
+		if arch_path and os.path.isfile(os.path.abspath(arch_path)):
+			with open(os.path.abspath(arch_path), "wb") as f_out:
+				f_out.write(bytes(buf))
+
+	@staticmethod
+	def create_dnp_subdir(handler, dir_name):
+		"""Creates a CMD Native (DNP) subdirectory matching VICE/CMD-HD 3-step structure."""
+		if not handler or getattr(handler, "read_only", False):
+			return False, "ERROR: Target DNP partition is read-only."
+
+		raw_clean = str(dir_name or "").strip().upper()[:16]
+		if not raw_clean:
+			return False, "ERROR: Subdirectory name cannot be empty."
+		if any(ch in raw_clean for ch in '/*?,"='):
+			return False, "ERROR: Invalid CBM character in directory name."
+
+		dnp_core = handler.dnp_h if hasattr(handler, "dnp_h") else handler
+		hdr_t = getattr(dnp_core, "current_track", 1)
+		hdr_s = getattr(dnp_core, "current_sector", 1)
+
+		existing = dnp_core.list_directory_entries(hdr_t, hdr_s)
+		for entry in existing:
+			if str(entry.get("name", "")).strip().upper() == raw_clean:
+				return False, f"ERROR: '{raw_clean}' already exists in this directory."
+
+		bam_info = dnp_core.get_dnp_bam_matrix()
+		if not bam_info or bam_info.get("blocks_free", 0) < 3:
+			return False, "ERROR: Partition full (need at least 3 free blocks)."
+
+		if hasattr(handler, "_defer_disk_flush"):
+			handler._defer_disk_flush = True
+
+		claimed = set()
+		target_dir_t, target_dir_s, target_dir_off = 0, 0, -1
+		lt, ls = hdr_t, hdr_s
+		visited_dir = set()
+		last_dir_t, last_dir_s = hdr_t, hdr_s
+
+		while lt != 0 and (lt, ls) not in visited_dir:
+			visited_dir.add((lt, ls))
+			last_dir_t, last_dir_s = lt, ls
+			sec_data = dnp_core.read_virtual_sector(lt, ls)
+			if not sec_data or len(sec_data) < 256:
+				break
+			if not (lt == hdr_t and ls == hdr_s):
+				for off in range(2, 256, 32):
+					if sec_data[off] == 0x00:
+						target_dir_t, target_dir_s, target_dir_off = lt, ls, off
+						break
+				if target_dir_off != -1:
+					break
+			nt, ns = int(sec_data[0]), int(sec_data[1])
+			if nt == 0 or (nt == 0x00 and ns == 0xFF):
+				break
+			lt, ls = nt, ns
+
+		if target_dir_off == -1:
+			new_ts = SubdirCreatorEngine._dnp_alloc_next_free(handler, dnp_core, claimed)
+			if not new_ts:
+				if hasattr(handler, "_defer_disk_flush"):
+					handler._defer_disk_flush = False
+				return False, "ERROR: No free directory sectors available."
+			new_dt, new_ds = new_ts
+			prev_buf = bytearray(dnp_core.read_virtual_sector(last_dir_t, last_dir_s))
+			prev_buf[0] = new_dt
+			prev_buf[1] = new_ds
+			dnp_core.write_virtual_sector(last_dir_t, last_dir_s, bytes(prev_buf))
+
+			new_dir_buf = bytearray(256)
+			new_dir_buf[0] = 0x00
+			new_dir_buf[1] = 0xFF
+			dnp_core.write_virtual_sector(new_dt, new_ds, bytes(new_dir_buf))
+			target_dir_t, target_dir_s, target_dir_off = new_dt, new_ds, 2
+
+		hdr_ts = SubdirCreatorEngine._dnp_alloc_next_free(handler, dnp_core, claimed)
+		if not hdr_ts:
+			if hasattr(handler, "_defer_disk_flush"):
+				handler._defer_disk_flush = False
+			return False, "ERROR: Partition full (no free header sector)."
+		sub_hdr_t, sub_hdr_s = hdr_ts
+
+		dir_ts = SubdirCreatorEngine._dnp_alloc_next_free(handler, dnp_core, claimed)
+		if not dir_ts:
+			if hasattr(handler, "_defer_disk_flush"):
+				handler._defer_disk_flush = False
+			return False, "ERROR: Partition full (no free directory sector)."
+		sub_dir_t, sub_dir_s = dir_ts
+
+		root_hdr = dnp_core.read_virtual_sector(1, 1)
+		disk_id = root_hdr[22:24] if root_hdr and len(root_hdr) >= 24 else b"1H"
+		pet_name = ImageCreatorEngine._petscii_pad(raw_clean, 16, 0xA0)
+
+		hdr_buf = bytearray(256)
+		hdr_buf[0] = sub_dir_t
+		hdr_buf[1] = sub_dir_s
+		hdr_buf[2] = 0x48  # 'H'
+		hdr_buf[4:20] = pet_name
+		hdr_buf[20:22] = b"\xA0\xA0"
+		hdr_buf[22:24] = disk_id
+		hdr_buf[24:29] = b"\xA01H\xA0\xA0"
+		hdr_buf[32] = sub_hdr_t
+		hdr_buf[33] = sub_hdr_s
+		hdr_buf[34] = hdr_t
+		hdr_buf[35] = hdr_s
+		hdr_buf[36] = target_dir_t
+		hdr_buf[37] = target_dir_s
+		hdr_buf[38] = target_dir_off
+		dnp_core.write_virtual_sector(sub_hdr_t, sub_hdr_s, bytes(hdr_buf))
+
+		dir_init = bytearray(256)
+		dir_init[0] = 0x00
+		dir_init[1] = 0xFF
+		dnp_core.write_virtual_sector(sub_dir_t, sub_dir_s, bytes(dir_init))
+
+		if hasattr(handler, "_defer_disk_flush"):
+			handler._defer_disk_flush = False
+
+		p_dir_buf = bytearray(dnp_core.read_virtual_sector(target_dir_t, target_dir_s))
+		p_dir_buf[target_dir_off] = 0x86
+		p_dir_buf[target_dir_off + 1] = sub_hdr_t
+		p_dir_buf[target_dir_off + 2] = sub_hdr_s
+		p_dir_buf[target_dir_off + 3 : target_dir_off + 19] = pet_name
+		p_dir_buf[target_dir_off + 19 : target_dir_off + 28] = b"\x00" * 9
+		p_dir_buf[target_dir_off + 28] = 2
+		p_dir_buf[target_dir_off + 29] = 0
+		dnp_core.write_virtual_sector(target_dir_t, target_dir_s, bytes(p_dir_buf))
+
+		SubdirCreatorEngine._flush_dnp_to_parent(handler, dnp_core)
+
+		if hasattr(handler, "list_directory"):
+			handler.list_directory()
+		else:
+			handler.file_list = TUIController.mine_dnp_entries(dnp_core, hdr_t, hdr_s)
+			updated_bam = dnp_core.get_dnp_bam_matrix()
+			if updated_bam and "blocks_free" in updated_bam:
+				handler.free_sectors_count = updated_bam["blocks_free"]
+		return True, f"SUCCESS: Created Native subdirectory '{raw_clean}'."
 
 # ----------------------------------------------------------------------------
 # MODULE: src/07_app_runtime/99_main_entry.py

@@ -3,6 +3,19 @@ class SharedVFSController:
 	and path manipulation routines shared equally by both TUI and Pygame frontends.
 	"""
 	@staticmethod
+	def _sync_dnp_header_label(panel, app_state, inner_h):
+		hdr_sec = inner_h.read_virtual_sector(inner_h.current_track, inner_h.current_sector)
+		if hdr_sec and len(hdr_sec) >= 28:
+			lbl_chars = [chr(b) if 32 <= b <= 126 else " " for b in hdr_sec[4:20]]
+			id_chars = [chr(b) if 32 <= b <= 126 else " " for b in hdr_sec[22:27]]
+			lbl_str = "".join(lbl_chars).ljust(16)[:16]
+			id_str = "".join(id_chars).strip() or "1H"
+			msg = f'0 "{lbl_str}" {id_str}'
+			panel["disk_label_msg"] = msg
+			if "active_panel" in app_state and app_state["active_panel"] in app_state:
+				app_state[app_state["active_panel"]]["disk_label_msg"] = msg
+
+	@staticmethod
 	def execute_file_activation(app_state, side_key, progress_fn=None):
 		"""Unified router handling Enter/Return operations across all interface modes."""
 		panel = app_state[side_key]
@@ -28,14 +41,17 @@ class SharedVFSController:
 					panel["file_list"] = parent_container.file_list
 					panel["disk_label_msg"] = getattr(parent_container, "disk_label_msg", f"12 \"{parent_container.format_type} SYSTEM\"")
 					panel["free_sectors_count"] = getattr(parent_container, "free_sectors_count", 0)
-					
+					panel["active_partition_prefix"] = ""
+					panel["current_path"] = f"VFS://{panel.get('archive_root', '')}"
 					if "active_panel" in app_state and app_state["active_panel"] in app_state:
 						target_panel_state = app_state[app_state["active_panel"]]
 						target_panel_state["vfs_handler"] = parent_container
 						target_panel_state["file_list"] = parent_container.file_list
 						target_panel_state["disk_label_msg"] = panel["disk_label_msg"]
 						target_panel_state["free_sectors_count"] = panel["free_sectors_count"]
-						
+						target_panel_state["active_partition_prefix"] = ""
+						target_panel_state["current_path"] = panel["current_path"]
+
 					panel["highlight_index"] = 0
 					panel["top_visible_row"] = 0
 					return True
@@ -54,14 +70,19 @@ class SharedVFSController:
 					panel["file_list"] = nested_res.file_list
 					panel["disk_label_msg"] = getattr(nested_res, "disk_label_msg", panel.get("disk_label_msg", ""))
 					panel["free_sectors_count"] = getattr(nested_res, "free_sectors_count", 0)
-					
+					part_num = int(sel_item.get("sector", 0))
+					part_clean = str(sel_item.get("name", "")).strip()
+					part_prefix = f"VFS://{panel.get('archive_root', '')}/{part_num:03d}-{part_clean}"
+					panel["active_partition_prefix"] = part_prefix
+					panel["current_path"] = part_prefix
 					if "active_panel" in app_state and app_state["active_panel"] in app_state:
 						target_panel_state = app_state[app_state["active_panel"]]
 						target_panel_state["vfs_handler"] = nested_res
 						target_panel_state["file_list"] = nested_res.file_list
 						target_panel_state["disk_label_msg"] = panel["disk_label_msg"]
 						target_panel_state["free_sectors_count"] = panel["free_sectors_count"]
-						
+						target_panel_state["active_partition_prefix"] = part_prefix
+						target_panel_state["current_path"] = part_prefix
 					panel["highlight_index"] = 0
 					panel["top_visible_row"] = 0
 					return True
@@ -172,15 +193,14 @@ class SharedVFSController:
 						# FIXED: Drops "ROOT" placeholder completely to prevent path array bloat
 						inner_h.current_path = "\\".join(path_segments[:-1]) if len(path_segments) > 1 else ""
 						
-					# FIXED: Enforces clear single-backslash separators and strips out rogue duplicate empty nodes completely
+					base_vfs = panel.get("active_partition_prefix") or f"VFS://{panel['archive_root']}"
 					if inner_h.current_path == "" or inner_h.current_path == "\\":
-						panel["current_path"] = f"VFS://{panel['archive_root']}"
+						panel["current_path"] = base_vfs
 					else:
-						# Strip off any accidental double backslashes gracefully during generation sweeps
 						clean_sub_path = inner_h.current_path.lstrip("\\")
-						panel["current_path"] = f"VFS://{panel['archive_root']}\\{clean_sub_path}"
-						
+						panel["current_path"] = f"{base_vfs}\\{clean_sub_path}"
 					panel["file_list"] = TUIController.mine_dnp_entries(inner_h, inner_h.current_track, inner_h.current_sector)
+					SharedVFSController._sync_dnp_header_label(panel, app_state, inner_h)
 				else:
 					# Clean .d64 exit strategy: drop back directly into the physical host path location
 					panel["current_path"] = panel["backed_host_path"]
@@ -219,14 +239,15 @@ class SharedVFSController:
 					inner_h.current_path = sanitized_path
 					
 					# FIXED: Enforces clear single-backslash separators and strips out rogue duplicate empty nodes completely
+					base_vfs = panel.get("active_partition_prefix") or f"VFS://{panel['archive_root']}"
 					if inner_h.current_path == "" or inner_h.current_path == "\\":
-						panel["current_path"] = f"VFS://{panel['archive_root']}"
+						panel["current_path"] = base_vfs
 					else:
-						# Strip off any accidental double backslashes gracefully during generation sweeps
 						clean_sub_path = inner_h.current_path.lstrip("\\")
-						panel["current_path"] = f"VFS://{panel['archive_root']}\\{clean_sub_path}"
+						panel["current_path"] = f"{base_vfs}\\{clean_sub_path}"
 						
 					panel["file_list"] = TUIController.mine_dnp_entries(inner_h, inner_h.current_track, inner_h.current_sector)
+					SharedVFSController._sync_dnp_header_label(panel, app_state, inner_h)
 			else:
 				# Native workstation folder dive forward 
 				target_folder_path = os.path.join(panel["current_path"], sel_item["name"])

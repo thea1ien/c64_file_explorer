@@ -109,7 +109,15 @@ class DNPFileSystemPlugin(BaseVFSHandler):
 					# Enforce mutable type conformity on the parent payload container stream
 					if isinstance(parent_dhd.payload, bytes):
 						parent_dhd.payload = bytearray(parent_dhd.payload)
-						
+					# Enforce mutable type conformity on the parent payload container stream
+					if isinstance(parent_dhd.payload, bytes):
+						parent_dhd.payload = bytearray(parent_dhd.payload)
+					if len(parent_dhd.payload) < b_start + b_len:
+						parent_dhd.payload.extend(b"\x00" * ((b_start + b_len) - len(parent_dhd.payload)))
+
+					# Safely patch our modified 16MB sub-image buffer right into the parent's layout window!
+					parent_dhd.payload[b_start : b_start + b_len] = self.payload[:b_len]
+
 					# Safely patch our modified 16MB sub-image buffer right into the parent's layout window!
 					parent_dhd.payload[b_start : b_start + b_len] = self.payload[:b_len]
 					
@@ -496,6 +504,13 @@ class DNPNativeHandler(BaseContainerHandler):
 				
 		return False
 		
+
+	def list_directory(self):
+		self.file_list = TUIController.mine_dnp_entries(self, self.current_track, self.current_sector)
+		bam_info = self.get_dnp_bam_matrix()
+		if bam_info and "blocks_free" in bam_info:
+			self.free_sectors_count = bam_info["blocks_free"]
+		return self.file_list
 
 	def list_directory_entries(self, track, sector):
 		entries = []

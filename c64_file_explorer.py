@@ -12753,6 +12753,143 @@ class ZipCodeEngine:
 		4: (26, 35),
 		5: (36, 40),
 	}
+	SIXPACK_TRACK_RANGES = {
+		1: (1, 6),
+		2: (7, 12),
+		3: (13, 18),
+		4: (19, 25),
+		5: (26, 32),
+		6: (33, 40),
+	}
+
+	SIXPACK_INTERLEAVES = {
+		0: (0, 8, 16, 3, 11, 19, 6, 14, 1, 9, 17, 4, 12, 20, 7, 15, 2, 10, 18, 5, 13),	# Tracks 1-17
+		1: (0, 8, 16, 5, 13, 2, 10, 18, 7, 15, 4, 12, 1, 9, 17, 6, 14, 3, 11),			# Tracks 18-24
+		2: (0, 8, 16, 6, 14, 4, 12, 2, 10, 1, 9, 17, 7, 15, 5, 13, 3, 11),				# Tracks 25-30
+		3: (0, 8, 16, 7, 15, 6, 14, 5, 13, 4, 12, 3, 11, 2, 10, 1, 9),					# Tracks 31-40
+	}
+
+	@staticmethod
+	def parse_sixpack_zipcode_name(filename):
+		"""Returns (part_num:int, base_name:str) if filename is SixPack 1!!xxxx..6!!xxxx."""
+		if not filename:
+			return None
+		clean = str(filename).strip().strip('"')
+		stem = clean[:-4] if clean.lower().endswith(".prg") else clean
+		if len(stem) >= 4 and stem[0] in ("1", "2", "3", "4", "5", "6") and stem[1:3] == "!!":
+			return int(stem[0]), stem[3:]
+		return None
+
+	@classmethod
+	def _sixpack_interleave_for_track(cls, trk):
+		if trk <= 17:
+			return cls.SIXPACK_INTERLEAVES[0]
+		if trk <= 24:
+			return cls.SIXPACK_INTERLEAVES[1]
+		if trk <= 30:
+			return cls.SIXPACK_INTERLEAVES[2]
+		return cls.SIXPACK_INTERLEAVES[3]
+
+	@classmethod
+	def decode_sixpack_parts(cls, parts_bytes_dict):
+		"""Decodes SixPack {1..6: bytes} into a raw GCR .g64 image preserving low-level GCR headers & errors."""
+		for req_p in (1, 2, 3, 4, 5, 6):
+			if req_p not in parts_bytes_dict or not parts_bytes_dict[req_p]:
+				return None, f"ERROR: Missing SixPack ZipCode part {req_p}!!..."
+
+		max_tracks = 35
+		raw_gcr_tracks = {}
+
+		for part_num in (1, 2, 3, 4, 5, 6):
+			buf = parts_bytes_dict[part_num]
+			if len(buf) < 4:
+				return None, f"ERROR: SixPack part {part_num}!! is truncated."
+
+			# Locate 3-byte signature: FF 03 24 (35-trk) or FF 03 29 (40-trk)
+			sig_off = -1
+			for off in range(0, min(8, len(buf) - 3)):
+				if buf[off] == 0xFF and buf[off + 1] == 0x03 and buf[off + 2] in (0x24, 0x29):
+					sig_off = off
+					if buf[off + 2] == 0x29:
+						max_tracks = 40
+					break
+			if sig_off == -1:
+				return None, f"ERROR: Invalid SixPack signature in part {part_num}!! (expected FF 03 24/29)."
+
+			pos = sig_off + 3
+			t_start, t_end = cls.SIXPACK_TRACK_RANGES[part_num]
+			if part_num == 6 and max_tracks == 35:
+				t_end = 35
+
+			for trk in range(t_start, t_end + 1):
+				if pos + 256 > len(buf):
+					return None, f"ERROR: Truncated track descriptor for Track {trk} in part {part_num}!!."
+				desc_blk = buf[pos : pos + 256]
+				pos += 256
+
+				sec_count = desc_blk[0xFF]
+				if sec_count == 0:
+					# Error 21 (No SYNC / unformatted track) — 0 sector blocks follow
+					raw_gcr_tracks[trk] = b"\x55" * 7928
+					continue
+				if sec_count > 21:
+					return None, f"ERROR: Invalid sector count {sec_count} on Track {trk} in part {part_num}!!."
+
+				needed_bytes = sec_count * 326
+				if pos + needed_bytes > len(buf):
+					return None, f"ERROR: Truncated sector GCR payload on Track {trk} in part {part_num}!!."
+
+				# Extract 10-byte GCR headers in rotational descriptor order (0..sec_count-1)
+				gcr_headers = [bytes(desc_blk[i * 10 : (i + 1) * 10]) for i in range(sec_count)]
+
+				# Read 326-byte GCR data blocks in track interleave order and map back to header group index
+				interleave = cls._sixpack_interleave_for_track(trk)
+				valid_slots = [idx for idx in interleave if idx < sec_count]
+				gcr_data_by_slot = {}
+				for slot_idx in valid_slots:
+					blk326 = buf[pos : pos + 326]
+					pos += 326
+					# Reorder split 1541 overflow buffer: last 70 bytes [0:70] go AFTER first 256 bytes [70:326]
+					reordered325 = bytes(blk326[70:326]) + bytes(blk326[0:69])
+					gcr_data_by_slot[slot_idx] = reordered325
+
+				# Assemble authentic GCR track stream in rotational order
+				trk_stream = bytearray()
+				for slot_idx in range(sec_count):
+					trk_stream.extend(b"\xFF" * 5)
+					trk_stream.extend(gcr_headers[slot_idx])
+					trk_stream.extend(b"\x55" * 9)
+					trk_stream.extend(b"\xFF" * 5)
+					trk_stream.extend(gcr_data_by_slot.get(slot_idx, b"\x55" * 325))
+					trk_stream.extend(b"\x55" * 8)
+
+				if len(trk_stream) < 7928:
+					trk_stream.extend(b"\x55" * (7928 - len(trk_stream)))
+				raw_gcr_tracks[trk] = bytes(trk_stream)
+
+		# Build .g64 container directly from assembled GCR track streams
+		num_half_tracks = 84
+		max_trk_len = max((len(v) for v in raw_gcr_tracks.values()), default=7928)
+		header = bytearray(0x0C + (num_half_tracks * 4) + (num_half_tracks * 4))
+		header[0:8] = b"GCR-1541"
+		header[8] = 0x00
+		header[9] = num_half_tracks
+		header[10:12] = max_trk_len.to_bytes(2, "little")
+
+		body = bytearray()
+		cur_offset = len(header)
+		for trk in range(1, max_tracks + 1):
+			t_bytes = raw_gcr_tracks.get(trk, b"\x55" * 7928)
+			spd = 3 if trk <= 17 else (2 if trk <= 24 else (1 if trk <= 30 else 0))
+			ht_idx = (trk - 1) * 2
+			header[0x0C + (ht_idx * 4) : 0x0C + ((ht_idx + 1) * 4)] = cur_offset.to_bytes(4, "little")
+			spd_off = 0x0C + (num_half_tracks * 4) + (ht_idx * 4)
+			header[spd_off : spd_off + 4] = spd.to_bytes(4, "little")
+			body.extend(len(t_bytes).to_bytes(2, "little"))
+			body.extend(t_bytes)
+			cur_offset += 2 + len(t_bytes)
+
+		return bytes(header + body), f"Mounted SixPack ZipCode (6-part, {max_tracks}-trk GCR) as Read-Only G64."
 
 	@staticmethod
 	def parse_standard_zipcode_name(filename):
@@ -12960,7 +13097,7 @@ class ZipCodeEngine:
 
 	@classmethod
 	def try_mount_zipcode_from_panel(cls, app_state, side_key, progress_cb=None):
-		"""Checks if highlighted item in panel is 1!xxxx..5!xxxx; if so, unpacks and mounts as read-only G64."""
+		"""Checks if highlighted item is Standard (1!..5!) or SixPack (1!!..6!!) ZipCode and mounts as read-only G64."""
 		panel = app_state[side_key]
 		fl = panel.get("file_list", [])
 		hi = panel.get("highlight_index", 0)
@@ -12971,11 +13108,14 @@ class ZipCodeEngine:
 		if sel_item.get("is_directory"):
 			return False
 
-		parsed = cls.parse_standard_zipcode_name(sel_item.get("name", ""))
-		if not parsed:
+		sel_name = sel_item.get("name", "")
+		six_parsed = cls.parse_sixpack_zipcode_name(sel_name)
+		std_parsed = None if six_parsed else cls.parse_standard_zipcode_name(sel_name)
+		if not six_parsed and not std_parsed:
 			return False
 
-		_, base_name = parsed
+		is_sixpack = six_parsed is not None
+		_, base_name = six_parsed if is_sixpack else std_parsed
 		target_base_lower = base_name.lower()
 		is_in_vfs = bool(panel.get("is_in_container"))
 		cur_path = panel.get("current_path", "")
@@ -12984,13 +13124,15 @@ class ZipCodeEngine:
 		for entry in fl:
 			if entry.get("is_directory"):
 				continue
-			ep = cls.parse_standard_zipcode_name(entry.get("name", ""))
+			ep = cls.parse_sixpack_zipcode_name(entry.get("name", "")) if is_sixpack else cls.parse_standard_zipcode_name(entry.get("name", ""))
 			if ep and ep[1].lower() == target_base_lower:
 				part_entries[ep[0]] = entry
 
-		missing = [p for p in (1, 2, 3, 4) if p not in part_entries]
+		req_parts = (1, 2, 3, 4, 5, 6) if is_sixpack else (1, 2, 3, 4)
+		bang = "!!" if is_sixpack else "!"
+		missing = [p for p in req_parts if p not in part_entries]
 		if missing:
-			app_state["command_buffer"] = f"ERROR: Incomplete ZipCode '{base_name}' — missing part(s): {', '.join(f'{m}!' for m in missing)}"
+			app_state["command_buffer"] = f"ERROR: Incomplete ZipCode '{base_name}' — missing part(s): {', '.join(f'{m}{bang}' for m in missing)}"
 			return True
 
 		parts_bytes = {}
@@ -13010,7 +13152,11 @@ class ZipCodeEngine:
 				app_state["command_buffer"] = f"ERROR: Failed reading '{ent['name']}': {err}"
 				return True
 
-		g64_bytes, status_msg = cls.decode_zipcode_parts(parts_bytes)
+		if is_sixpack:
+			g64_bytes, status_msg = cls.decode_sixpack_parts(parts_bytes)
+		else:
+			g64_bytes, status_msg = cls.decode_zipcode_parts(parts_bytes)
+
 		if not g64_bytes:
 			app_state["command_buffer"] = status_msg
 			return True

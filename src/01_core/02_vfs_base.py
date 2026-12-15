@@ -258,6 +258,10 @@ class SharedVFSController:
 			panel["highlight_index"] = 0
 			panel["top_visible_row"] = 0
 			return True
+			
+		# --- ROUTINE 2B: STANDARD DISKPACKED ZIPCODE (1!..5!) MOUNT BROKER ---
+		elif ZipCodeEngine.try_mount_zipcode_from_panel(app_state, side_key, progress_cb=progress_fn):
+			return True
 
 		# --- ROUTINE 3: UNIFIED CONTAINER AUTOMATED MOUNT BROKER ---
 		elif VFSDriverRegistry.is_supported(sel_item["name"]):

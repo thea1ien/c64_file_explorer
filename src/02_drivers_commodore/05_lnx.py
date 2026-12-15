@@ -105,14 +105,22 @@ class LNXFileSystemPlugin(BaseVFSHandler):
 			})
 			current_line_idx += 4
 
-		# FIXED: Safe, robust data boundary extractor calculates text lengths using index counters smoothly
-		data_start_offset = header_offset
-		processed_count = 0
-		
-		# Sum up text data lengths explicitly across the exact total index lines evaluated in Phase 1
+		# Lynx archives align file data to 254-byte CBM block boundaries using the directory block count
+		raw_text_end = header_offset
 		for line_byte_node in lines[:current_line_idx]:
-			data_start_offset += len(line_byte_node) + 1 # Include trailing line character overhead offsets
-			
+			raw_text_end += len(line_byte_node) + 1
+
+		dir_blocks = 0
+		if lines:
+			hdr_tokens = lines[0].decode('latin-1', errors='ignore').strip().split()
+			if hdr_tokens and hdr_tokens[0].isdigit():
+				dir_blocks = int(hdr_tokens[0])
+
+		aligned_by_header = dir_blocks * 254
+		# Ensure data_start_offset is aligned to a 254-byte block boundary >= raw_text_end
+		ceil_254 = ((raw_text_end + 253) // 254) * 254
+		data_start_offset = aligned_by_header if aligned_by_header >= raw_text_end else ceil_254
+
 		# Structural emergency alignment guard bounds checker parameter
 		if data_start_offset >= payload_len:
 			return

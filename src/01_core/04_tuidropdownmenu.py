@@ -1,5 +1,45 @@
 class TUIDropDownMenu:
 	"""Renders action column overlays, drop-down cards, and setting windows."""
+
+	SHORTCUT_MAP = {
+		"Make Subdir": "F7",
+		"View File": "F3",
+		"Copy File": "F5",
+		"Delete": "F8",
+		"File Info": "CTRL+G",
+	}
+
+	@staticmethod
+	def format_aligned_menu_items(raw_items):
+		"""Formats menu rows with a clean aligned '│ SHORTCUT' column on the right."""
+		parsed = []
+		max_lbl = 0
+		max_key = 0
+		for raw in raw_items:
+			if "─────" in raw:
+				parsed.append((raw, None))
+				continue
+			lbl = raw.rstrip()
+			sc = ""
+			for k_name, k_bind in TUIDropDownMenu.SHORTCUT_MAP.items():
+				if k_name in lbl:
+					sc = k_bind
+					break
+			max_lbl = max(max_lbl, len(lbl))
+			max_key = max(max_key, len(sc))
+			parsed.append((lbl, sc))
+
+		formatted = []
+		for lbl, sc in parsed:
+			if sc is None:
+				formatted.append(lbl)
+			elif max_key > 0:
+				key_col = sc.ljust(max_key) if sc else (" " * max_key)
+				formatted.append(f"{lbl.ljust(max_lbl)} │ {key_col} ")
+			else:
+				formatted.append(f"{lbl.ljust(max_lbl)} ")
+		return formatted
+
 	@staticmethod
 	def draw_menu_card(stdscr, menu_idx, active_item_idx, panel_state, global_tui_state=None):
 		menu_columns = {0: 2, 1: 10, 2: 18, 3: 29, 4: 40}
@@ -44,11 +84,12 @@ class TUIDropDownMenu:
 				menu_items.extend([" Create New Partition ", " Delete Partition ", " Partition Cleanup "])
 
 		elif menu_idx == 1:
-			menu_items = [" View File ", " Copy File ", " Delete "]
+			menu_items = [" View File ", " Copy File ", " Delete ", " File Info "]
 		elif menu_idx == 2:
 			menu_items = [" Mount Archive ", " Run Script Macro "]
 		elif menu_idx == 3:
 			menu_items = [" Settings ", " Dev Mode ", " ───────────────── ", " Credits Info "]
+		menu_items = TUIDropDownMenu.format_aligned_menu_items(menu_items)
 
 		# FIXED: Guard check and geometry dimension variables restored cleanly! [1.26]
 		if not menu_items: 

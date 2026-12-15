@@ -1,7 +1,12 @@
-C64_File_Explorer - A Python program to perform various functions on C64 disk images and files!
+C64_File_Explorer - A Python program to perform various functions on C64 disk images and files! (v2.0.0)
 
 
 NOTE: This program is still in BETA. While some features do work, others do not work at all or may work incorrectly. Before testing this on any image files, please make sure you have a backup just in case!!
+If you are simply wanting to run the program, you only need the main file c64_file_explorer.py. Otherwise it's broken up by the individual source
+files inside the /src folder. Running the build.py program will combine these into the single program for you to execute. However, the
+current c64_file_explorer file should already be the latest version when an update to the program is made.
+You will need Python installed on your computer, along with c64_file_explorer.py. You may wish to also install the curses and pygame libraries,
+along with Style's C64_Pro_Mono.ttf font (optional).
 
 Currently the program has a dual-pane explorer setup (similar to Norton Commander/Midnight Commander) It currently supports mounting the following C64 disk image formats:
  
@@ -58,14 +63,14 @@ Currently working functions:
 	https://style64.org/release/c64-truetype-v1.2.1-style 
 	A HEX display viewer - Allows you to examine a file at the binary level as both hex and text display. 
 	
-	Currently it also supports .LNX (lynx) archive files. 
+	Currently it also supports .LNX (lynx) archive files and now standard zip-code (4pack) archives.
 	There also is a graphical (pygame) visual mode, which is intended to have all of the same features as the 
 	text/curses standard display. It's planned to have this be able to handle displaying PETSCII text files 
 	without needing to install the C64 Mono Pro.ttf font
 
  This is still a work in progress. Some other features I have planned to include: A BASIC program display option,
  An ML disassembler viewer, as well as Home and End keys to quickly move to the top or bottom of lists,
- Change file types, and Support for other archive formats including 4-pack zip-code, 6-pack zip-code, ARC, LBR, 
+ Change file types, and Support for other archive formats including 6-pack zip-code, ARC, LBR, 
  WRA, SDA and SFX There might be more to come as I progress further along!
 
  Screenshots:

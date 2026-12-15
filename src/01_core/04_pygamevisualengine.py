@@ -447,6 +447,127 @@ class PygameVisualEngine:
 							if len(name_buf) < max_len and ch not in '\\/:*?"<>|':
 								name_buf.append(ch.upper() if mode == "DNP" else ch)
 
+		def pg_file_info_modal(target_side):
+			panel = global_tui_state[target_side]
+			info = FileInfoEngine.inspect_selected_item(panel)
+			if not info:
+				global_tui_state["command_buffer"] = "ALERT: Highlight a valid file or entry to inspect."
+				return False
+
+			type_opts = FileInfoEngine.CBM_TYPE_OPTIONS
+			cur_tb = info.get("raw_type_byte")
+			type_idx = next((i for i, o in enumerate(type_opts) if o["byte"] == cur_tb), 0)
+			selecting_type = False
+			show_chain = False
+			chain_list, loop_ts = [], None
+			chain_scroll = 0
+			status_banner = ""
+
+			actions = []
+			if info["can_change_type"]:
+				actions.append("CHANGE_TYPE")
+			if info["can_trace_chain"]:
+				actions.append("SHOW_CHAIN")
+			actions.append("CLOSE")
+			act_idx = 0
+			px, py, pw, ph = char_w * 6, char_h * 4, char_w * 68, char_h * 21
+
+			while True:
+				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
+				pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
+				screen.blit(font_obj.render(f" FILE INFO INSPECTOR ({info['format']}) ", True, (255, 255, 85)), (px + char_w * 2, py + char_h))
+				screen.blit(font_obj.render("-" * 64, True, (170, 255, 238)), (px + char_w * 2, py + char_h * 2))
+
+				meta_lines = [
+					f" File Name	 : {info['name'][:44]}",
+					f" Size (Bytes)	 : {info['byte_size']:,} bytes",
+					f" Size (Blocks) : {info['cbm_blocks']} CBM blocks",
+					f" Assumed Load	 : {info['load_str']}",
+					f" Memory Range	 : {info['range_str']}",
+					f" File Type	 : {info['type_str']}",
+				]
+				for idx, m_txt in enumerate(meta_lines):
+					screen.blit(font_obj.render(m_txt[:64], True, (255, 255, 255)), (px + char_w * 2, py + char_h * (3 + idx)))
+
+				btn_x = px + char_w * 2
+				btn_y = py + char_h * 10
+				for idx, act in enumerate(actions):
+					lbl = "[ Change File Type ]" if act == "CHANGE_TYPE" else ("[ Display File Chain ]" if act == "SHOW_CHAIN" else "[ Close ]")
+					bw = len(lbl) * char_w
+					if act_idx == idx and not selecting_type:
+						pygame.draw.rect(screen, (255, 255, 255), (btn_x, btn_y, bw, char_h))
+						screen.blit(font_obj.render(lbl, True, (0, 0, 0)), (btn_x, btn_y))
+					else:
+						screen.blit(font_obj.render(lbl, True, (170, 255, 238)), (btn_x, btn_y))
+					btn_x += bw + char_w * 2
+
+				if selecting_type:
+					ry = py + char_h * 12
+					pygame.draw.rect(screen, (255, 255, 255), (px + char_w * 2, ry, pw - char_w * 4, char_h))
+					screen.blit(font_obj.render(f" Select New Type : < {type_opts[type_idx]['label']} >	 [ENTER=Apply] ", True, (0, 0, 0)), (px + char_w * 2, ry))
+				elif show_chain:
+					if loop_ts:
+						warn_txt = f" File Loop detected at Track {loop_ts[0]:02d} Sector {loop_ts[1]:02d}"
+						screen.blit(font_obj.render(warn_txt[:64], True, (255, 119, 119)), (px + char_w * 2, py + char_h * 12))
+					else:
+						screen.blit(font_obj.render(f" Chain Complete: {len(chain_list)} sector(s) (No loops)", True, (170, 255, 170)), (px + char_w * 2, py + char_h * 12))
+
+					hops = [f"T{t:02d}:S{s:02d}" for t, s in chain_list]
+					if loop_ts:
+						hops.append(f"-> LOOP T{loop_ts[0]:02d}:S{loop_ts[1]:02d}!")
+					wrapped_rows = [" -> ".join(hops[i : i + 5]) for i in range(0, len(hops), 5)]
+					for r_i in range(4):
+						line_txt = wrapped_rows[chain_scroll + r_i] if (chain_scroll + r_i) < len(wrapped_rows) else ""
+						screen.blit(font_obj.render(f" {line_txt[:62]}", True, (255, 255, 255)), (px + char_w * 2, py + char_h * (13 + r_i)))
+
+				if status_banner:
+					screen.blit(font_obj.render(f" {status_banner[:62]}", True, (255, 255, 85)), (px + char_w * 2, py + char_h * 17))
+
+				screen.blit(font_obj.render(" [L/R] Select | [UP/DN] Scroll | [ENTER] Run | [ESC] Close ", True, (170, 255, 255)), (px + char_w * 3, py + char_h * 19))
+				pygame.display.flip()
+
+				for ev in pygame.event.get():
+					if ev.type == pygame.QUIT:
+						return False
+					if ev.type == pygame.KEYDOWN:
+						status_banner = ""
+						if ev.key == pygame.K_ESCAPE:
+							if selecting_type:
+								selecting_type = False
+								continue
+							return True
+						if selecting_type:
+							if ev.key in (pygame.K_LEFT, pygame.K_UP):
+								type_idx = (type_idx - 1) % len(type_opts)
+							elif ev.key in (pygame.K_RIGHT, pygame.K_DOWN, pygame.K_SPACE):
+								type_idx = (type_idx + 1) % len(type_opts)
+							elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+								new_b = type_opts[type_idx]["byte"]
+								ok, msg = FileInfoEngine.change_cbm_file_type(panel, info, new_b)
+								selecting_type = False
+								status_banner = msg
+								if ok:
+									info = FileInfoEngine.inspect_selected_item(panel) or info
+						else:
+							if ev.key == pygame.K_LEFT:
+								act_idx = (act_idx - 1) % len(actions)
+							elif ev.key == pygame.K_RIGHT:
+								act_idx = (act_idx + 1) % len(actions)
+							elif ev.key == pygame.K_UP and show_chain and chain_scroll > 0:
+								chain_scroll -= 1
+							elif ev.key == pygame.K_DOWN and show_chain:
+								chain_scroll += 1
+							elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+								chosen = actions[act_idx]
+								if chosen == "CHANGE_TYPE":
+									selecting_type = True
+								elif chosen == "SHOW_CHAIN":
+									chain_list, loop_ts = FileInfoEngine.trace_file_chain(info)
+									chain_scroll = 0
+									show_chain = True
+								else:
+									return True
+
 		last_updir_click = {"side": None, "ts": 0}
 		running_mirror = True
 		while running_mirror:
@@ -569,14 +690,15 @@ class PygameVisualEngine:
 						items.extend([" Create New Partition ", " Delete Partition ", " Partition Cleanup "])
 
 					elif m_idx == 1:
-						items = [" View File ", " Copy File ", " Delete "]
+						items = [" View File ", " Copy File ", " Delete ", " File Info "]
 					elif m_idx == 2:
 						items = [" Mount Archive ", " Run Script Macro "]
 					elif m_idx == 3:
 						items = [" Settings ", " ───────────────── ", " Credits Info "]
 					else:
 						items = [" Close Sub-Menu "]
-					
+					items = TUIDropDownMenu.format_aligned_menu_items(items)
+
 					mw = (max(len(x) for x in items) + 2) * char_w
 					mh = (len(items) + 2) * char_h
 					pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE.get(1), (mx, my, mw, mh)) # White Border
@@ -1136,8 +1258,13 @@ class PygameVisualEngine:
 							continue
 
 
-
 					
+					elif event.key == pygame.K_F3:
+						global_tui_state["menu_mode"] = "MENU"
+						global_tui_state["active_menu_header_idx"] = 1
+						global_tui_state["active_menu_item_idx"] = 0
+						pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN))
+						continue
 					elif event.key == pygame.K_F5:
 						FileCopyEngine.execute_copy(global_tui_state)
 						continue
@@ -1146,6 +1273,9 @@ class PygameVisualEngine:
 						continue
 					elif event.key in (pygame.K_F8, pygame.K_DELETE):
 						FileDeleteEngine.execute_delete(global_tui_state, pg_confirm_delete)
+						continue
+					elif event.key == pygame.K_g and (pygame.key.get_mods() & pygame.KMOD_CTRL):
+						pg_file_info_modal(global_tui_state.get("active_side", "left"))
 						continue
 					elif event.key in [pygame.K_F2, pygame.K_F9, pygame.K_m]:
 						global_tui_state["menu_mode"] = "MENU"
@@ -1256,6 +1386,11 @@ class PygameVisualEngine:
 								global_tui_state["menu_mode"] = "PANELS"
 								FileDeleteEngine.execute_delete(global_tui_state, pg_confirm_delete)
 								continue
+							elif m_idx == 1 and i_idx == 3:
+								global_tui_state["menu_mode"] = "PANELS"
+								pg_file_info_modal(global_tui_state.get("active_side", "left"))
+								continue
+
 					elif mm_mode == "PYGAME_VIEWER":
 						v_ctx = global_tui_state.get("viewer_runtime_context", {})
 						disp_m = v_ctx.get("display_mode", "PROMPT")

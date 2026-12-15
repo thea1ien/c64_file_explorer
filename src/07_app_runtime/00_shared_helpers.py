@@ -471,6 +471,135 @@ def tui_make_subdir_wizard(stdscr, app_state, target_side):
 			app_state["command_buffer"] = msg
 			return True
 
+def tui_file_info_modal(stdscr, app_state, target_side):
+	panel = app_state[target_side]
+	info = FileInfoEngine.inspect_selected_item(panel)
+	if not info:
+		app_state["command_buffer"] = "ALERT: Highlight a valid file or entry to inspect."
+		return False
+
+	type_opts = FileInfoEngine.CBM_TYPE_OPTIONS
+	cur_tb = info.get("raw_type_byte")
+	type_idx = next((i for i, o in enumerate(type_opts) if o["byte"] == cur_tb), 0)
+	selecting_type = False
+	show_chain = False
+	chain_list, loop_ts = [], None
+	chain_scroll = 0
+	status_banner = ""
+
+	# Actions: 0 = Change File Type (if allowed), 1 = Display File Chain (if allowed), 2 = Close
+	actions = []
+	if info["can_change_type"]:
+		actions.append("CHANGE_TYPE")
+	if info["can_trace_chain"]:
+		actions.append("SHOW_CHAIN")
+	actions.append("CLOSE")
+	act_idx = 0
+
+	max_y, max_x = stdscr.getmaxyx()
+	box_w, box_h = 68, 21
+	sx = max(0, (max_x - box_w) // 2)
+	sy = max(0, (max_y - box_h) // 2)
+
+	while True:
+		stdscr.attron(curses.color_pair(4))
+		for r in range(box_h):
+			if r == 0:
+				stdscr.addstr(sy + r, sx, "┌" + "─" * (box_w - 2) + "┐")
+			elif r == box_h - 1:
+				stdscr.addstr(sy + r, sx, "└" + "─" * (box_w - 2) + "┘")
+			else:
+				stdscr.addstr(sy + r, sx, "│" + " " * (box_w - 2) + "│")
+
+		stdscr.addstr(sy + 1, sx + 3, f"FILE INFO INSPECTOR ({info['format']})", curses.A_BOLD)
+		stdscr.addstr(sy + 2, sx + 2, "─" * (box_w - 4))
+
+		meta_lines = [
+			f" File Name	 : {info['name'][:44]}",
+			f" Size (Bytes)	 : {info['byte_size']:,} bytes",
+			f" Size (Blocks) : {info['cbm_blocks']} CBM blocks",
+			f" Assumed Load	 : {info['load_str']}",
+			f" Memory Range	 : {info['range_str']}",
+			f" File Type	 : {info['type_str']}",
+		]
+		for idx, m_txt in enumerate(meta_lines):
+			stdscr.addstr(sy + 3 + idx, sx + 3, f"{m_txt:<{box_w - 6}}"[:box_w - 6])
+
+		# Action Buttons Row
+		btn_x = sx + 3
+		for idx, act in enumerate(actions):
+			lbl = "[ Change File Type ]" if act == "CHANGE_TYPE" else ("[ Display File Chain ]" if act == "SHOW_CHAIN" else "[ Close ]")
+			attr = curses.color_pair(3) if (act_idx == idx and not selecting_type) else curses.color_pair(4)
+			stdscr.addstr(sy + 10, btn_x, lbl, attr)
+			btn_x += len(lbl) + 2
+
+		# Inline File Type Selector Dropdown
+		if selecting_type:
+			stdscr.addstr(sy + 12, sx + 3, f" Select New Type : < {type_opts[type_idx]['label']} >	[ENTER=Apply] ", curses.color_pair(3))
+		elif show_chain:
+			if loop_ts:
+				warn_txt = f"File Loop detected at Track {loop_ts[0]:02d} Sector {loop_ts[1]:02d}"
+				stdscr.addstr(sy + 12, sx + 3, f"{warn_txt:<{box_w - 6}}"[:box_w - 6], curses.color_pair(2) | curses.A_BOLD)
+			else:
+				stdscr.addstr(sy + 12, sx + 3, f" Chain Complete: {len(chain_list)} sector(s) (No loops) ", curses.A_BOLD)
+
+			# Format chain into wrapped rows of 5 T/S pairs per line
+			hops = [f"T{t:02d}:S{s:02d}" for t, s in chain_list]
+			if loop_ts:
+				hops.append(f"-> LOOP T{loop_ts[0]:02d}:S{loop_ts[1]:02d}!")
+			wrapped_rows = [" -> ".join(hops[i : i + 5]) for i in range(0, len(hops), 5)]
+			for r_i in range(4):
+				line_txt = wrapped_rows[chain_scroll + r_i] if (chain_scroll + r_i) < len(wrapped_rows) else ""
+				stdscr.addstr(sy + 13 + r_i, sx + 3, f" {line_txt:<{box_w - 7}}"[:box_w - 6])
+
+		if status_banner:
+			stdscr.addstr(sy + 17, sx + 3, f"{status_banner:<{box_w - 6}}"[:box_w - 6], curses.A_BOLD)
+
+		footer = " [L/R] Select | [UP/DN] Scroll | [ENTER] Run | [ESC] Close "
+		stdscr.addstr(sy + 19, sx + max(2, (box_w - len(footer)) // 2), footer[:box_w - 4], curses.A_REVERSE)
+		stdscr.attroff(curses.color_pair(4))
+		stdscr.refresh()
+
+		k = stdscr.getch()
+		status_banner = ""
+		if k == 27:
+			if selecting_type:
+				selecting_type = False
+				continue
+			return True
+
+		if selecting_type:
+			if k in (curses.KEY_LEFT, curses.KEY_UP):
+				type_idx = (type_idx - 1) % len(type_opts)
+			elif k in (curses.KEY_RIGHT, curses.KEY_DOWN, 32):
+				type_idx = (type_idx + 1) % len(type_opts)
+			elif k in (10, 13):
+				new_b = type_opts[type_idx]["byte"]
+				ok, msg = FileInfoEngine.change_cbm_file_type(panel, info, new_b)
+				selecting_type = False
+				status_banner = msg
+				if ok:
+					info = FileInfoEngine.inspect_selected_item(panel) or info
+		else:
+			if k == curses.KEY_LEFT:
+				act_idx = (act_idx - 1) % len(actions)
+			elif k == curses.KEY_RIGHT:
+				act_idx = (act_idx + 1) % len(actions)
+			elif k == curses.KEY_UP and show_chain and chain_scroll > 0:
+				chain_scroll -= 1
+			elif k == curses.KEY_DOWN and show_chain:
+				chain_scroll += 1
+			elif k in (10, 13):
+				chosen = actions[act_idx]
+				if chosen == "CHANGE_TYPE":
+					selecting_type = True
+				elif chosen == "SHOW_CHAIN":
+					chain_list, loop_ts = FileInfoEngine.trace_file_chain(info)
+					chain_scroll = 0
+					show_chain = True
+				else:
+					return True
+
 def main_orchestration_loop(stdscr):
 	"""Main baseline launch controller coordinating curses events or handing off to Pygame."""
 	curses.curs_set(0)
@@ -1554,6 +1683,11 @@ def main_orchestration_loop(stdscr):
 
 		active_side = app_state["active_side"]
 		panel = app_state[active_side]
+		if key_stroke == (curses.KEY_F0 + 3):
+			app_state["menu_mode"] = "MENU"
+			app_state["active_menu_header_idx"] = 1
+			app_state["active_menu_item_idx"] = 0
+			key_stroke = 10
 
 		# --- FIXED STEP 1: RESTORE STABLE MENU CHOICE ROUTING MATRIX ---
 		if app_state["menu_mode"] == "MENU":
@@ -1588,13 +1722,14 @@ def main_orchestration_loop(stdscr):
 
 
 			elif m_idx == 1:
-				items = [" View File ", " Copy File Out ", " Delete "]
+				items = [" View File ", " Copy File ", " Delete ", " File Info "]
 			elif m_idx == 2:
 				items = [" Mount Archive ", " Run Script Macro "]
 			elif m_idx == 3:
 				items = [" Settings ", " Dev Mode ", " ───────────────── ", " Credits Info "]
 			else:
 				items = [" Close Sub-Menu "]
+			items = TUIDropDownMenu.format_aligned_menu_items(items)
 
 			if key_stroke == curses.KEY_LEFT:
 				app_state["active_menu_header_idx"] = (m_idx - 1) % 5
@@ -2033,7 +2168,10 @@ def main_orchestration_loop(stdscr):
 									lambda msg: tui_confirm_delete(stdscr, msg)
 								)
 								continue
-
+							elif i_idx == 3: # "File Info" selection executed
+								app_state["menu_mode"] = "PANELS"
+								tui_file_info_modal(stdscr, app_state, app_state.get("active_side", "left"))
+								continue
 			app_state["menu_mode"] = "PANELS"
 
 
@@ -2089,6 +2227,9 @@ def main_orchestration_loop(stdscr):
 				if h_inst and getattr(h_inst, "format_type", "") == "D81":
 					app_state["menu_mode"] = "PANELS"
 					app_state["command_buffer"] = "Select 'Create 1581 Partition' from Left/Right menu for D81."
+			continue
+		elif key_stroke == 7: # Ctrl+G (Get File Info)
+			tui_file_info_modal(stdscr, app_state, app_state.get("active_side", "left"))
 			continue
 
 

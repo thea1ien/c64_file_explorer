@@ -1,0 +1,58 @@
+name: Auto Tag and Release
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+jobs:
+  release-on-version-bump:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Extract version from ConfigurationManager
+        id: ver
+        run: |
+          VERSION=$(python3 -c '
+          import re, pathlib
+          for p in pathlib.Path("src/01_core").glob("*configurationmanager.py"):
+              txt = p.read_text(encoding="utf-8")
+              m = re.search(r"^\s*VERSION\s*=\s*[\"'\'']v?([^\"'\'']+)[\"'\'']", txt, re.M)
+              if m:
+                  print(m.group(1).strip())
+                  break
+          ')
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Detected version: $VERSION (tag: v$VERSION)"
+
+      - name: Check if tag already exists
+        id: check_tag
+        if: steps.ver.outputs.version != ''
+        run: |
+          if git rev-parse "${{ steps.ver.outputs.tag }}" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build single-file distribution
+        if: steps.ver.outputs.version != '' && steps.check_tag.outputs.exists == 'false'
+        run: python3 build.py
+
+      - name: Create Git Tag and GitHub Release
+        if: steps.ver.outputs.version != '' && steps.check_tag.outputs.exists == 'false'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: "C64 File Explorer ${{ steps.ver.outputs.tag }}"
+          generate_release_notes: true
+          files: |
+            c64_file_explorer.py

@@ -125,7 +125,8 @@ class G64FileSystemPlugin(BaseVFSHandler):
 			return b"", 0 # Track has no recorded data in this image file
 			
 		# 2. PRESERVED METADATA RULE: Extract but do not alter speed zone data entries!
-		speed_ptr_pos = 0x0158 + (g64_idx * 4)
+			# 2. PRESERVED METADATA RULE: Extract but do not alter speed zone data entries!
+		speed_ptr_pos = 0x015C + (g64_idx * 4)
 		speed_zone_val = 0
 		if speed_ptr_pos + 4 <= len(self.payload):
 			speed_zone_val = struct.unpack("<I", self.payload[speed_ptr_pos : speed_ptr_pos + 4])[0]

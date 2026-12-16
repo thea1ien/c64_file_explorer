@@ -194,6 +194,7 @@ class ImageCreatorEngine:
 		d64_raw = ImageCreatorEngine.build_d64_bytes(disk_label, disk_id)
 		id_b = ImageCreatorEngine._petscii_pad(disk_id, 2, 0xA0)
 		nyb_map = G64FileSystemPlugin.NYBBLE_TO_GCR
+		zone_track_lens = {3: 7692, 2: 7142, 1: 6666, 0: 6250}
 
 		def encode_gcr_bytes(raw_chunk):
 			bits = []
@@ -211,7 +212,7 @@ class ImageCreatorEngine:
 				out.append(v)
 			return bytes(out)
 
-		header = bytearray(0x02A8)
+		header = bytearray(0x02AC)
 		header[0:10] = b"GCR-1541\x00\x54"
 		struct.pack_into("<H", header, 10, 7928)
 		track_blobs = bytearray()
@@ -221,6 +222,7 @@ class ImageCreatorEngine:
 			g64_idx = (t - 1) * 2
 			sec_cnt = ImageGeometryRegistry.get_sectors_in_track("D64", t)
 			spd = 3 if t <= 17 else (2 if t <= 24 else (1 if t <= 30 else 0))
+			target_tlen = zone_track_lens[spd]
 			t_stream = bytearray()
 			for s in range(sec_cnt):
 				h_chk = s ^ t ^ id_b[1] ^ id_b[0]
@@ -234,9 +236,9 @@ class ImageCreatorEngine:
 				t_stream.extend(b"\xFF" * 5 + encode_gcr_bytes(hdr_raw) + b"\x55" * 9)
 				t_stream.extend(b"\xFF" * 5 + encode_gcr_bytes(dat_raw) + b"\x55" * 8)
 
-			t_stream = (t_stream + b"\x55" * 7928)[:7928]
+			t_stream = (t_stream + b"\x55" * target_tlen)[:target_tlen]
 			struct.pack_into("<I", header, 12 + (g64_idx * 4), cur_offset)
-			struct.pack_into("<I", header, 0x0158 + (g64_idx * 4), spd)
+			struct.pack_into("<I", header, 0x015C + (g64_idx * 4), spd)
 			track_blobs.extend(struct.pack("<H", len(t_stream)) + t_stream)
 			cur_offset += 2 + len(t_stream)
 
@@ -298,7 +300,7 @@ class ImageCreatorEngine:
 			buf[cfg + 0xA9] = blocks & 0xFF
 
 			buf[cfg + 0xE0 : cfg + 0xF0] = bytes([0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
-			buf[cfg + 0xF0 : cfg + 0x100] = b"CMD FD SERIES   "
+			buf[cfg + 0xF0 : cfg + 0x100] = b"CMD FD SERIES	  "
 
 			pt_base = t81 + 0x0800
 			for sec_i in range(4):

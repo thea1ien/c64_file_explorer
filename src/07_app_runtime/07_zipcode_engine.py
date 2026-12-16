@@ -88,7 +88,8 @@ class ZipCodeEngine:
 				sec_count = desc_blk[0xFF]
 				if sec_count == 0:
 					# Error 21 (No SYNC / unformatted track) — 0 sector blocks follow
-					raw_gcr_tracks[trk] = b"\x55" * 7928
+					spd = 3 if trk <= 17 else (2 if trk <= 24 else (1 if trk <= 30 else 0))
+					raw_gcr_tracks[trk] = b"\x55" * {3: 7692, 2: 7142, 1: 6666, 0: 6250}[spd]
 					continue
 				if sec_count > 21:
 					return None, f"ERROR: Invalid sector count {sec_count} on Track {trk} in part {part_num}!!."
@@ -121,9 +122,12 @@ class ZipCodeEngine:
 					trk_stream.extend(gcr_data_by_slot.get(slot_idx, b"\x55" * 325))
 					trk_stream.extend(b"\x55" * 8)
 
-				if len(trk_stream) < 7928:
-					trk_stream.extend(b"\x55" * (7928 - len(trk_stream)))
+				spd = 3 if trk <= 17 else (2 if trk <= 24 else (1 if trk <= 30 else 0))
+				target_tlen = {3: 7692, 2: 7142, 1: 6666, 0: 6250}[spd]
+				if len(trk_stream) < target_tlen:
+					trk_stream.extend(b"\x55" * (target_tlen - len(trk_stream)))
 				raw_gcr_tracks[trk] = bytes(trk_stream)
+
 
 		# Build .g64 container directly from assembled GCR track streams
 		num_half_tracks = 84
@@ -132,13 +136,14 @@ class ZipCodeEngine:
 		header[0:8] = b"GCR-1541"
 		header[8] = 0x00
 		header[9] = num_half_tracks
-		header[10:12] = max_trk_len.to_bytes(2, "little")
+		header[10:12] = max(7928, max_trk_len).to_bytes(2, "little")
 
 		body = bytearray()
 		cur_offset = len(header)
 		for trk in range(1, max_tracks + 1):
-			t_bytes = raw_gcr_tracks.get(trk, b"\x55" * 7928)
 			spd = 3 if trk <= 17 else (2 if trk <= 24 else (1 if trk <= 30 else 0))
+			default_tlen = {3: 7692, 2: 7142, 1: 6666, 0: 6250}[spd]
+			t_bytes = raw_gcr_tracks.get(trk, b"\x55" * default_tlen)
 			ht_idx = (trk - 1) * 2
 			header[0x0C + (ht_idx * 4) : 0x0C + ((ht_idx + 1) * 4)] = cur_offset.to_bytes(4, "little")
 			spd_off = 0x0C + (num_half_tracks * 4) + (ht_idx * 4)
@@ -225,6 +230,7 @@ class ZipCodeEngine:
 			if sec_cnt <= 0:
 				continue
 			spd = 3 if trk <= 17 else (2 if trk <= 24 else (1 if trk <= 30 else 0))
+			target_tlen = {3: 7692, 2: 7142, 1: 6666, 0: 6250}[spd]
 			trk_stream = bytearray()
 
 			for sec in range(sec_cnt):
@@ -243,8 +249,10 @@ class ZipCodeEngine:
 				trk_stream.extend(cls._gcr_encode_block(data_raw))
 				trk_stream.extend(b"\x55" * 8)
 
-			if len(trk_stream) < 7928:
-				trk_stream.extend(b"\x55" * (7928 - len(trk_stream)))
+			if len(trk_stream) < target_tlen:
+				trk_stream.extend(b"\x55" * (target_tlen - len(trk_stream)))
+			else:
+				trk_stream = trk_stream[:target_tlen]
 
 			ht_idx = (trk - 1) * 2
 			header[0x0C + (ht_idx * 4) : 0x0C + ((ht_idx + 1) * 4)] = cur_offset.to_bytes(4, "little")

@@ -5325,7 +5325,8 @@ class G64FileSystemPlugin(BaseVFSHandler):
 			return b"", 0 # Track has no recorded data in this image file
 			
 		# 2. PRESERVED METADATA RULE: Extract but do not alter speed zone data entries!
-		speed_ptr_pos = 0x0158 + (g64_idx * 4)
+			# 2. PRESERVED METADATA RULE: Extract but do not alter speed zone data entries!
+		speed_ptr_pos = 0x015C + (g64_idx * 4)
 		speed_zone_val = 0
 		if speed_ptr_pos + 4 <= len(self.payload):
 			speed_zone_val = struct.unpack("<I", self.payload[speed_ptr_pos : speed_ptr_pos + 4])[0]
@@ -11664,6 +11665,7 @@ class ImageCreatorEngine:
 		d64_raw = ImageCreatorEngine.build_d64_bytes(disk_label, disk_id)
 		id_b = ImageCreatorEngine._petscii_pad(disk_id, 2, 0xA0)
 		nyb_map = G64FileSystemPlugin.NYBBLE_TO_GCR
+		zone_track_lens = {3: 7692, 2: 7142, 1: 6666, 0: 6250}
 
 		def encode_gcr_bytes(raw_chunk):
 			bits = []
@@ -11681,7 +11683,7 @@ class ImageCreatorEngine:
 				out.append(v)
 			return bytes(out)
 
-		header = bytearray(0x02A8)
+		header = bytearray(0x02AC)
 		header[0:10] = b"GCR-1541\x00\x54"
 		struct.pack_into("<H", header, 10, 7928)
 		track_blobs = bytearray()
@@ -11691,6 +11693,7 @@ class ImageCreatorEngine:
 			g64_idx = (t - 1) * 2
 			sec_cnt = ImageGeometryRegistry.get_sectors_in_track("D64", t)
 			spd = 3 if t <= 17 else (2 if t <= 24 else (1 if t <= 30 else 0))
+			target_tlen = zone_track_lens[spd]
 			t_stream = bytearray()
 			for s in range(sec_cnt):
 				h_chk = s ^ t ^ id_b[1] ^ id_b[0]
@@ -11704,9 +11707,9 @@ class ImageCreatorEngine:
 				t_stream.extend(b"\xFF" * 5 + encode_gcr_bytes(hdr_raw) + b"\x55" * 9)
 				t_stream.extend(b"\xFF" * 5 + encode_gcr_bytes(dat_raw) + b"\x55" * 8)
 
-			t_stream = (t_stream + b"\x55" * 7928)[:7928]
+			t_stream = (t_stream + b"\x55" * target_tlen)[:target_tlen]
 			struct.pack_into("<I", header, 12 + (g64_idx * 4), cur_offset)
-			struct.pack_into("<I", header, 0x0158 + (g64_idx * 4), spd)
+			struct.pack_into("<I", header, 0x015C + (g64_idx * 4), spd)
 			track_blobs.extend(struct.pack("<H", len(t_stream)) + t_stream)
 			cur_offset += 2 + len(t_stream)
 
@@ -11768,7 +11771,7 @@ class ImageCreatorEngine:
 			buf[cfg + 0xA9] = blocks & 0xFF
 
 			buf[cfg + 0xE0 : cfg + 0xF0] = bytes([0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
-			buf[cfg + 0xF0 : cfg + 0x100] = b"CMD FD SERIES   "
+			buf[cfg + 0xF0 : cfg + 0x100] = b"CMD FD SERIES	  "
 
 			pt_base = t81 + 0x0800
 			for sec_i in range(4):
@@ -12886,7 +12889,8 @@ class ZipCodeEngine:
 				sec_count = desc_blk[0xFF]
 				if sec_count == 0:
 					# Error 21 (No SYNC / unformatted track) — 0 sector blocks follow
-					raw_gcr_tracks[trk] = b"\x55" * 7928
+					spd = 3 if trk <= 17 else (2 if trk <= 24 else (1 if trk <= 30 else 0))
+					raw_gcr_tracks[trk] = b"\x55" * {3: 7692, 2: 7142, 1: 6666, 0: 6250}[spd]
 					continue
 				if sec_count > 21:
 					return None, f"ERROR: Invalid sector count {sec_count} on Track {trk} in part {part_num}!!."
@@ -12919,9 +12923,12 @@ class ZipCodeEngine:
 					trk_stream.extend(gcr_data_by_slot.get(slot_idx, b"\x55" * 325))
 					trk_stream.extend(b"\x55" * 8)
 
-				if len(trk_stream) < 7928:
-					trk_stream.extend(b"\x55" * (7928 - len(trk_stream)))
+				spd = 3 if trk <= 17 else (2 if trk <= 24 else (1 if trk <= 30 else 0))
+				target_tlen = {3: 7692, 2: 7142, 1: 6666, 0: 6250}[spd]
+				if len(trk_stream) < target_tlen:
+					trk_stream.extend(b"\x55" * (target_tlen - len(trk_stream)))
 				raw_gcr_tracks[trk] = bytes(trk_stream)
+
 
 		# Build .g64 container directly from assembled GCR track streams
 		num_half_tracks = 84
@@ -12930,13 +12937,14 @@ class ZipCodeEngine:
 		header[0:8] = b"GCR-1541"
 		header[8] = 0x00
 		header[9] = num_half_tracks
-		header[10:12] = max_trk_len.to_bytes(2, "little")
+		header[10:12] = max(7928, max_trk_len).to_bytes(2, "little")
 
 		body = bytearray()
 		cur_offset = len(header)
 		for trk in range(1, max_tracks + 1):
-			t_bytes = raw_gcr_tracks.get(trk, b"\x55" * 7928)
 			spd = 3 if trk <= 17 else (2 if trk <= 24 else (1 if trk <= 30 else 0))
+			default_tlen = {3: 7692, 2: 7142, 1: 6666, 0: 6250}[spd]
+			t_bytes = raw_gcr_tracks.get(trk, b"\x55" * default_tlen)
 			ht_idx = (trk - 1) * 2
 			header[0x0C + (ht_idx * 4) : 0x0C + ((ht_idx + 1) * 4)] = cur_offset.to_bytes(4, "little")
 			spd_off = 0x0C + (num_half_tracks * 4) + (ht_idx * 4)
@@ -13023,6 +13031,7 @@ class ZipCodeEngine:
 			if sec_cnt <= 0:
 				continue
 			spd = 3 if trk <= 17 else (2 if trk <= 24 else (1 if trk <= 30 else 0))
+			target_tlen = {3: 7692, 2: 7142, 1: 6666, 0: 6250}[spd]
 			trk_stream = bytearray()
 
 			for sec in range(sec_cnt):
@@ -13041,8 +13050,10 @@ class ZipCodeEngine:
 				trk_stream.extend(cls._gcr_encode_block(data_raw))
 				trk_stream.extend(b"\x55" * 8)
 
-			if len(trk_stream) < 7928:
-				trk_stream.extend(b"\x55" * (7928 - len(trk_stream)))
+			if len(trk_stream) < target_tlen:
+				trk_stream.extend(b"\x55" * (target_tlen - len(trk_stream)))
+			else:
+				trk_stream = trk_stream[:target_tlen]
 
 			ht_idx = (trk - 1) * 2
 			header[0x0C + (ht_idx * 4) : 0x0C + ((ht_idx + 1) * 4)] = cur_offset.to_bytes(4, "little")

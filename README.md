@@ -63,15 +63,15 @@ Currently working functions:
 	https://style64.org/release/c64-truetype-v1.2.1-style 
 	A HEX display viewer - Allows you to examine a file at the binary level as both hex and text display. 
 	
-	Currently it also supports .LNX (lynx) archive files and now standard zip-code (4pack) archives.
+	Currently it also supports .LNX (lynx) archive files, as well as standard zip-code (4pack) and 6-pack archives.
 	There also is a graphical (pygame) visual mode, which is intended to have all of the same features as the 
 	text/curses standard display. It's planned to have this be able to handle displaying PETSCII text files 
 	without needing to install the C64 Mono Pro.ttf font
 
  This is still a work in progress. Some other features I have planned to include: A BASIC program display option,
  An ML disassembler viewer, as well as Home and End keys to quickly move to the top or bottom of lists,
- Change file types, and Support for other archive formats including 6-pack zip-code, ARC, LBR, 
- WRA, SDA and SFX There might be more to come as I progress further along!
+ Change file types, and Support for other archive formats including ARC, LBR, WRA, SDA and SFX There might be more 
+ to come as I progress further along!
 
  Screenshots:
  TUI mode: Dual-pane explorer windows (currently showing a mounted .G64 disk image on the left pane, and a 

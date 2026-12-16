@@ -154,9 +154,9 @@ class TUIRenderer:
 		if footer_y < 0 or max_cols <= 1:
 			return
 		hotkeys = [
-			("1", "Help"), ("2", "Menu"), ("3", "View"), ("4", "Edit"),
+			("1", "Help"), ("2", "Left"), ("3", "View"), ("4", "Edit"),
 			("5", "Copy"), ("6", "RenMov"), ("7", "Mkdir"), ("8", "Delete"),
-			("9", "PullDn"), ("10", "Quit")
+			("9", "Right"), ("10", "Quit")
 		]
 		current_col = 0
 		for num, label in hotkeys:

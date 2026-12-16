@@ -70,21 +70,25 @@ class PygameVisualEngine:
 				pygame.display.flip()
 				pygame.event.pump()
 
-		def pg_confirm_delete(prompt_text):
-			px, py, pw, ph = char_w * 6, char_h * 10, char_w * 68, char_h * 7
-			pygame.draw.rect(screen, (136, 0, 0), (px, py, pw, ph))
-			pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
-			screen.blit(font_obj.render(" CONFIRM DELETE ", True, (255, 255, 85)), (px + char_w * 2, py + char_h))
-			screen.blit(font_obj.render(str(prompt_text)[:64], True, (255, 255, 255)), (px + char_w * 2, py + char_h * 3))
-			screen.blit(font_obj.render(" [Y] Yes	[N / ESC] No ", True, (255, 255, 85)), (px + char_w * 2, py + char_h * 5))
-			pygame.display.flip()
-			while True:
-				for ev in pygame.event.get():
-					if ev.type == pygame.QUIT:
-						return False
-					if ev.type == pygame.KEYDOWN:
-						if ev.key == pygame.K_y: return True
-						if ev.key in (pygame.K_n, pygame.K_ESCAPE): return False
+	def pg_confirm_delete(prompt_text):
+		import textwrap
+		lines = textwrap.wrap(str(prompt_text), width=62) or [""]
+		px, py, pw, ph = char_w * 6, char_h * 9, char_w * 68, char_h * (6 + len(lines))
+		title = " WARNING / CONFIRM " if str(prompt_text).lower().startswith("warning") else " CONFIRM DELETE "
+		pygame.draw.rect(screen, (136, 0, 0), (px, py, pw, ph))
+		pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
+		screen.blit(font_obj.render(title, True, (255, 255, 85)), (px + char_w * 2, py + char_h))
+		for idx_l, l_txt in enumerate(lines):
+			screen.blit(font_obj.render(l_txt[:64], True, (255, 255, 255)), (px + char_w * 2, py + char_h * (3 + idx_l)))
+		screen.blit(font_obj.render(" [Y] Yes	   [N / ESC] No ", True, (255, 255, 85)), (px + char_w * 2, py + char_h * (4 + len(lines))))
+		pygame.display.flip()
+		while True:
+			for ev in pygame.event.get():
+				if ev.type == pygame.QUIT:
+					return False
+				if ev.type == pygame.KEYDOWN:
+					if ev.key == pygame.K_y: return True
+					if ev.key in (pygame.K_n, pygame.K_ESCAPE): return False
 
 		def pg_create_image_wizard(target_side):
 			panel = global_tui_state[target_side]
@@ -688,6 +692,9 @@ class PygameVisualEngine:
 						items.append(" Make Subdir ")
 					if CMDPartitionManager.is_cmd_pt_view(active_p_dict):
 						items.extend([" Create New Partition ", " Delete Partition ", " Partition Cleanup "])
+					dc_show, _, dc_lbl, _ = DiskCopyEngine.get_disk_copy_menu_state(global_tui_state, "left" if m_idx == 0 else "right")
+					if dc_show:
+						items.append(dc_lbl)
 
 					elif m_idx == 1:
 						items = [" View File ", " Copy File ", " Delete ", " File Info "]
@@ -912,7 +919,7 @@ class PygameVisualEngine:
 			if global_tui_state.get("menu_mode") != "PYGAME_VIEWER" and global_tui_state.get("menu_mode") != "PYGAME_EDITOR":
 				screen.blit(font_obj.render(f" SYSTEM: {global_tui_state['command_buffer']}"[:76], True, PygameVisualEngine.C64_PALETTE.get(1)), (char_w * 3, char_h * 25))
 				pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE.get(1), (char_w * 2, char_h * 27, 76 * char_w, char_h))
-				screen.blit(font_obj.render(" 1 Help 2 Menu 3 View 4 Edit 5 Copy 6 RenMov 7 Mkdir 8 Delete 9 PullDn 10 Quit ", True, PygameVisualEngine.C64_PALETTE.get(0)), (char_w * 2, char_h * 27))
+				screen.blit(font_obj.render(" 1 Help  2 Left   3 View  4 Edit  5 Copy  6 RenMov 7 Mkdir	 8 Delete 9 Right 10 Quit ", True, PygameVisualEngine.C64_PALETTE.get(0)), (char_w * 2, char_h * 27))
 				screen.blit(font_obj.render(" [F2/F9/M] Dropdown Menu │ [TAB] Swap Panel │ [Arrows] Move Highlight ", True, PygameVisualEngine.C64_PALETTE.get(1)), (char_w * 3, char_h * 29))
 
 
@@ -959,7 +966,7 @@ class PygameVisualEngine:
 							m_hdr = global_tui_state.get("active_menu_header_idx", 0)
 							menu_cols = {0: 2, 1: 12, 2: 22, 3: 35, 4: 48}
 							sx_c = menu_cols.get(m_hdr, 2)
-							if sx_c <= col_c <= sx_c + 26 and 5 <= row_c < 5 + len(items):
+							if sx_c <= col_c <= sx_c + 54 and 5 <= row_c < 5 + len(items):
 								global_tui_state["active_menu_item_idx"] = row_c - 5
 								pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN))
 							else:
@@ -970,9 +977,13 @@ class PygameVisualEngine:
 						if row_c == 27 and is_panel_mode:
 							cur_side = global_tui_state.get("active_side", "left")
 							cur_p = global_tui_state[cur_side]
-							if (9 <= col_c < 16) or (55 <= col_c < 63):		# 2 Menu / 9 PullDn
+							if 9 <= col_c < 16: # 2 Left
 								global_tui_state["menu_mode"] = "MENU"
 								global_tui_state["active_menu_header_idx"] = 0
+								global_tui_state["active_menu_item_idx"] = 0
+							elif 55 <= col_c < 63: # 9 Right
+								global_tui_state["menu_mode"] = "MENU"
+								global_tui_state["active_menu_header_idx"] = 4
 								global_tui_state["active_menu_item_idx"] = 0
 							elif 16 <= col_c < 23:							# 3 View
 								global_tui_state["menu_mode"] = "MENU"
@@ -1279,7 +1290,7 @@ class PygameVisualEngine:
 						continue
 					elif event.key in [pygame.K_F2, pygame.K_F9, pygame.K_m]:
 						global_tui_state["menu_mode"] = "MENU"
-						global_tui_state["active_menu_header_idx"] = 0
+						global_tui_state["active_menu_header_idx"] = 4 if event.key == pygame.K_F9 else 0
 						global_tui_state["active_menu_item_idx"] = 0
 					elif mm_mode == "MENU":
 						m_idx, i_idx = global_tui_state["active_menu_header_idx"], global_tui_state["active_menu_item_idx"]
@@ -1333,6 +1344,23 @@ class PygameVisualEngine:
 								global_tui_state["menu_mode"] = "PANELS"
 								pg_make_subdir_wizard("left" if m_idx == 0 else "right")
 								continue
+							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Disk image copy" in items[i_idx]:
+								src_side = "left" if m_idx == 0 else "right"
+								global_tui_state["menu_mode"] = "PANELS"
+								dc_show, dc_ok, _, dc_warn = DiskCopyEngine.get_disk_copy_menu_state(global_tui_state, src_side)
+								if not dc_ok:
+									global_tui_state["command_buffer"] = "ALERT: Target side disk image is Read-Only."
+									continue
+								if dc_warn and not pg_confirm_delete("Warning copying from .G64 to .D64 may result in missing format data inside the .D64 or a non-working .D64. Still proceed?"):
+									global_tui_state["command_buffer"] = "Disk image copy cancelled."
+									continue
+								_, msg = DiskCopyEngine.execute_disk_copy(
+									global_tui_state, src_side,
+									progress_cb=lambda m: pg_show_copy_progress(1, 1, m)
+								)
+								global_tui_state["command_buffer"] = msg
+								continue
+
 							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and any(k in items[i_idx] for k in ("Create New Partition", "Delete Partition", "Partition Cleanup")):
 								sel_txt = items[i_idx]
 								target_side = "left" if m_idx == 0 else "right"

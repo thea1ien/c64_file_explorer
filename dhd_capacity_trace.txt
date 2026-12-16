@@ -1,13 +1,13 @@
 === CMD DHD DRIVE PLATTER CAPACITY AUDIT PASS ===
-Raw len(self.payload) Size : 87770624 Bytes
-Fallback File Blocks Count  : 171427 Blocks
+Raw len(self.payload) Size : 991232 Bytes
+Fallback File Blocks Count  : 1936 Blocks
 
 --- Zone 2 Platter Size Registers Extracted ---
-Raw MSB Byte	(Offset 0x138): 128 (0x80)
-Raw Middle Byte (Offset 0x170): 0 (0x00)
+Raw MSB Byte	(Offset 0x138): 0 (0x00)
+Raw Middle Byte (Offset 0x170): 8 (0x08)
 Raw LSB Byte	(Offset 0x1A8): 0 (0x00)
-Calculated 24-Bit Max Blocks: 8388608
+Calculated 24-Bit Max Blocks: 2048
 
 --- Accumulator Results ---
-Total Allocated Blocks Sum  : 175889
-Raw Theoretical Difference  : 8212719
+Total Allocated Blocks Sum  : 1680
+Raw Theoretical Difference  : 368

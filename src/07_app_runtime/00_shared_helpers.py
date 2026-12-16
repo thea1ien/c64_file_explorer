@@ -60,19 +60,24 @@ def tui_show_copy_progress(stdscr, cur_num, total_num, filename):
 	stdscr.refresh()
 
 def tui_confirm_delete(stdscr, prompt_text):
+	import textwrap
 	max_y, max_x = stdscr.getmaxyx()
-	box_w = min(max_x - 4, max(54, len(prompt_text) + 6))
-	box_h = 7
+	wrap_w = min(max_x - 8, 68)
+	lines = textwrap.wrap(str(prompt_text), width=max(30, wrap_w)) or [""]
+	box_w = min(max_x - 4, max(54, max(len(l) for l in lines) + 6))
+	box_h = 6 + len(lines)
 	sx = max(0, (max_x - box_w) // 2)
 	sy = max(0, (max_y - box_h) // 2)
+	title = "WARNING / CONFIRM" if str(prompt_text).lower().startswith("warning") else "CONFIRM DELETE"
 	stdscr.attron(curses.color_pair(4))
 	for r in range(box_h):
 		stdscr.addstr(sy + r, sx, "│" + " " * (box_w - 2) + "│")
 	stdscr.addstr(sy, sx, "┌" + "─" * (box_w - 2) + "┐")
 	stdscr.addstr(sy + box_h - 1, sx, "└" + "─" * (box_w - 2) + "┘")
-	stdscr.addstr(sy + 1, sx + 2, "CONFIRM DELETE", curses.A_BOLD)
-	stdscr.addstr(sy + 3, sx + 2, str(prompt_text)[:box_w - 4])
-	stdscr.addstr(sy + 5, sx + 2, " [Y] Yes	  [N / ESC] No ", curses.A_REVERSE)
+	stdscr.addstr(sy + 1, sx + 2, title, curses.A_BOLD)
+	for idx_l, l_txt in enumerate(lines):
+		stdscr.addstr(sy + 3 + idx_l, sx + 2, l_txt[:box_w - 4])
+	stdscr.addstr(sy + 4 + len(lines), sx + 2, " [Y] Yes	  [N / ESC] No ", curses.A_REVERSE)
 	stdscr.attroff(curses.color_pair(4))
 	stdscr.refresh()
 	while True:
@@ -1197,7 +1202,7 @@ def main_orchestration_loop(stdscr):
 						m_hdr = app_state.get("active_menu_header_idx", 0)
 						menu_cols = {0: 2, 1: 10, 2: 18, 3: 29, 4: 40}
 						sx = menu_cols.get(m_hdr, 2)
-						if sx <= mx <= sx + 28 and 2 <= my <= 10:
+						if sx <= mx <= sx + 54 and 2 <= my <= 12:
 							app_state["active_menu_item_idx"] = my - 2
 							key_stroke = 10	 # Trigger Enter on the clicked dropdown item
 						else:
@@ -1207,8 +1212,10 @@ def main_orchestration_loop(stdscr):
 					# 3. Bottom Hotkey Bar Clicks (Row max_r - 1)
 					elif my == max_r - 1:
 						slot = mx // 9
-						if slot in (1, 8):		# 2 Menu / 9 PullDn
-							key_stroke = ord('m')
+						if slot == 1: # 2 Left
+							key_stroke = curses.KEY_F0 + 2
+						elif slot == 8: # 9 Right
+							key_stroke = curses.KEY_F0 + 9
 						elif slot == 2:			# 3 View
 							app_state["menu_mode"] = "MENU"
 							app_state["active_menu_header_idx"] = 1
@@ -1719,6 +1726,9 @@ def main_orchestration_loop(stdscr):
 					items.append(" Make Subdir ")
 				if CMDPartitionManager.is_cmd_pt_view(live_panel_state):
 					items.extend([" Create New Partition ", " Delete Partition ", " Partition Cleanup "])
+				dc_show, _, dc_lbl, _ = DiskCopyEngine.get_disk_copy_menu_state(app_state, "left" if m_idx == 0 else "right")
+				if dc_show:
+					items.append(dc_lbl)
 
 
 			elif m_idx == 1:
@@ -1802,6 +1812,23 @@ def main_orchestration_loop(stdscr):
 						res = tui_make_subdir_wizard(stdscr, app_state, target_side)
 						if res != "LAUNCH_D81_WIZARD":
 							continue					   
+					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Disk image copy" in items[i_idx]:
+						src_side = "left" if m_idx == 0 else "right"
+						app_state["menu_mode"] = "PANELS"
+						dc_show, dc_ok, _, dc_warn = DiskCopyEngine.get_disk_copy_menu_state(app_state, src_side)
+						if not dc_ok:
+							app_state["command_buffer"] = "ALERT: Target side disk image is Read-Only."
+							continue
+						if dc_warn and not tui_confirm_delete(stdscr, "Warning copying from .G64 to .D64 may result in missing format data inside the .D64 or a non-working .D64. Still proceed?"):
+							app_state["command_buffer"] = "Disk image copy cancelled."
+							continue
+						_, msg = DiskCopyEngine.execute_disk_copy(
+							app_state, src_side,
+							progress_cb=lambda m: tui_show_copy_progress(stdscr, 1, 1, m)
+						)
+						app_state["command_buffer"] = msg
+						continue
+
 					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items):
 						sel_txt = items[i_idx]
 						target_side = "left" if m_idx == 0 else "right"
@@ -2193,14 +2220,12 @@ def main_orchestration_loop(stdscr):
 				lambda msg: tui_show_copy_progress(stdscr, 1, 1, msg)
 			)
 			continue
-		elif key_stroke == ord('m') or key_stroke == ord('M') or key_stroke == (curses.KEY_F0 + 2) or key_stroke == (curses.KEY_F0 + 9):
-			# If we are already running in standard TUI mode, open the native Curses action dropdown overlays!
+		elif key_stroke in (ord('m'), ord('M'), curses.KEY_F0 + 2, curses.KEY_F0 + 9):
 			if app_state["visual_mode"] == "STANDARD":
 				app_state["menu_mode"] = "MENU"
-				app_state["active_menu_header_idx"] = 0
+				app_state["active_menu_header_idx"] = 4 if key_stroke == (curses.KEY_F0 + 9) else 0
 				app_state["active_menu_item_idx"] = 0
 			else:
-				# Fallback: flag an instant video track handoff if PETSCII mode is active
 				app_state["visual_mode"] = "PETSCII"
 		elif key_stroke == (curses.KEY_F0 + 5):
 			FileCopyEngine.execute_copy(

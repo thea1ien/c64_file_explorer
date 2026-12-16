@@ -1061,11 +1061,21 @@ class SharedVFSController:
 					panel["disk_label_msg"] = None
 			else:
 				# Native workstation local host upward trajectory
-				parent_path = os.path.dirname(os.path.abspath(panel["current_path"]))
-				panel["current_path"] = parent_path
-				panel["file_list"] = HostSystemScanner.scan_directory(parent_path)
-				panel["free_space_msg"] = TUIController.get_host_free_space_string(parent_path)
-				
+				cur_host = panel.get("current_path", os.getcwd())
+				if cur_host == "DRIVES://":
+					return True
+				abs_cur = os.path.abspath(cur_host)
+				parent_path = os.path.dirname(abs_cur)
+				if os.name == "nt" and parent_path == abs_cur:
+					panel["current_path"] = "DRIVES://"
+					panel["file_list"] = HostSystemScanner.list_windows_drives()
+					panel["free_space_msg"] = "WINDOWS LOGICAL DRIVES"
+				else:
+					panel["current_path"] = parent_path
+					panel["backed_host_path"] = parent_path
+					panel["file_list"] = HostSystemScanner.scan_directory(parent_path)
+					panel["free_space_msg"] = TUIController.get_host_free_space_string(parent_path)
+
 			panel["highlight_index"] = 0
 			panel["top_visible_row"] = 0
 			return True
@@ -1075,17 +1085,17 @@ class SharedVFSController:
 			if panel.get("is_in_container"):
 				vfs_obj = panel["vfs_handler"]
 				v_meta = sel_item["vfs_meta"]
-				
+
 				# FIXED: Catch baseline ROOT paths natively and clear them out before diving forward
 				inner_h = getattr(vfs_obj, "dnp_h", vfs_obj)
 				if inner_h.current_path == "ROOT":
 					inner_h.current_path = ""
-					
+
 				if vfs_obj.navigate_forward(v_meta["track"], v_meta["sector"], sel_item["name"]):
 					# FIXED: If the path variable accidentally retains a leading slash or ROOT marker, normalize it cleanly
 					sanitized_path = inner_h.current_path.replace("ROOT\\", "").replace("ROOT", "")
 					inner_h.current_path = sanitized_path
-					
+
 					# FIXED: Enforces clear single-backslash separators and strips out rogue duplicate empty nodes completely
 					base_vfs = panel.get("active_partition_prefix") or f"VFS://{panel['archive_root']}"
 					if inner_h.current_path == "" or inner_h.current_path == "\\":
@@ -1093,20 +1103,25 @@ class SharedVFSController:
 					else:
 						clean_sub_path = inner_h.current_path.lstrip("\\")
 						panel["current_path"] = f"{base_vfs}\\{clean_sub_path}"
-						
+
 					panel["file_list"] = TUIController.mine_dnp_entries(inner_h, inner_h.current_track, inner_h.current_sector)
 					SharedVFSController._sync_dnp_header_label(panel, app_state, inner_h)
 			else:
-				# Native workstation folder dive forward 
-				target_folder_path = os.path.join(panel["current_path"], sel_item["name"])
+				# Native workstation folder or Windows drive dive forward
+				if panel.get("current_path") == "DRIVES://":
+					target_folder_path = sel_item["name"]
+				else:
+					target_folder_path = os.path.join(panel["current_path"], sel_item["name"])
 				panel["current_path"] = target_folder_path
+				panel["backed_host_path"] = target_folder_path
 				panel["file_list"] = HostSystemScanner.scan_directory(target_folder_path)
 				panel["free_space_msg"] = TUIController.get_host_free_space_string(target_folder_path)
-				
+
 			panel["highlight_index"] = 0
 			panel["top_visible_row"] = 0
 			return True
-			
+
+
 		# --- ROUTINE 2B: STANDARD DISKPACKED ZIPCODE (1!..5!) MOUNT BROKER ---
 		elif ZipCodeEngine.try_mount_zipcode_from_panel(app_state, side_key, progress_cb=progress_fn):
 			return True
@@ -1988,7 +2003,7 @@ class BAMManager:
 
 class ConfigurationManager:
 	"""Handles robust JSON configuration file operations with version matrix matching."""
-	VERSION = "2.0.0"  # Nested disk image mounting, file copying, and delete option
+	VERSION = "2.0.0" # Nested disk image mounting, file copying, and delete option
 	FILE_NAME = "c64_file_explorer_config.json"
 	DEFAULT_CONFIG = {
 		"version": VERSION,
@@ -1997,15 +2012,40 @@ class ConfigurationManager:
 		"default_cbm_filetype": "PRG",
 		"override_cmd_hd_max_size": False,
 		"disable_file_delete_warning": False,
-		"custom_cmd_hd_size_str": "8G"		 # FIXED: Changed from blocks integer to clean humand-readable string token!
+		"custom_cmd_hd_size_str": "8G" # FIXED: Changed from blocks integer to clean humand-readable string token!
 	}
 
 	@staticmethod
+	def get_config_file_path():
+		"""Resolves config path: uses local script-folder config if unfrozen and already present, otherwise OS user config dir."""
+		if not getattr(sys, "frozen", False):
+			script_dir = os.path.dirname(os.path.abspath(sys.argv[0])) if sys.argv and sys.argv[0] else os.getcwd()
+			local_cfg = os.path.join(script_dir, ConfigurationManager.FILE_NAME)
+			if os.path.exists(local_cfg):
+				return local_cfg
+
+		if sys.platform.startswith("win"):
+			base_dir = os.environ.get("APPDATA") or os.path.expanduser("~")
+			cfg_dir = os.path.join(base_dir, "C64FileExplorer")
+		elif sys.platform == "darwin":
+			cfg_dir = os.path.join(os.path.expanduser("~"), "Library", "Application Support", "C64FileExplorer")
+		else:
+			base_dir = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+			cfg_dir = os.path.join(base_dir, "c64_file_explorer")
+
+		try:
+			os.makedirs(cfg_dir, exist_ok=True)
+		except Exception:
+			return ConfigurationManager.FILE_NAME
+		return os.path.join(cfg_dir, ConfigurationManager.FILE_NAME)
+
+	@staticmethod
 	def load_application_settings():
-		if not os.path.exists(ConfigurationManager.FILE_NAME):
+		cfg_path = ConfigurationManager.get_config_file_path()
+		if not os.path.exists(cfg_path):
 			return dict(ConfigurationManager.DEFAULT_CONFIG)
 		try:
-			with open(ConfigurationManager.FILE_NAME, "r") as file_stream:
+			with open(cfg_path, "r") as file_stream:
 				loaded_data = json.load(file_stream)
 			file_version = loaded_data.get("version", "0.0.0")
 			if ConfigurationManager.is_version_newer(file_version, ConfigurationManager.VERSION):
@@ -2022,8 +2062,9 @@ class ConfigurationManager:
 	@staticmethod
 	def save_application_settings(config_dict):
 		try:
+			cfg_path = ConfigurationManager.get_config_file_path()
 			config_dict["version"] = ConfigurationManager.VERSION
-			with open(ConfigurationManager.FILE_NAME, "w") as file_stream:
+			with open(cfg_path, "w") as file_stream:
 				json.dump(config_dict, file_stream, indent=4)
 			return True
 		except Exception:
@@ -2040,6 +2081,9 @@ class ConfigurationManager:
 
 	@staticmethod
 	def trigger_program_reboot():
+		if getattr(sys, "frozen", False):
+			subprocess.Popen([sys.executable] + sys.argv[1:])
+			sys.exit(0)
 		current_config = ConfigurationManager.load_application_settings()
 		target_visual_mode = current_config.get("visual_mode", "STANDARD")
 		executable_path = sys.executable.lower().replace("python.exe", "pythonw.exe") if sys.platform.startswith("win") else sys.executable
@@ -2052,8 +2096,6 @@ class ConfigurationManager:
 					executable_path = executable_path.lower().replace("pythonw.exe", "python.exe")
 		subprocess.Popen([executable_path] + sys.argv)
 		sys.exit(0)
-
-
 
 # ----------------------------------------------------------------------------
 # MODULE: src/01_core/04_hostfileblockstream.py
@@ -2093,13 +2135,58 @@ class HostSystemScanner:
 			return f"{byte_count / (1024 * 1024):.1f}M"
 
 	@staticmethod
+	def list_windows_drives():
+		"""Returns virtual directory entries for all logical drives on Windows."""
+		entries = []
+		if os.name != "nt":
+			return entries
+		try:
+			import ctypes
+			bitmask = ctypes.windll.kernel32.GetLogicalDrives()
+			drive_types = {
+				2: "REMOVABLE",
+				3: "FIXED",
+				4: "NETWORK",
+				5: "CD-ROM",
+				6: "RAMDISK",
+			}
+			for i in range(26):
+				if bitmask & (1 << i):
+					letter = chr(ord("A") + i)
+					root_path = f"{letter}:\\"
+					dtype = ctypes.windll.kernel32.GetDriveTypeW(root_path)
+					type_lbl = drive_types.get(dtype, "DRIVE")
+					entries.append({
+						"name": root_path,
+						"is_directory": True,
+						"is_virtual_container": False,
+						"size_display": type_lbl,
+						"modify_time_str": " -- -- -- "
+					})
+		except Exception:
+			for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+				root_path = f"{letter}:\\"
+				if os.path.exists(root_path):
+					entries.append({
+						"name": root_path,
+						"is_directory": True,
+						"is_virtual_container": False,
+						"size_display": "DRIVE",
+						"modify_time_str": " -- -- -- "
+					})
+		return entries
+
+	@staticmethod
 	def scan_directory(target_path):
+		if target_path == "DRIVES://":
+			return HostSystemScanner.list_windows_drives()
 		raw_list = []
 		if not os.path.exists(target_path) or not os.path.isdir(target_path):
 			target_path = os.getcwd()
 		try:
-			parent_dir = os.path.dirname(os.path.abspath(target_path))
-			if parent_dir != os.path.abspath(target_path):
+			abs_target = os.path.abspath(target_path)
+			parent_dir = os.path.dirname(abs_target)
+			if parent_dir != abs_target or (os.name == "nt" and len(abs_target) <= 3 and abs_target.endswith(":\\")):
 				raw_list.append({
 					"name": "..",
 					"is_directory": True,
@@ -2125,13 +2212,11 @@ class HostSystemScanner:
 					})
 				except (PermissionError, FileNotFoundError):
 					continue
-		except Exception as err:
+		except Exception:
 			pass
-
 		directories_sorted = sorted([x for x in raw_list if x["name"] != ".." and x["is_directory"]], key=lambda k: k["name"].lower())
 		files_sorted = sorted([x for x in raw_list if not x["is_directory"]], key=lambda k: k["name"].lower())
 		return [x for x in raw_list if x["name"] == ".."] + directories_sorted + files_sorted
-
 
 
 # ----------------------------------------------------------------------------
@@ -8825,6 +8910,8 @@ class DNPNativeHandler(BaseContainerHandler):
 
 def verify_and_bootstrap_dependencies():
 	"""Natively inspects the workstation environment for mandatory external drivers."""
+	if getattr(sys, "frozen", False):
+		return
 	for module_name, pip_package_name in MANDATORY_LIBS.items():
 		if pip_package_name is None:
 			continue

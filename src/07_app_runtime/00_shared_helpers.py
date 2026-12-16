@@ -1,5 +1,7 @@
 def verify_and_bootstrap_dependencies():
 	"""Natively inspects the workstation environment for mandatory external drivers."""
+	if getattr(sys, "frozen", False):
+		return
 	for module_name, pip_package_name in MANDATORY_LIBS.items():
 		if pip_package_name is None:
 			continue

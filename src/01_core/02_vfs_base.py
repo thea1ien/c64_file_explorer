@@ -213,11 +213,21 @@ class SharedVFSController:
 					panel["disk_label_msg"] = None
 			else:
 				# Native workstation local host upward trajectory
-				parent_path = os.path.dirname(os.path.abspath(panel["current_path"]))
-				panel["current_path"] = parent_path
-				panel["file_list"] = HostSystemScanner.scan_directory(parent_path)
-				panel["free_space_msg"] = TUIController.get_host_free_space_string(parent_path)
-				
+				cur_host = panel.get("current_path", os.getcwd())
+				if cur_host == "DRIVES://":
+					return True
+				abs_cur = os.path.abspath(cur_host)
+				parent_path = os.path.dirname(abs_cur)
+				if os.name == "nt" and parent_path == abs_cur:
+					panel["current_path"] = "DRIVES://"
+					panel["file_list"] = HostSystemScanner.list_windows_drives()
+					panel["free_space_msg"] = "WINDOWS LOGICAL DRIVES"
+				else:
+					panel["current_path"] = parent_path
+					panel["backed_host_path"] = parent_path
+					panel["file_list"] = HostSystemScanner.scan_directory(parent_path)
+					panel["free_space_msg"] = TUIController.get_host_free_space_string(parent_path)
+
 			panel["highlight_index"] = 0
 			panel["top_visible_row"] = 0
 			return True
@@ -227,17 +237,17 @@ class SharedVFSController:
 			if panel.get("is_in_container"):
 				vfs_obj = panel["vfs_handler"]
 				v_meta = sel_item["vfs_meta"]
-				
+
 				# FIXED: Catch baseline ROOT paths natively and clear them out before diving forward
 				inner_h = getattr(vfs_obj, "dnp_h", vfs_obj)
 				if inner_h.current_path == "ROOT":
 					inner_h.current_path = ""
-					
+
 				if vfs_obj.navigate_forward(v_meta["track"], v_meta["sector"], sel_item["name"]):
 					# FIXED: If the path variable accidentally retains a leading slash or ROOT marker, normalize it cleanly
 					sanitized_path = inner_h.current_path.replace("ROOT\\", "").replace("ROOT", "")
 					inner_h.current_path = sanitized_path
-					
+
 					# FIXED: Enforces clear single-backslash separators and strips out rogue duplicate empty nodes completely
 					base_vfs = panel.get("active_partition_prefix") or f"VFS://{panel['archive_root']}"
 					if inner_h.current_path == "" or inner_h.current_path == "\\":
@@ -245,20 +255,25 @@ class SharedVFSController:
 					else:
 						clean_sub_path = inner_h.current_path.lstrip("\\")
 						panel["current_path"] = f"{base_vfs}\\{clean_sub_path}"
-						
+
 					panel["file_list"] = TUIController.mine_dnp_entries(inner_h, inner_h.current_track, inner_h.current_sector)
 					SharedVFSController._sync_dnp_header_label(panel, app_state, inner_h)
 			else:
-				# Native workstation folder dive forward 
-				target_folder_path = os.path.join(panel["current_path"], sel_item["name"])
+				# Native workstation folder or Windows drive dive forward
+				if panel.get("current_path") == "DRIVES://":
+					target_folder_path = sel_item["name"]
+				else:
+					target_folder_path = os.path.join(panel["current_path"], sel_item["name"])
 				panel["current_path"] = target_folder_path
+				panel["backed_host_path"] = target_folder_path
 				panel["file_list"] = HostSystemScanner.scan_directory(target_folder_path)
 				panel["free_space_msg"] = TUIController.get_host_free_space_string(target_folder_path)
-				
+
 			panel["highlight_index"] = 0
 			panel["top_visible_row"] = 0
 			return True
-			
+
+
 		# --- ROUTINE 2B: STANDARD DISKPACKED ZIPCODE (1!..5!) MOUNT BROKER ---
 		elif ZipCodeEngine.try_mount_zipcode_from_panel(app_state, side_key, progress_cb=progress_fn):
 			return True

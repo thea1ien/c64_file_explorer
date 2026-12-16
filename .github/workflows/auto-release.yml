@@ -81,12 +81,8 @@ jobs:
             target_name: linux-x64
             ext: ""
             extra_pip: ""
-          - os: macos-14
+          - os: macos-latest
             target_name: macos-arm64
-            ext: ""
-            extra_pip: ""
-          - os: macos-15-intel
-            target_name: macos-x86_64
             ext: ""
             extra_pip: ""
 
@@ -107,15 +103,7 @@ jobs:
           pip install pyinstaller pygame ${{ matrix.extra_pip }}
 
       - name: Build standalone executable with PyInstaller
-        run: |
-          pyinstaller --onefile --console --clean \
-            --name "c64_file_explorer-${{ matrix.target_name }}" \
-            --collect-all pygame \
-            --hidden-import curses \
-            --hidden-import ctypes \
-            --hidden-import zlib \
-            --hidden-import base64 \
-            c64_file_explorer.py
+        run: pyinstaller --onefile --console --clean --name "c64_file_explorer-${{ matrix.target_name }}" --collect-all pygame --hidden-import curses --hidden-import ctypes --hidden-import zlib --hidden-import base64 c64_file_explorer.py
 
       - name: Make Unix binary executable
         if: runner.os != 'Windows'
@@ -127,10 +115,40 @@ jobs:
           name: exe-${{ matrix.target_name }}
           path: dist/c64_file_explorer-${{ matrix.target_name }}${{ matrix.ext }}
 
+  build-macos-intel-self-hosted:
+    name: Build (macos-x86_64 Unraid VM)
+    needs: prepare-release
+    if: needs.prepare-release.outputs.should_release == 'true'
+    runs-on: [self-hosted, macOS, X64]
+    continue-on-error: true
+    timeout-minutes: 15
+    steps:
+      - name: Download freshly built c64_file_explorer.py
+        uses: actions/download-artifact@v4
+        with:
+          name: single-file-script
+
+      - name: Install PyInstaller & dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install pyinstaller pygame
+
+      - name: Build Intel macOS executable with PyInstaller
+        run: pyinstaller --onefile --console --clean --name "c64_file_explorer-macos-x86_64" --collect-all pygame --hidden-import curses --hidden-import ctypes --hidden-import zlib --hidden-import base64 c64_file_explorer.py
+
+      - name: Make binary executable
+        run: chmod +x "dist/c64_file_explorer-macos-x86_64"
+
+      - name: Upload Intel macOS executable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: exe-macos-x86_64
+          path: dist/c64_file_explorer-macos-x86_64
+
   publish-release:
     name: Create Git Tag and GitHub Release
-    needs: [prepare-release, build-executables]
-    if: needs.prepare-release.outputs.should_release == 'true' && github.event_name != 'workflow_dispatch'
+    needs: [prepare-release, build-executables, build-macos-intel-self-hosted]
+    if: always() && needs.prepare-release.outputs.should_release == 'true' && needs.build-executables.result == 'success' && github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - name: Download all release files
@@ -146,4 +164,3 @@ jobs:
           name: "C64 File Explorer ${{ needs.prepare-release.outputs.tag }}"
           generate_release_notes: true
           files: release-files/*
-

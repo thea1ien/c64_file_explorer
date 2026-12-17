@@ -1,6 +1,6 @@
 class ConfigurationManager:
 	"""Handles robust JSON configuration file operations with version matrix matching."""
-	VERSION = "2.0.1" # Fixed .lnx, .g64. Added Zip-code 4 and 6pack, plus copy disk image. Pyinstaller setup
+	VERSION = "2.0.2" # Fixed .DNP/Native Partition BAM bug, and missing Create SubDir menu option
 	FILE_NAME = "c64_file_explorer_config.json"
 	DEFAULT_CONFIG = {
 		"version": VERSION,

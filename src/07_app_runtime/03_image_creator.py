@@ -268,7 +268,9 @@ class ImageCreatorEngine:
 
 		for t in range(1, tracks + 1):
 			bam_sec = 2 + ((t - 1) // 8)
-			trk_off = (bam_sec * 256) + (((t - 1) % 8) * 32)
+			trk_off = (bam_sec * 256) + 0x20 + (((t - 1) % 8) * 32)
+			if trk_off + 32 > len(buf):
+				break
 			if t == 1:
 				buf[trk_off : trk_off + 8] = b"\x00" * 8
 				buf[trk_off + 8 : trk_off + 32] = b"\xFF" * 24

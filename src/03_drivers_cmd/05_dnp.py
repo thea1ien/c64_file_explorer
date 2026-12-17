@@ -50,7 +50,7 @@ class DNPFileSystemPlugin(BaseVFSHandler):
 		
 		# 4. Find the exact byte and bit position for the target sector [1.1]
 		byte_in_track = sector // 8
-		bit_in_byte = sector % 8
+		bit_in_byte = 7 - (sector % 8)
 		
 		final_payload_offset = linear_sector_idx + track_in_sector_offset + byte_in_track
 		
@@ -393,7 +393,7 @@ class DNPNativeHandler(BaseContainerHandler):
 							continue
 							
 						# Inverts logic evaluation rule mapping because 1=FREE on CMD Native Partitions
-						is_free_block = ((bit_byte & (1 << bit_idx)) != 0)
+						is_free_block = ((bit_byte & (1 << (7 - bit_idx))) != 0)
 						self.bit_matrix[track_idx][sector_idx] = is_free_block
 						
 						# Increment our counter tally only if the cluster registers as truly free

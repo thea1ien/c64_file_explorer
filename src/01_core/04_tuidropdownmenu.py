@@ -76,12 +76,12 @@ class TUIDropDownMenu:
 					menu_items.append(" Create 1581 Partition ")
 			else:
 					menu_items = [" Rescan Directory "]
-					if ImageCreatorEngine.is_panel_writable(true_panel):
-						menu_items.append(" Create Image ")
-					if SubdirCreatorEngine.get_panel_mkdir_mode(true_panel) is not None:
-						menu_items.append(" Make Subdir ")
-					if CMDPartitionManager.is_cmd_pt_view(true_panel):
-						menu_items.extend([" Create New Partition ", " Delete Partition ", " Partition Cleanup "])
+			if ImageCreatorEngine.is_panel_writable(true_panel):
+				menu_items.append(" Create Image ")
+			if CMDPartitionManager.is_cmd_pt_view(true_panel):
+				menu_items.extend([" Create New Partition ", " Delete Partition ", " Partition Cleanup "])
+			if SubdirCreatorEngine.get_panel_mkdir_mode(true_panel) is not None:
+				menu_items.append(" Make Subdir ")
 			dc_show, _, dc_lbl, _ = DiskCopyEngine.get_disk_copy_menu_state(global_tui_state, "left" if menu_idx == 0 else "right")
 			if dc_show:
 					menu_items.append(dc_lbl)

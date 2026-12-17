@@ -60,7 +60,7 @@ class SubdirCreatorEngine:
 				if (trk, sec) in exclude_set:
 					continue
 				byte_idx = sec // 8
-				bit_idx = sec % 8
+				bit_idx = 7 - (sec % 8)
 				if bam_buf[trk_off + byte_idx] & (1 << bit_idx):
 					bam_buf[trk_off + byte_idx] &= ~(1 << bit_idx)
 					dnp_core.write_virtual_sector(1, dnp_sec, bytes(bam_buf))

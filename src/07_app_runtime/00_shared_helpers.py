@@ -1724,10 +1724,10 @@ def main_orchestration_loop(stdscr):
 					items = [" Rescan Directory "]
 				if ImageCreatorEngine.is_panel_writable(live_panel_state):
 					items.append(" Create Image ")
-				if SubdirCreatorEngine.get_panel_mkdir_mode(live_panel_state) is not None:
-					items.append(" Make Subdir ")
 				if CMDPartitionManager.is_cmd_pt_view(live_panel_state):
 					items.extend([" Create New Partition ", " Delete Partition ", " Partition Cleanup "])
+				if SubdirCreatorEngine.get_panel_mkdir_mode(live_panel_state) is not None:
+					items.append(" Make Subdir ")
 				dc_show, _, dc_lbl, _ = DiskCopyEngine.get_disk_copy_menu_state(app_state, "left" if m_idx == 0 else "right")
 				if dc_show:
 					items.append(dc_lbl)

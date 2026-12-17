@@ -1,5 +1,6 @@
 C64_File_Explorer - A Python program to perform various functions on C64 disk images and files! (v2.0.0)
-
+Users may now download and run a standalone executable instead of installing Python.
+Check out the releases page on the right side of the main repo page.
 
 NOTE: This program is still in BETA. While some features do work, others do not work at all or may work incorrectly. Before testing this on any image files, please make sure you have a backup just in case!!
 If you are simply wanting to run the program, you only need the main file c64_file_explorer.py. Otherwise it's broken up by the individual source

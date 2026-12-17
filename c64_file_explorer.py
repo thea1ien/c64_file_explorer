@@ -1932,71 +1932,6 @@ class BAMManager:
 					
 		return total
 
-	def flush_bam_changes_to_media(self):
-		"""Compiles the in-memory working bit grid maps back into accurate hardware hex 
-		byte data payloads and instructs driver to write changes permanently to disk images [1.1].
-		"""
-		if not self.params or not self.driver:
-			return False
-			
-		fmt = self.params["format_type"]
-		
-		# Step 1: Re-encode track allocations row-by-row based on configuration models
-		for t in range(1, self.params["max_tracks"] + 1):
-			cfg = self.params["track_configs"].get(t)
-			if not cfg:
-				continue
-				
-			sec_idx, start_byte, total_bytes, has_counter = cfg
-			buf = self.sector_buffers[sec_idx]
-			max_s = self.params["sector_map"].get(t, 21)
-			
-			# 1. Clear out the old bit fields to prepare for re-packing
-			mask_start = start_byte + 1 if has_counter else start_byte
-			mask_len = total_bytes - 1 if has_counter else total_bytes
-			for offset in range(mask_len):
-				buf[mask_start + offset] = 0x00
-				
-			# 2. Pack the ones and zeros back down into raw byte values [1.1]
-			track_free_count = 0
-			for s in range(max_s):
-				is_free = self.grid[t][s]
-				if is_free:
-					track_free_count += 1
-					byte_offset = mask_start + (s // 8)
-					bit_pos = s % 8
-					buf[byte_offset] |= (1 << bit_pos)
-					
-			# 3. If the profile uses a 1-byte counter overhead, encode it now [1.1]
-			if has_counter:
-				buf[start_byte] = track_free_count
-
-		# Step 2: Handle the unique 1571 Side 1 Pre-Computed cache totals update check [1.1]
-		if fmt == "D71" and "side1_summary_offset" in self.params:
-			summary_start = self.params["side1_summary_offset"]
-			buf_s0 = self.sector_buffers[0] # Side 0 BAM sector
-			
-			for t_side1 in range(36, 71):
-				# Sum up the live bits for Side 1 tracks natively inside the manager loop
-				s1_track_free = sum(1 for s in range(self.params["sector_map"][t_side1]) if self.grid[t_side1][s])
-				
-				# Write the counter value directly into offsets 221-255 of Sector 0 [1.1]
-				cache_byte_idx = summary_start + (t_side1 - 36)
-				buf_s0[cache_byte_idx] = s1_track_free
-
-		# Step 3: Command the driver plugin to flush the modified raw byte arrays back to disk sectors [1.1]
-		for idx, (t, s) in enumerate(self.params["source_sectors"]):
-			self.driver.write_virtual_sector(t, s, bytes(self.sector_buffers[idx]))
-			
-		# Synchronize layout states: Copy working grid items straight to the historical cache mirror
-		for t in range(1, self.params["max_tracks"] + 1):
-			for s in range(self.params["sector_map"].get(t, 0)):
-				self.historical_copy[t][s] = self.grid[t][s]
-				
-		return True
-
-
-
 # ----------------------------------------------------------------------------
 # MODULE: src/01_core/04_configurationmanager.py
 # ----------------------------------------------------------------------------
@@ -4094,12 +4029,12 @@ class TUIDropDownMenu:
 					menu_items.append(" Create 1581 Partition ")
 			else:
 					menu_items = [" Rescan Directory "]
-					if ImageCreatorEngine.is_panel_writable(true_panel):
-						menu_items.append(" Create Image ")
-					if SubdirCreatorEngine.get_panel_mkdir_mode(true_panel) is not None:
-						menu_items.append(" Make Subdir ")
-					if CMDPartitionManager.is_cmd_pt_view(true_panel):
-						menu_items.extend([" Create New Partition ", " Delete Partition ", " Partition Cleanup "])
+			if ImageCreatorEngine.is_panel_writable(true_panel):
+				menu_items.append(" Create Image ")
+			if CMDPartitionManager.is_cmd_pt_view(true_panel):
+				menu_items.extend([" Create New Partition ", " Delete Partition ", " Partition Cleanup "])
+			if SubdirCreatorEngine.get_panel_mkdir_mode(true_panel) is not None:
+				menu_items.append(" Make Subdir ")
 			dc_show, _, dc_lbl, _ = DiskCopyEngine.get_disk_copy_menu_state(global_tui_state, "left" if menu_idx == 0 else "right")
 			if dc_show:
 					menu_items.append(dc_lbl)
@@ -8335,7 +8270,7 @@ class DNPFileSystemPlugin(BaseVFSHandler):
 		
 		# 4. Find the exact byte and bit position for the target sector [1.1]
 		byte_in_track = sector // 8
-		bit_in_byte = sector % 8
+		bit_in_byte = 7 - (sector % 8)
 		
 		final_payload_offset = linear_sector_idx + track_in_sector_offset + byte_in_track
 		
@@ -8678,7 +8613,7 @@ class DNPNativeHandler(BaseContainerHandler):
 							continue
 							
 						# Inverts logic evaluation rule mapping because 1=FREE on CMD Native Partitions
-						is_free_block = ((bit_byte & (1 << bit_idx)) != 0)
+						is_free_block = ((bit_byte & (1 << (7 - bit_idx))) != 0)
 						self.bit_matrix[track_idx][sector_idx] = is_free_block
 						
 						# Increment our counter tally only if the cluster registers as truly free
@@ -10634,10 +10569,10 @@ def main_orchestration_loop(stdscr):
 					items = [" Rescan Directory "]
 				if ImageCreatorEngine.is_panel_writable(live_panel_state):
 					items.append(" Create Image ")
-				if SubdirCreatorEngine.get_panel_mkdir_mode(live_panel_state) is not None:
-					items.append(" Make Subdir ")
 				if CMDPartitionManager.is_cmd_pt_view(live_panel_state):
 					items.extend([" Create New Partition ", " Delete Partition ", " Partition Cleanup "])
+				if SubdirCreatorEngine.get_panel_mkdir_mode(live_panel_state) is not None:
+					items.append(" Make Subdir ")
 				dc_show, _, dc_lbl, _ = DiskCopyEngine.get_disk_copy_menu_state(app_state, "left" if m_idx == 0 else "right")
 				if dc_show:
 					items.append(dc_lbl)
@@ -11826,7 +11761,9 @@ class ImageCreatorEngine:
 
 		for t in range(1, tracks + 1):
 			bam_sec = 2 + ((t - 1) // 8)
-			trk_off = (bam_sec * 256) + (((t - 1) % 8) * 32)
+			trk_off = (bam_sec * 256) + 0x20 + (((t - 1) % 8) * 32)
+			if trk_off + 32 > len(buf):
+				break
 			if t == 1:
 				buf[trk_off : trk_off + 8] = b"\x00" * 8
 				buf[trk_off + 8 : trk_off + 32] = b"\xFF" * 24
@@ -12428,7 +12365,7 @@ class SubdirCreatorEngine:
 				if (trk, sec) in exclude_set:
 					continue
 				byte_idx = sec // 8
-				bit_idx = sec % 8
+				bit_idx = 7 - (sec % 8)
 				if bam_buf[trk_off + byte_idx] & (1 << bit_idx):
 					bam_buf[trk_off + byte_idx] &= ~(1 << bit_idx)
 					dnp_core.write_virtual_sector(1, dnp_sec, bytes(bam_buf))

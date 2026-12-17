@@ -3956,6 +3956,7 @@ class TUIDropDownMenu:
 
 	SHORTCUT_MAP = {
 		"Make Subdir": "F7",
+		"Create 1581 Partition": "F7",
 		"View File": "F3",
 		"Copy File": "F5",
 		"Delete": "F8",
@@ -6747,14 +6748,14 @@ class D81FileSystemPlugin(BaseVFSHandler):
 			# FIXED: Forms a clean, raw bytearray padded with 0xA0 primitives to completely avoid UTF-8 expansion glitches! [1.1]
 			# === FIXED: HIGH-ACCURACY BYTE CONVERTERS WITH HARDENED ASCII PADDING [1.1] ===
 			petscii_label = bytearray(16)
-			clean_label_str = str(label).strip()
+			clean_label_str = str(label).strip().upper()
 			label_bytes = clean_label_str.encode('ascii', 'ignore')[:16]
 			petscii_label[0:len(label_bytes)] = label_bytes
 			for idx in range(len(label_bytes), 16):
 				petscii_label[idx] = 0xA0 # Raw unshifted CBM space primitive [1.1]
 
 			petscii_id = bytearray(2)
-			clean_id_str = str(disk_id).strip()
+			clean_id_str = str(disk_id).strip().upper()
 			id_bytes = clean_id_str.encode('ascii', 'ignore')[:2]
 			petscii_id[0:len(id_bytes)] = id_bytes
 			for idx in range(len(id_bytes), 2):
@@ -6768,7 +6769,7 @@ class D81FileSystemPlugin(BaseVFSHandler):
 			header_block[25:27] = petscii_dos
 			
 			# Encode the exact numeric free block value right at bytes 11-12 of the partition's BAM [1.13]
-			struct.pack_into("<H", header_block, 11, calculated_free_blocks)
+			#struct.pack_into("<H", header_block, 11, calculated_free_blocks)
 			
 			# Patch Sector 0 directly onto the platter stream caches
 			self.write_virtual_sector(start_t, 0, bytes(header_block))
@@ -6790,7 +6791,7 @@ class D81FileSystemPlugin(BaseVFSHandler):
 					bam1[off+1:off+6] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF] # All availability bits set to 1
 				else:
 					# Out of partition bounds! Hard-flag track as FULLY USED [1.13]
-					bam1[off] = 0
+					bam2[off] = 0
 					bam1[off+1:off+6] = [0x00, 0x00, 0x00, 0x00, 0x00]
 					
 			# Build Sector 2 Track Map Loop (Tracks 41 to 80) [1.13]
@@ -6844,7 +6845,7 @@ class D81FileSystemPlugin(BaseVFSHandler):
 						
 						# Inject Filename text padded cleanly with PETSCII space marks [1.1]
 						petscii_name = bytearray(16)
-						name_enc = name.encode('utf-8', 'ignore')[:16]
+						name_enc = str(name).strip().upper().encode('ascii', 'ignore')[:16]
 						petscii_name[0:len(name_enc)] = name_enc
 						for i in range(len(name_enc), 16):
 							petscii_name[i] = 0xA0
@@ -6883,11 +6884,10 @@ class D81FileSystemPlugin(BaseVFSHandler):
 		min_bound = 1
 		max_bound = 80
 		
-		# If we are nested inside a partition, the playground is bound strictly inside its scope
+		# If we are nested inside a partition, scan up to 80 and let sub-BAM counters bound our footprint
 		if active_t != 40:
-			min_bound = active_t
-			# Extract the parent partition's absolute upper track limit
-			max_bound = getattr(self, "current_partition_end_track", min_bound + 11) # Default to 12 tracks span fallback
+			min_bound = active_t + 1
+			max_bound = getattr(self, "current_partition_end_track", 80)
 
 		track_matrix = {}
 		
@@ -7155,7 +7155,7 @@ class D81FileSystemPlugin(BaseVFSHandler):
 		return bool(mask_byte & (1 << b_bit))
 
 	def delete_virtual_file_by_meta(self, vfs_meta_node):
-		"""Scratches a 1581 file by freeing its BAM sector chain and setting slot byte 0 to 0x00."""
+		"""Scratches a 1581 file or CBM sub-partition by freeing its BAM sectors/tracks and setting slot byte 0 to 0x00."""
 		if getattr(self, "read_only", False) or not vfs_meta_node:
 			return False
 
@@ -7163,20 +7163,33 @@ class D81FileSystemPlugin(BaseVFSHandler):
 		bam_mgr = BAMManager(self, bam_track=dir_t)
 		cur_t = int(vfs_meta_node.get("track", 0))
 		cur_s = int(vfs_meta_node.get("sector", 0))
-		visited = set()
+		raw_slot = vfs_meta_node.get("raw_slot") or b""
+		is_cbm_part = bool(vfs_meta_node.get("is_1581_partition")) or (len(raw_slot) >= 1 and (raw_slot[0] & 0x0F) == 0x05)
 
-		while cur_t > 0 and (cur_t, cur_s) not in visited:
-			if cur_t > 80:
-				break
-			visited.add((cur_t, cur_s))
-			sec_bytes = self.read_virtual_sector(cur_t, cur_s)
-			bam_mgr.free_sector(cur_t, cur_s)
-			if not sec_bytes or len(sec_bytes) < 2:
-				break
-			nt, ns = int(sec_bytes[0]), int(sec_bytes[1])
-			if nt == 0:
-				break
-			cur_t, cur_s = nt, ns
+		if is_cbm_part and cur_t > 0:
+			# 1581 CBM sub-partition: slot[28:30] holds (total_tracks - 1) * 40 free blocks
+			blk_cnt = struct.unpack("<H", raw_slot[28:30])[0] if len(raw_slot) >= 30 else 0
+			total_tracks = max(1, (blk_cnt // 40) + 1)
+			end_t = min(80, cur_t + total_tracks - 1)
+			for trk in range(cur_t, end_t + 1):
+				if trk == 40 or trk == dir_t:
+					continue
+				for sec in range(40):
+					bam_mgr.free_sector(trk, sec)
+		else:
+			visited = set()
+			while cur_t > 0 and (cur_t, cur_s) not in visited:
+				if cur_t > 80:
+					break
+				visited.add((cur_t, cur_s))
+				sec_bytes = self.read_virtual_sector(cur_t, cur_s)
+				bam_mgr.free_sector(cur_t, cur_s)
+				if not sec_bytes or len(sec_bytes) < 2:
+					break
+				nt, ns = int(sec_bytes[0]), int(sec_bytes[1])
+				if nt == 0:
+					break
+				cur_t, cur_s = nt, ns
 
 		bam_mgr.flush_bam_changes_to_media()
 
@@ -9462,6 +9475,11 @@ def main_orchestration_loop(stdscr):
 		curses.mousemask(curses.ALL_MOUSE_EVENTS)
 	except Exception:
 		pass
+	try:
+		curses.mousemask(curses.ALL_MOUSE_EVENTS)
+		curses.flushinp()
+	except Exception:
+		pass
 
 	initial_path = os.getcwd()
 	app_state = {
@@ -10004,18 +10022,22 @@ def main_orchestration_loop(stdscr):
 			m_header_idx = app_state.get("active_menu_header_idx", 0)
 			m_item_idx = app_state.get("active_menu_item_idx", 0)
 			TUIDropDownMenu.draw_menu_card(stdscr, m_header_idx, m_item_idx, panel_dict, app_state)
-			
-			# Commit the menu pixels over the panels layer and pause the 100ms stutter loop
-			stdscr.refresh()
-			stdscr.timeout(-1)
+
+		if app_state.pop("_auto_exec_menu", False):
+			key_stroke = 10
 		else:
-			# Maintain highly responsive backgrounds when just browsing lists
-			stdscr.timeout(100)
-		
-		try:
-			key_stroke = stdscr.getch()
-		except KeyboardInterrupt:
-			break
+			if app_state["menu_mode"] == "MENU":
+				# Commit the menu pixels over the panels layer and pause the 100ms stutter loop
+				stdscr.refresh()
+				stdscr.timeout(-1)
+			else:
+				# Maintain highly responsive backgrounds when just browsing lists
+				stdscr.timeout(100)
+
+			try:
+				key_stroke = stdscr.getch()
+			except KeyboardInterrupt:
+				break
 		if key_stroke == getattr(curses, "KEY_MOUSE", 409):
 				try:
 					_, mx, my, _, bstate = curses.getmouse()
@@ -10031,6 +10053,13 @@ def main_orchestration_loop(stdscr):
 						direction = "UP" if (bstate & b4) else "DOWN"
 						for _ in range(3):
 							TUIController.process_scrolling_movement(app_state[wheel_side], direction, (max_r, max_c))
+						continue
+					left_click_mask = (
+						getattr(curses, "BUTTON1_PRESSED", 0x0002)
+						| getattr(curses, "BUTTON1_CLICKED", 0x0004)
+						| getattr(curses, "BUTTON1_DOUBLE_CLICKED", 0x0008)
+					)
+					if not (bstate & left_click_mask):
 						continue
 
 					# 1. Top Menu Bar Clicks (Row 0)
@@ -10602,7 +10631,7 @@ def main_orchestration_loop(stdscr):
 			elif key_stroke == curses.KEY_DOWN:
 				app_state["active_menu_item_idx"] = (i_idx + 1) % len(items)
 				continue
-			elif key_stroke == 10 or key_stroke == 13 or key_stroke == 343:	 # Enter pressed inside dropdown menu card
+			elif key_stroke == 10 or key_stroke == 13 or key_stroke == 343:
 				if "─────" in items[i_idx]:
 					continue
 				# Close the menu overlay since an action choice has been made
@@ -10732,6 +10761,7 @@ def main_orchestration_loop(stdscr):
 
 							# --- PHASE 1 BOARD LOOP: ACQUIRE VALID STARTING TRACK ---
 							start_track_selection = None
+							aborted_d81_wizard = False
 							while True:
 								stdscr.erase()
 								max_y, max_x = stdscr.getmaxyx()
@@ -10743,31 +10773,20 @@ def main_orchestration_loop(stdscr):
 
 								window_start_t = max(1, min(69, active_track_cursor - 6))
 								
-								# FIXED: Standardized 7-character left-flush headers [1.26]
-								track_num_line = "Track: "
-								state_map_line = "State: "
-								cursor_ptr_line = "	  "
-								
-								for t in range(window_start_t, window_start_t + 12):
-									# Force every track component block to occupy exactly 4 horizontal columns [1.26]
-									track_num_line += f" T{t:02d}"
-									state_marker = eligible_tracks_matrix.get(t, "X")
-									state_map_line += f"  {state_marker} "
-									
-									if t == active_track_cursor:
-										cursor_ptr_line += " ▲ "
-									else:
-										# FIXED: Changed from 5 spaces to EXACTLY 4 spaces to match the header stride! [1.26]
-										cursor_ptr_line += "	"
-										
-								stdscr.attrset(curses.A_NORMAL)
+								# FIXED: Exact column-indexed X alignment (immune to Unicode glyph width differences)
 								stdscr.addstr(7, 2, " " * (max_x - 4))
 								stdscr.addstr(8, 2, " " * (max_x - 4))
 								stdscr.addstr(9, 2, " " * (max_x - 4))
-								
-								stdscr.addstr(7, 2, track_num_line, curses.A_BOLD)
-								stdscr.addstr(8, 2, state_map_line) 
-								stdscr.addstr(9, 2, cursor_ptr_line, curses.A_BLINK | curses.A_BOLD)
+								stdscr.addstr(7, 2, "Track: ", curses.A_BOLD)
+								stdscr.addstr(8, 2, "State: ")
+
+								for col_idx, t in enumerate(range(window_start_t, window_start_t + 12)):
+									col_x = 9 + (col_idx * 4)
+									stdscr.addstr(7, col_x, f" T{t:02d}", curses.A_BOLD)
+									state_marker = eligible_tracks_matrix.get(t, "X")
+									stdscr.addstr(8, col_x, f"\x20\x20{state_marker}\x20")
+									if t == active_track_cursor:
+										stdscr.addstr(9, col_x + 2, "^", curses.A_BLINK | curses.A_BOLD)
 
 								stdscr.addstr(12, 2, "[.] = Free Track Available   [X] = Allocated / Fails 3-Track Look-Ahead Limit", curses.A_DIM)
 								stdscr.addstr(14, 2, f"💡 Active Track Focus: Track {active_track_cursor} | Eligible: {'YES' if eligible_tracks_matrix.get(active_track_cursor) == '.' else 'NO'}")
@@ -10787,11 +10806,19 @@ def main_orchestration_loop(stdscr):
 										stdscr.addstr(16, 2, "❌ ERROR: Target track is locked or lacks 3 sequential tracks look-ahead depth!", curses.color_pair(2) | curses.A_BOLD)
 										stdscr.refresh()
 										curses.napms(1200)
-								elif ch == 27: # ESC key pressed [1.26]
-									# FIXED: Erase menu overlays and return True immediately to escape!
+								elif ch == 27:
+									curses.flushinp()
 									curses.curs_set(0)
-									app_state["menu_mode"] = "NORMAL"
-									return True
+									stdscr.nodelay(False)
+									stdscr.timeout(100)
+									stdscr.clear()
+									stdscr.refresh()
+									app_state["menu_mode"] = "PANELS"
+									app_state["command_buffer"] = "Create 1581 Partition cancelled."
+									aborted_d81_wizard = True
+									break
+							if aborted_d81_wizard:
+								continue
 
 							# --- PHASE 2 BOARD LOOP: ACQUIRE VALID ENDING TRACK CEILING ---
 							min_end_t = start_track_selection + 2
@@ -10802,7 +10829,7 @@ def main_orchestration_loop(stdscr):
 							
 							# Query the pure sector allocation matrix from the plugin (stripping the look-ahead rules)
 							active_t_ctx = getattr(handler_instance, "current_dir_track", 40)
-							max_parent_ceiling = 80 if active_t_ctx == 40 else getattr(handler_instance, "current_partition_end_track", 12)
+							max_parent_ceiling = 80 if active_t_ctx == 40 else getattr(handler_instance, "current_partition_end_track", 80)
 							
 							for t in range(min_end_t, max_parent_ceiling + 1):
 								if t == 40:
@@ -10835,29 +10862,20 @@ def main_orchestration_loop(stdscr):
 
 								window_end_t = max(1, min(69, active_end_cursor - 6))
 								
-								# FIXED: Synchronized to matching 7-character headers for alignment
-								track_num_line = "Track: "
-								state_map_line = "State: "
-								cursor_ptr_line = "	  "
-								
-								for t in range(window_end_t, window_end_t + 12):
-									track_num_line += f" T{t:02d}"
-									state_marker = end_eligible_matrix.get(t, "X")
-									state_map_line += f"  {state_marker} "
-									
-									if t == active_end_cursor:
-										cursor_ptr_line += " ▲ "
-									else:
-										cursor_ptr_line += "	"
-										
-								stdscr.attrset(curses.A_NORMAL)
+								# FIXED: Exact column-indexed X alignment (immune to Unicode glyph width differences)
 								stdscr.addstr(7, 2, " " * (max_x - 4))
 								stdscr.addstr(8, 2, " " * (max_x - 4))
 								stdscr.addstr(9, 2, " " * (max_x - 4))
-								
-								stdscr.addstr(7, 2, track_num_line, curses.A_BOLD)
-								stdscr.addstr(8, 2, state_map_line) 
-								stdscr.addstr(9, 2, cursor_ptr_line, curses.A_BLINK | curses.A_BOLD)
+								stdscr.addstr(7, 2, "Track: ", curses.A_BOLD)
+								stdscr.addstr(8, 2, "State: ")
+
+								for col_idx, t in enumerate(range(window_end_t, window_end_t + 12)):
+									col_x = 9 + (col_idx * 4)
+									stdscr.addstr(7, col_x, f" T{t:02d}", curses.A_BOLD)
+									state_marker = end_eligible_matrix.get(t, "X")
+									stdscr.addstr(8, col_x, f"\x20\x20{state_marker}\x20")
+									if t == active_end_cursor:
+										stdscr.addstr(9, col_x + 2, "^", curses.A_BLINK | curses.A_BOLD)
 								
 								total_span_tracks = (active_end_cursor - start_track_selection) + 1
 								calculated_blocks_size = (total_span_tracks - 1) * 40
@@ -10876,11 +10894,19 @@ def main_orchestration_loop(stdscr):
 									if end_eligible_matrix.get(active_end_cursor) == ".":
 										end_track_selection = active_end_cursor
 										break
-								elif ch == 27: # ESC key pressed [1.26]
-									# FIXED: Return True immediately to abort partition creation!
+								elif ch == 27:
+									curses.flushinp()
 									curses.curs_set(0)
-									app_state["menu_mode"] = "NORMAL"
-									return True
+									stdscr.nodelay(False)
+									stdscr.timeout(100)
+									stdscr.clear()
+									stdscr.refresh()
+									app_state["menu_mode"] = "PANELS"
+									app_state["command_buffer"] = "Create 1581 Partition cancelled."
+									aborted_d81_wizard = True
+									break
+							if aborted_d81_wizard:
+								continue
 
 							# --- PHASE 3 BOARD LOOP: METADATA DATA TEXT PROMPTS ---
 							p_filename, p_label, p_id = "PARTITION", "PART TITLE", "82"
@@ -10894,12 +10920,16 @@ def main_orchestration_loop(stdscr):
 								stdscr.move(4, len(prompt_str) + 3)
 								stdscr.refresh()
 								
+								curses.flushinp()
+								stdscr.timeout(-1)
 								curses.echo()
-								input_bytes = stdscr.getstr(4, len(prompt_str) + 3, max_len)
+								input_bytes = stdscr.getstr(4, len(prompt_str) + 3, min(48, max_len * 3))
 								curses.noecho()
-								
-								decoded_str = input_bytes.decode('utf-8', 'ignore').strip()
+								stdscr.timeout(100)
+
+								decoded_str = input_bytes.decode('utf-8', 'ignore').strip()[:max_len]
 								return decoded_str if decoded_str else default_val
+
 
 							p_filename = capture_text_field("↳ Enter Partition Filename (16 chars max): ", 16, p_filename)
 							p_label	   = capture_text_field("↳ Enter Partition Volume Disk Label (16 chars max): ", 16, p_label)
@@ -10925,7 +10955,7 @@ def main_orchestration_loop(stdscr):
 							# Reset menu context flags and force-refresh active file listings
 							handler_instance.list_directory()
 							menu_panel["file_list"] = handler_instance.file_list
-							app_state["menu_mode"] = "NORMAL"
+							app_state["menu_mode"] = "PANELS"
 							continue
 				# =========================================================================
 						elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "View GCR Stream" in items[i_idx]:
@@ -11089,17 +11119,20 @@ def main_orchestration_loop(stdscr):
 			continue
 		elif key_stroke == (curses.KEY_F0 + 7):
 			t_side = app_state.get("active_side", "left")
-			res = tui_make_subdir_wizard(stdscr, app_state, t_side)
-			if res == "LAUNCH_D81_WIZARD":
+			t_panel = app_state[t_side]
+			h_inst = t_panel.get("vfs_handler")
+			if t_panel.get("is_in_container") and h_inst and getattr(h_inst, "format_type", "") == "D81":
+				if getattr(h_inst, "read_only", False) or t_panel.get("read_only_container", False):
+					app_state["command_buffer"] = "ERROR: Target 1581 image is read-only."
+					continue
 				app_state["menu_mode"] = "MENU"
 				app_state["active_menu_header_idx"] = 0 if t_side == "left" else 4
 				app_state["active_menu_item_idx"] = 3
-				# Trigger D81 wizard immediately
-				h_inst = app_state[t_side].get("vfs_handler")
-				if h_inst and getattr(h_inst, "format_type", "") == "D81":
-					app_state["menu_mode"] = "PANELS"
-					app_state["command_buffer"] = "Select 'Create 1581 Partition' from Left/Right menu for D81."
-			continue
+				app_state["_auto_exec_menu"] = True
+				continue
+			else:
+				tui_make_subdir_wizard(stdscr, app_state, t_side)
+				continue
 		elif key_stroke == 7: # Ctrl+G (Get File Info)
 			tui_file_info_modal(stdscr, app_state, app_state.get("active_side", "left"))
 			continue
@@ -12324,9 +12357,10 @@ class SubdirCreatorEngine:
 		if not h or getattr(h, "read_only", False):
 			return None
 		fmt = getattr(h, "format_type", "")
-		if fmt in ("DNP", "D81"):
+		if fmt == "DNP":
 			return fmt
 		return None
+
 
 	@staticmethod
 	def create_host_subdir(panel, folder_name):

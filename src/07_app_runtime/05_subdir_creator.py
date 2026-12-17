@@ -19,9 +19,10 @@ class SubdirCreatorEngine:
 		if not h or getattr(h, "read_only", False):
 			return None
 		fmt = getattr(h, "format_type", "")
-		if fmt in ("DNP", "D81"):
+		if fmt == "DNP":
 			return fmt
 		return None
+
 
 	@staticmethod
 	def create_host_subdir(panel, folder_name):

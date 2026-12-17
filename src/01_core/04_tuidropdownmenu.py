@@ -3,6 +3,7 @@ class TUIDropDownMenu:
 
 	SHORTCUT_MAP = {
 		"Make Subdir": "F7",
+		"Create 1581 Partition": "F7",
 		"View File": "F3",
 		"Copy File": "F5",
 		"Delete": "F8",

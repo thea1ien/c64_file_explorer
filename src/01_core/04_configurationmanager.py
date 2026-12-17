@@ -1,6 +1,6 @@
 class ConfigurationManager:
 	"""Handles robust JSON configuration file operations with version matrix matching."""
-	VERSION = "2.0.2" # Fixed .DNP/Native Partition BAM bug, and missing Create SubDir menu option
+	VERSION = "2.0.3" # Fixed 1581 Partition wizard along with it's TUI menu option and F7
 	FILE_NAME = "c64_file_explorer_config.json"
 	DEFAULT_CONFIG = {
 		"version": VERSION,

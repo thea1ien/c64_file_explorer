@@ -2307,25 +2307,25 @@ class PygameVisualEngine:
 				pygame.display.flip()
 				pygame.event.pump()
 
-	def pg_confirm_delete(prompt_text):
-		import textwrap
-		lines = textwrap.wrap(str(prompt_text), width=62) or [""]
-		px, py, pw, ph = char_w * 6, char_h * 9, char_w * 68, char_h * (6 + len(lines))
-		title = " WARNING / CONFIRM " if str(prompt_text).lower().startswith("warning") else " CONFIRM DELETE "
-		pygame.draw.rect(screen, (136, 0, 0), (px, py, pw, ph))
-		pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
-		screen.blit(font_obj.render(title, True, (255, 255, 85)), (px + char_w * 2, py + char_h))
-		for idx_l, l_txt in enumerate(lines):
-			screen.blit(font_obj.render(l_txt[:64], True, (255, 255, 255)), (px + char_w * 2, py + char_h * (3 + idx_l)))
-		screen.blit(font_obj.render(" [Y] Yes	   [N / ESC] No ", True, (255, 255, 85)), (px + char_w * 2, py + char_h * (4 + len(lines))))
-		pygame.display.flip()
-		while True:
-			for ev in pygame.event.get():
-				if ev.type == pygame.QUIT:
-					return False
-				if ev.type == pygame.KEYDOWN:
-					if ev.key == pygame.K_y: return True
-					if ev.key in (pygame.K_n, pygame.K_ESCAPE): return False
+		def pg_confirm_delete(prompt_text):
+			import textwrap
+			lines = textwrap.wrap(str(prompt_text), width=62) or [""]
+			px, py, pw, ph = char_w * 6, char_h * 9, char_w * 68, char_h * (6 + len(lines))
+			title = " WARNING / CONFIRM " if str(prompt_text).lower().startswith("warning") else " CONFIRM DELETE "
+			pygame.draw.rect(screen, (136, 0, 0), (px, py, pw, ph))
+			pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
+			screen.blit(font_obj.render(title, True, (255, 255, 85)), (px + char_w * 2, py + char_h))
+			for idx_l, l_txt in enumerate(lines):
+				screen.blit(font_obj.render(l_txt[:64], True, (255, 255, 255)), (px + char_w * 2, py + char_h * (3 + idx_l)))
+			screen.blit(font_obj.render(" [Y] Yes	   [N / ESC] No ", True, (255, 255, 85)), (px + char_w * 2, py + char_h * (4 + len(lines))))
+			pygame.display.flip()
+			while True:
+				for ev in pygame.event.get():
+					if ev.type == pygame.QUIT:
+						return False
+					if ev.type == pygame.KEYDOWN:
+						if ev.key == pygame.K_y: return True
+						if ev.key in (pygame.K_n, pygame.K_ESCAPE): return False
 
 		def pg_create_image_wizard(target_side):
 			panel = global_tui_state[target_side]

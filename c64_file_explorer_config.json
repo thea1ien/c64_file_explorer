@@ -1,6 +1,6 @@
 {
-    "version": "2.0.3",
-    "visual_mode": "STANDARD",
+    "version": "2.0.4",
+    "visual_mode": "PETSCII",
     "respect_cbm_extensions": true,
     "default_cbm_filetype": "SEQ",
     "override_cmd_hd_max_size": false,

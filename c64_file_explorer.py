@@ -1944,7 +1944,7 @@ class BAMManager:
 
 class ConfigurationManager:
 	"""Handles robust JSON configuration file operations with version matrix matching."""
-	VERSION = "2.0.4" # Added a reverse (inverse) BAM option. Also added disk validate
+	VERSION = "2.0.5" # Restored pygame to functional status
 	FILE_NAME = "c64_file_explorer_config.json"
 	DEFAULT_CONFIG = {
 		"version": VERSION,

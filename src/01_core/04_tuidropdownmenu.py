@@ -85,7 +85,9 @@ class TUIDropDownMenu:
 				menu_items.append(" Make Subdir ")
 			dc_show, _, dc_lbl, _ = DiskCopyEngine.get_disk_copy_menu_state(global_tui_state, "left" if menu_idx == 0 else "right")
 			if dc_show:
-					menu_items.append(dc_lbl)
+				menu_items.append(dc_lbl)
+			if DiskValidatorEngine.can_validate_panel(true_panel):
+				menu_items.append(" Validate Disk ")
 
 		elif menu_idx == 1:
 			menu_items = [" View File ", " Copy File ", " Delete ", " File Info "]

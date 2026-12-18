@@ -1898,6 +1898,12 @@ class BAMManager:
 		if track in self.grid and sector in self.grid[track]:
 			self.grid[track][sector] = True
 
+	def reverse_bam(self):
+		"""Inverts all live buffered BAM bits across the active disk/partition (Free <-> Used)."""
+		for t in self.grid:
+			for s in self.grid[t]:
+				self.grid[t][s] = not self.grid[t][s]
+
 	def count_free_blocks(self, use_historical=False):
 		"""Natively scans the bit grid tables to calculate live or historical sector totals.
 		Enforces strict hardware directory and system overhead exclusions across ALL drive 
@@ -2926,6 +2932,9 @@ class PygameVisualEngine:
 					dc_show, _, dc_lbl, _ = DiskCopyEngine.get_disk_copy_menu_state(global_tui_state, "left" if m_idx == 0 else "right")
 					if dc_show:
 						items.append(dc_lbl)
+					if DiskValidatorEngine.can_validate_panel(active_p_dict):
+						items.append(" Validate Disk ")
+
 
 					elif m_idx == 1:
 						items = [" View File ", " Copy File ", " Delete ", " File Info "]
@@ -3784,7 +3793,7 @@ class TUIBAMEditorRenderer:
 				
 				stdscr.addstr(6 + v_row, x_pos, display_token, attr)
 
-		stdscr.addstr(max_y - 2, 4, "CONTROLS: ARROWS/WASD = Move | SPACE = Toggle | W = Write Changes | Q/ESC = Exit", curses.A_DIM)
+		stdscr.addstr(max_y - 2, 4, "CONTROLS: ARROWS/WASD = Move | SPACE = Toggle | R = Reverse | W = Write | Q/ESC = Exit", curses.A_DIM)
 		stdscr.refresh()
 
 
@@ -4038,7 +4047,9 @@ class TUIDropDownMenu:
 				menu_items.append(" Make Subdir ")
 			dc_show, _, dc_lbl, _ = DiskCopyEngine.get_disk_copy_menu_state(global_tui_state, "left" if menu_idx == 0 else "right")
 			if dc_show:
-					menu_items.append(dc_lbl)
+				menu_items.append(dc_lbl)
+			if DiskValidatorEngine.can_validate_panel(true_panel):
+				menu_items.append(" Validate Disk ")
 
 		elif menu_idx == 1:
 			menu_items = [" View File ", " Copy File ", " Delete ", " File Info "]
@@ -10078,7 +10089,7 @@ def main_orchestration_loop(stdscr):
 						m_hdr = app_state.get("active_menu_header_idx", 0)
 						menu_cols = {0: 2, 1: 10, 2: 18, 3: 29, 4: 40}
 						sx = menu_cols.get(m_hdr, 2)
-						if sx <= mx <= sx + 54 and 2 <= my <= 12:
+						if sx <= mx <= sx + 54 and 2 <= my <= 13:
 							app_state["active_menu_item_idx"] = my - 2
 							key_stroke = 10	 # Trigger Enter on the clicked dropdown item
 						else:
@@ -10424,6 +10435,13 @@ def main_orchestration_loop(stdscr):
 					ctx["dirty"] = True
 				continue
 
+			elif key_stroke in (ord('r'), ord('R')) or key_char in ('r', 'R'):
+				bam_mgr = ctx.get("bam_manager")
+				if bam_mgr and hasattr(bam_mgr, "reverse_bam"):
+					bam_mgr.reverse_bam()
+					ctx["dirty"] = True
+				continue
+
 			elif key_stroke == ord('w') or key_char == 'w' or key_char == 'W':
 				# INTERCEPT THE W KEY COMMIT WRITE PASS ACTION ROUTINE!
 				bam_mgr = ctx.get("bam_manager")
@@ -10451,12 +10469,19 @@ def main_orchestration_loop(stdscr):
 					if conf_key in ('y', 'Y'):
 						# User confirmed! Tell BAM manager to pack the bit arrays and write back to disk!
 						bam_mgr.flush_bam_changes_to_media()
-						
-						# Dynamically synchronize your master driver's listing stats in real-time
 						active_handler = bam_mgr.driver
-						if active_handler and hasattr(active_handler, "list_directory"):
-							active_handler.list_directory()
-							
+						if active_handler:
+							if hasattr(active_handler, "mount"):
+								active_handler.mount()
+							if hasattr(active_handler, "list_directory"):
+								active_handler.list_directory()
+							new_free = bam_mgr.count_free_blocks(use_historical=False)
+							active_handler.free_sectors_count = new_free
+							t_side = app_state.get("active_side", "left")
+							t_panel = app_state.get(t_side, {})
+							t_panel["file_list"] = getattr(active_handler, "file_list", [])
+							t_panel["free_sectors_count"] = new_free
+							t_panel["disk_label_msg"] = getattr(active_handler, "disk_label_msg", "")
 						ctx["dirty"] = False
 						app_state["command_buffer"] = "SUCCESS: BAM maps written securely to disk container files metadata."
 					else:
@@ -10605,6 +10630,8 @@ def main_orchestration_loop(stdscr):
 				dc_show, _, dc_lbl, _ = DiskCopyEngine.get_disk_copy_menu_state(app_state, "left" if m_idx == 0 else "right")
 				if dc_show:
 					items.append(dc_lbl)
+				if DiskValidatorEngine.can_validate_panel(live_panel_state):
+					items.append(" Validate Disk ")
 
 
 			elif m_idx == 1:
@@ -10703,6 +10730,15 @@ def main_orchestration_loop(stdscr):
 							progress_cb=lambda m: tui_show_copy_progress(stdscr, 1, 1, m)
 						)
 						app_state["command_buffer"] = msg
+						continue
+					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Validate Disk" in items[i_idx]:
+						target_side = "left" if m_idx == 0 else "right"
+						app_state["menu_mode"] = "PANELS"
+						if tui_confirm_delete(stdscr, "Validate Disk? Unclosed splat files will be scratched and BAM rebuilt."):
+							_, msg = DiskValidatorEngine.validate_disk(app_state[target_side])
+							app_state["command_buffer"] = msg
+						else:
+							app_state["command_buffer"] = "Validate Disk cancelled."
 						continue
 
 					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items):
@@ -13638,6 +13674,296 @@ class DiskCopyEngine:
 		elif error_count > 0:
 			note = f" ({error_count} sector error(s) logged in D64)"
 		return True, f"SUCCESS: Copied G64 -> D64 ({target_tracks} tracks){note}."
+
+# ----------------------------------------------------------------------------
+# MODULE: src/07_app_runtime/09_disk_validator_engine.py
+# ----------------------------------------------------------------------------
+
+
+class DiskValidatorEngine:
+	"""Hardware-accurate, GEOS/REL/VLIR/Subdir-safe CBM disk & partition validator."""
+
+	SUPPORTED_FORMATS = ("D64", "G64", "D71", "D81", "DNP")
+
+	@classmethod
+	def can_validate_panel(cls, panel):
+		if not panel or not panel.get("is_in_container"):
+			return False
+		if panel.get("read_only_container", False):
+			return False
+		h = panel.get("vfs_handler")
+		if not h or getattr(h, "read_only", False):
+			return False
+		return getattr(h, "format_type", "") in cls.SUPPORTED_FORMATS
+
+	@staticmethod
+	def _walk_chain(handler, start_t, start_s, max_t, fmt, allocated_set):
+		"""Walks a standard CBM (next_t, next_s) sector chain and adds every valid sector to allocated_set."""
+		cur_t, cur_s = int(start_t), int(start_s)
+		visited = set()
+		while cur_t > 0 and (cur_t, cur_s) not in visited:
+			if cur_t > max_t:
+				break
+			sec_lim = ImageGeometryRegistry.get_sectors_in_track(fmt, cur_t)
+			if cur_s < 0 or cur_s >= sec_lim:
+				break
+			visited.add((cur_t, cur_s))
+			allocated_set.add((cur_t, cur_s))
+			sec_b = handler.read_virtual_sector(cur_t, cur_s)
+			if not sec_b or len(sec_b) < 2:
+				break
+			nt, ns = int(sec_b[0]), int(sec_b[1])
+			if nt == 0:
+				break
+			cur_t, cur_s = nt, ns
+		return len(visited)
+
+	@classmethod
+	def _walk_file_and_aux_chains(cls, handler, slot_bytes, max_t, fmt, allocated_set):
+		"""Walks primary file chain + REL side-sector chains + GEOS info/VLIR chains without deleting them."""
+		if len(slot_bytes) < 30:
+			return 0
+		ft_raw = int(slot_bytes[0])
+		core_type = ft_raw & 0x07
+		start_t, start_s = int(slot_bytes[1]), int(slot_bytes[2])
+		ss_t, ss_s = int(slot_bytes[19]), int(slot_bytes[20])
+		geos_file_type = int(slot_bytes[21]) if len(slot_bytes) > 21 else 0
+		geos_struct = int(slot_bytes[22]) if len(slot_bytes) > 22 else 0
+
+		blocks = 0
+		# REL file (core_type == 4): walk side-sector chain at slot[19:21]
+		if core_type == 4 and ss_t > 0:
+			blocks += cls._walk_chain(handler, ss_t, ss_s, max_t, fmt, allocated_set)
+
+		# GEOS info block at slot[19:21]
+		if (geos_file_type != 0 or geos_struct != 0) and ss_t > 0:
+			blocks += cls._walk_chain(handler, ss_t, ss_s, max_t, fmt, allocated_set)
+
+		# GEOS VLIR structure (geos_struct == 1): start_t/start_s is VLIR index sector of 127 (t, s) record pairs
+		if geos_struct == 1 and start_t > 0:
+			vlir_idx = handler.read_virtual_sector(start_t, start_s)
+			if vlir_idx and len(vlir_idx) >= 256:
+				allocated_set.add((start_t, start_s))
+				blocks += 1
+				for off in range(2, 256, 2):
+					rt, rs = int(vlir_idx[off]), int(vlir_idx[off + 1])
+					if rt > 0 and rt != 0xFF:
+						blocks += cls._walk_chain(handler, rt, rs, max_t, fmt, allocated_set)
+				return blocks
+
+		if start_t > 0:
+			blocks += cls._walk_chain(handler, start_t, start_s, max_t, fmt, allocated_set)
+		return blocks
+
+	@classmethod
+	def _walk_dnp_dir_recursive(cls, handler, dir_t, dir_s, max_t, allocated_set, visited_dirs, stats):
+		"""Recursively walks DNP/Native directory sectors, scratches splat files, and protects all subdir trees."""
+		cur_t, cur_s = int(dir_t), int(dir_s)
+		while cur_t > 0 and (cur_t, cur_s) not in visited_dirs:
+			if cur_t > max_t or cur_s < 0 or cur_s >= 256:
+				break
+			visited_dirs.add((cur_t, cur_s))
+			allocated_set.add((cur_t, cur_s))
+			sec_buf = bytearray(handler.read_virtual_sector(cur_t, cur_s))
+			if len(sec_buf) < 256:
+				break
+			modified_dir = False
+			for off in range(2, 256, 32):
+				slot = sec_buf[off : off + 32]
+				ft_raw = int(slot[0])
+				if ft_raw == 0x00:
+					continue
+				# Scratch unclosed "splat" files (!(ft_raw & 0x80))
+				if not (ft_raw & 0x80):
+					sec_buf[off] = 0x00
+					modified_dir = True
+					stats["splats"] += 1
+					continue
+				core_type = ft_raw & 0x07
+				sub_t, sub_s = int(slot[1]), int(slot[2])
+				if core_type == 6 and sub_t > 0:
+					# CMD Native Subdirectory: sub_t/sub_s is subdir header sector -> bytes[0:2] point to first dir sector
+					allocated_set.add((sub_t, sub_s))
+					sub_hdr = handler.read_virtual_sector(sub_t, sub_s)
+					if sub_hdr and len(sub_hdr) >= 2 and sub_hdr[0] > 0:
+						cls._walk_dnp_dir_recursive(handler, sub_hdr[0], sub_hdr[1], max_t, allocated_set, visited_dirs, stats)
+					stats["files"] += 1
+				else:
+					cls._walk_file_and_aux_chains(handler, slot, max_t, "DNP", allocated_set)
+					stats["files"] += 1
+			if modified_dir:
+				handler.write_virtual_sector(cur_t, cur_s, bytes(sec_buf))
+			nt, ns = int(sec_buf[0]), int(sec_buf[1])
+			if nt == 0:
+				break
+			cur_t, cur_s = nt, ns
+	@classmethod
+	def validate_disk(cls, panel):
+		"""Validates active mounted CBM disk/partition, removes splat files, and rebuilds accurate BAM."""
+		if not cls.can_validate_panel(panel):
+			return False, "ERROR: Active panel cannot be validated (Read-Only or unsupported)."
+
+		h = panel["vfs_handler"]
+		fmt = getattr(h, "format_type", "")
+		stats = {"splats": 0, "files": 0}
+		allocated = set()
+
+		# --- CASE A: CMD NATIVE PARTITION (DNP / NAT) ---
+		if fmt == "DNP":
+			bam_mgr = BAMManager(h)
+			max_t = bam_mgr.params["max_tracks"]
+			for s in range(64):
+				allocated.add((1, s))
+			hdr = h.read_virtual_sector(1, 1)
+			if hdr and len(hdr) >= 0xAD and hdr[0xAB] > 0 and hdr[0xAB] <= max_t:
+				cls._walk_chain(h, hdr[0xAB], hdr[0xAC], max_t, "DNP", allocated)
+
+			cls._walk_dnp_dir_recursive(h, 1, 34, max_t, allocated, set(), stats)
+
+			for t in range(1, max_t + 1):
+				for s in range(256):
+					if (t, s) in allocated:
+						bam_mgr.allocate_sector(t, s)
+					else:
+						bam_mgr.free_sector(t, s)
+			bam_mgr.flush_bam_changes_to_media()
+
+		# --- CASE B: HIGH-DENSITY 1581 (D81 ROOT OR NESTED CBM SUB-PARTITION) ---
+		elif fmt == "D81":
+			dir_t = int(getattr(h, "current_dir_track", 40))
+			bam_mgr = BAMManager(h, bam_track=dir_t)
+			if dir_t == 40:
+				own_start, own_end = 1, 80
+			else:
+				own_start = dir_t
+				own_end = dir_t
+				for t_chk in range(dir_t + 1, 81):
+					if t_chk == 40:
+						break
+					b_sec = 1 if t_chk <= 40 else 2
+					l_t = t_chk if t_chk <= 40 else (t_chk - 40)
+					b_data = h.read_virtual_sector(dir_t, b_sec)
+					t_off = 16 + ((l_t - 1) * 6)
+					if b_data and len(b_data) >= t_off + 6:
+						cnt = int(b_data[t_off])
+						mask5 = b_data[t_off + 1 : t_off + 6]
+						if cnt > 0 or any(b != 0 for b in mask5):
+							own_end = t_chk
+						else:
+							break
+
+			for s in range(3):
+				allocated.add((dir_t, s))
+
+			cur_t, cur_s = dir_t, 3
+			visited_dirs = set()
+			while cur_t > 0 and (cur_t, cur_s) not in visited_dirs:
+				if cur_t > 80 or cur_s < 0 or cur_s >= 40:
+					break
+				visited_dirs.add((cur_t, cur_s))
+				allocated.add((cur_t, cur_s))
+				sec_buf = bytearray(h.read_virtual_sector(cur_t, cur_s))
+				if len(sec_buf) < 256:
+					break
+				mod_dir = False
+				for off in range(2, 256, 32):
+					slot = sec_buf[off : off + 32]
+					ft_raw = int(slot[0])
+					if ft_raw == 0x00:
+						continue
+					if not (ft_raw & 0x80):
+						sec_buf[off] = 0x00
+						mod_dir = True
+						stats["splats"] += 1
+						continue
+					core_type = ft_raw & 0x07
+					sub_t = int(slot[1])
+					if core_type == 5 and sub_t > 0:
+						blk_cnt = struct.unpack("<H", slot[28:30])[0] if len(slot) >= 30 else 0
+						tot_trks = max(1, (blk_cnt // 40) + 1)
+						for pt in range(sub_t, min(80, sub_t + tot_trks - 1) + 1):
+							for ps in range(40):
+								allocated.add((pt, ps))
+						stats["files"] += 1
+					else:
+						cls._walk_file_and_aux_chains(h, slot, 80, "D81", allocated)
+						stats["files"] += 1
+				if mod_dir:
+					h.write_virtual_sector(cur_t, cur_s, bytes(sec_buf))
+				nt, ns = int(sec_buf[0]), int(sec_buf[1])
+				if nt == 0:
+					break
+				cur_t, cur_s = nt, ns
+
+			for t in range(1, 81):
+				for s in range(40):
+					if t < own_start or t > own_end or t == 40 or t == dir_t or (t, s) in allocated:
+						bam_mgr.allocate_sector(t, s)
+					else:
+						bam_mgr.free_sector(t, s)
+			bam_mgr.flush_bam_changes_to_media()
+
+		# --- CASE C: 1541 / 1571 (D64, G64, D71) ---
+		else:
+			bam_mgr = BAMManager(h)
+			max_t = bam_mgr.params["max_tracks"]
+			allocated.add((18, 0))
+			if fmt == "D71":
+				allocated.add((53, 0))
+
+			hdr = h.read_virtual_sector(18, 0)
+			if hdr and len(hdr) >= 0xAD and hdr[0xAB] > 0 and hdr[0xAB] <= max_t:
+				cls._walk_chain(h, hdr[0xAB], hdr[0xAC], max_t, fmt, allocated)
+
+			cur_t, cur_s = 18, 1
+			visited_dirs = set()
+			while cur_t > 0 and (cur_t, cur_s) not in visited_dirs:
+				sec_lim = ImageGeometryRegistry.get_sectors_in_track(fmt, cur_t)
+				if cur_t > max_t or cur_s < 0 or cur_s >= sec_lim:
+					break
+				visited_dirs.add((cur_t, cur_s))
+				allocated.add((cur_t, cur_s))
+				sec_buf = bytearray(h.read_virtual_sector(cur_t, cur_s))
+				if len(sec_buf) < 256:
+					break
+				mod_dir = False
+				for off in range(2, 256, 32):
+					slot = sec_buf[off : off + 32]
+					ft_raw = int(slot[0])
+					if ft_raw == 0x00:
+						continue
+					if not (ft_raw & 0x80):
+						sec_buf[off] = 0x00
+						mod_dir = True
+						stats["splats"] += 1
+						continue
+					cls._walk_file_and_aux_chains(h, slot, max_t, fmt, allocated)
+					stats["files"] += 1
+				if mod_dir:
+					h.write_virtual_sector(cur_t, cur_s, bytes(sec_buf))
+				nt, ns = int(sec_buf[0]), int(sec_buf[1])
+				if nt == 0:
+					break
+				cur_t, cur_s = nt, ns
+
+			for t in range(1, max_t + 1):
+				sec_lim = ImageGeometryRegistry.get_sectors_in_track(fmt, t)
+				for s in range(sec_lim):
+					if (t, s) in allocated:
+						bam_mgr.allocate_sector(t, s)
+					else:
+						bam_mgr.free_sector(t, s)
+			bam_mgr.flush_bam_changes_to_media()
+		if hasattr(h, "mount"):
+			h.mount()
+		h.list_directory()
+		new_free = bam_mgr.count_free_blocks(use_historical=False)
+		h.free_sectors_count = new_free
+		panel["file_list"] = getattr(h, "file_list", [])
+		panel["free_sectors_count"] = new_free
+		panel["disk_label_msg"] = getattr(h, "disk_label_msg", "")
+		return True, f"SUCCESS: Validated {fmt} ({stats['files']} entries, {stats['splats']} splat scratched)."
+
 
 # ----------------------------------------------------------------------------
 # MODULE: src/07_app_runtime/99_main_entry.py

@@ -252,6 +252,12 @@ class BAMManager:
 		if track in self.grid and sector in self.grid[track]:
 			self.grid[track][sector] = True
 
+	def reverse_bam(self):
+		"""Inverts all live buffered BAM bits across the active disk/partition (Free <-> Used)."""
+		for t in self.grid:
+			for s in self.grid[t]:
+				self.grid[t][s] = not self.grid[t][s]
+
 	def count_free_blocks(self, use_historical=False):
 		"""Natively scans the bit grid tables to calculate live or historical sector totals.
 		Enforces strict hardware directory and system overhead exclusions across ALL drive 

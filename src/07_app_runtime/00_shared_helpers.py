@@ -1220,7 +1220,7 @@ def main_orchestration_loop(stdscr):
 						m_hdr = app_state.get("active_menu_header_idx", 0)
 						menu_cols = {0: 2, 1: 10, 2: 18, 3: 29, 4: 40}
 						sx = menu_cols.get(m_hdr, 2)
-						if sx <= mx <= sx + 54 and 2 <= my <= 12:
+						if sx <= mx <= sx + 54 and 2 <= my <= 13:
 							app_state["active_menu_item_idx"] = my - 2
 							key_stroke = 10	 # Trigger Enter on the clicked dropdown item
 						else:
@@ -1566,6 +1566,13 @@ def main_orchestration_loop(stdscr):
 					ctx["dirty"] = True
 				continue
 
+			elif key_stroke in (ord('r'), ord('R')) or key_char in ('r', 'R'):
+				bam_mgr = ctx.get("bam_manager")
+				if bam_mgr and hasattr(bam_mgr, "reverse_bam"):
+					bam_mgr.reverse_bam()
+					ctx["dirty"] = True
+				continue
+
 			elif key_stroke == ord('w') or key_char == 'w' or key_char == 'W':
 				# INTERCEPT THE W KEY COMMIT WRITE PASS ACTION ROUTINE!
 				bam_mgr = ctx.get("bam_manager")
@@ -1593,12 +1600,19 @@ def main_orchestration_loop(stdscr):
 					if conf_key in ('y', 'Y'):
 						# User confirmed! Tell BAM manager to pack the bit arrays and write back to disk!
 						bam_mgr.flush_bam_changes_to_media()
-						
-						# Dynamically synchronize your master driver's listing stats in real-time
 						active_handler = bam_mgr.driver
-						if active_handler and hasattr(active_handler, "list_directory"):
-							active_handler.list_directory()
-							
+						if active_handler:
+							if hasattr(active_handler, "mount"):
+								active_handler.mount()
+							if hasattr(active_handler, "list_directory"):
+								active_handler.list_directory()
+							new_free = bam_mgr.count_free_blocks(use_historical=False)
+							active_handler.free_sectors_count = new_free
+							t_side = app_state.get("active_side", "left")
+							t_panel = app_state.get(t_side, {})
+							t_panel["file_list"] = getattr(active_handler, "file_list", [])
+							t_panel["free_sectors_count"] = new_free
+							t_panel["disk_label_msg"] = getattr(active_handler, "disk_label_msg", "")
 						ctx["dirty"] = False
 						app_state["command_buffer"] = "SUCCESS: BAM maps written securely to disk container files metadata."
 					else:
@@ -1747,6 +1761,8 @@ def main_orchestration_loop(stdscr):
 				dc_show, _, dc_lbl, _ = DiskCopyEngine.get_disk_copy_menu_state(app_state, "left" if m_idx == 0 else "right")
 				if dc_show:
 					items.append(dc_lbl)
+				if DiskValidatorEngine.can_validate_panel(live_panel_state):
+					items.append(" Validate Disk ")
 
 
 			elif m_idx == 1:
@@ -1845,6 +1861,15 @@ def main_orchestration_loop(stdscr):
 							progress_cb=lambda m: tui_show_copy_progress(stdscr, 1, 1, m)
 						)
 						app_state["command_buffer"] = msg
+						continue
+					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Validate Disk" in items[i_idx]:
+						target_side = "left" if m_idx == 0 else "right"
+						app_state["menu_mode"] = "PANELS"
+						if tui_confirm_delete(stdscr, "Validate Disk? Unclosed splat files will be scratched and BAM rebuilt."):
+							_, msg = DiskValidatorEngine.validate_disk(app_state[target_side])
+							app_state["command_buffer"] = msg
+						else:
+							app_state["command_buffer"] = "Validate Disk cancelled."
 						continue
 
 					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items):

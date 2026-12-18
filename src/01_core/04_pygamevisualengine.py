@@ -695,6 +695,9 @@ class PygameVisualEngine:
 					dc_show, _, dc_lbl, _ = DiskCopyEngine.get_disk_copy_menu_state(global_tui_state, "left" if m_idx == 0 else "right")
 					if dc_show:
 						items.append(dc_lbl)
+					if DiskValidatorEngine.can_validate_panel(active_p_dict):
+						items.append(" Validate Disk ")
+
 
 					elif m_idx == 1:
 						items = [" View File ", " Copy File ", " Delete ", " File Info "]

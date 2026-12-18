@@ -1,4 +1,5 @@
 C64_File_Explorer - A Python program to perform various functions on C64 disk images and files! (v2.0.0)
+
 Users may now download and run a standalone executable instead of installing Python.
 Check out the releases page on the right side of the main repo page.
 
@@ -35,24 +36,40 @@ The sector/editor and BAM however are able to make changes
 
 Currently working functions:
 
+	Option to create a working .D64, .G64, .D71, .D81, D2M, .D4M, .DNP and .DHD disk image
+	
+	Options for the .d2m, .d4m, and .dhd images to create, delete and clean up supported partitions
+	NOTE: The cleanup option is made to relocate all existing partitions, in case a deleted partition left
+	a free space between existing partitions.
+	
 	Able to browse nested disk images, copy inside of them. As a test, I was able to have a CMD-HD .dhd   
 	image, which stacked inside of each other: .dhd > .d4m > .d2m > .d81 > .d71 > a .g64 disk image. And  
 	copied a file into the .g64 image. It successfully wrote the changes into each image backwards. Why  
 	would you need this? Probably not, but it certainly was an achievement to get to this point!
-		
+	
+	As mentioned above, you can copy files into disk images as well as delete them.
+	
 	A track/sector editor for all disk images. Supports following sector links by the cursor 
 	location. You can enter text or change bytes as a hex value.
 	
-	Support on DNP's/native partitions including being able to go into subdirectories
+	Support on DNP's/native partitions including making, deleting and exploring their subdirectories.
 	
 	Able to make 1581 subdirectory/partitions on 1581 disk images. This is a visual wizard that lets you see 
 	where you can start a partition, then choose the ending. You can then go inside that partition and make 
 	one or more partitions the are nested inside.
 	
+	A file info option which lets you see/change a file type (if on a CBM mounted disk image), see the file size
+	in both CBM blocks and conventional sizes, see a file (assumed) memory load address as well as the C64 memory
+	address range if the file was loaded into the load address, and the file's Track & sector loading chain
+	(if on a CBM disk image).
+	
 	And the BAM editor below will show you the BAM for the partition you are currently in. A BAM (Block 
 	Allocation Map editor) - Allows you to examine the BAM on any of the disk image formats (except for DHD 
 	which does not have a BAM). You can navigate the BAM, to see sectors that are allocated or not and change 
 	them if you wish. The BAM display even supports DNP images. I'm not aware of another utility that does this)
+	
+	Some working mouse support, for the files/directories, menus, and bottom bar options with more plans to add
+	more support as progress moves forward.
 	
 	File viewers: 
 	ASCII viewer 
@@ -65,14 +82,23 @@ Currently working functions:
 	A HEX display viewer - Allows you to examine a file at the binary level as both hex and text display. 
 	
 	Currently it also supports .LNX (lynx) archive files, as well as standard zip-code (4pack) and 6-pack archives.
+	
+	A 1541 (D64 and G64) disk image to 1541 disk image copier (mostly used to copy a whole disk image from a zipcode
+	archive to a created .d64 or .g64 disk image.
+	
 	There also is a graphical (pygame) visual mode, which is intended to have all of the same features as the 
 	text/curses standard display. It's planned to have this be able to handle displaying PETSCII text files 
 	without needing to install the C64 Mono Pro.ttf font
 
- This is still a work in progress. Some other features I have planned to include: A BASIC program display option,
- An ML disassembler viewer, as well as Home and End keys to quickly move to the top or bottom of lists,
- Change file types, and Support for other archive formats including ARC, LBR, WRA, SDA and SFX There might be more 
- to come as I progress further along!
+ This is still a work in progress. Some other features I have planned to include: 
+ A BASIC program display option plus inport/export between a tokenized BASIC program to a print/viewable format
+ An ML disassembler viewer
+ Add it so Home and End keys to quickly move to the top or bottom of lists
+ Support for other archive formats including ARC, LBR, WRA, SDA and SFX.
+ Import/Export CMD partitions (1541,1571, 1581, and Native) to/from .d64/.g64, .d71, .d81 and .dnp images
+ (NOTE: CMD 1541 partitions only support tracks 1-35 with standard sector data. Some .d64/.g64 can contain extended track 36-40 data
+ that will be skipped if encountered. Additionally, most .G64 contain custom data that a 1541 partition cannot support)
+ There might be more to come as I progress further along!
 
  Screenshots:
  TUI mode: Dual-pane explorer windows (currently showing a mounted .G64 disk image on the left pane, and a 

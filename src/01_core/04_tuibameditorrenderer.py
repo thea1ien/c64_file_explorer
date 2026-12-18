@@ -82,7 +82,7 @@ class TUIBAMEditorRenderer:
 				
 				stdscr.addstr(6 + v_row, x_pos, display_token, attr)
 
-		stdscr.addstr(max_y - 2, 4, "CONTROLS: ARROWS/WASD = Move | SPACE = Toggle | W = Write Changes | Q/ESC = Exit", curses.A_DIM)
+		stdscr.addstr(max_y - 2, 4, "CONTROLS: ARROWS/WASD = Move | SPACE = Toggle | R = Reverse | W = Write | Q/ESC = Exit", curses.A_DIM)
 		stdscr.refresh()
 
 

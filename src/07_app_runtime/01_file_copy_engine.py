@@ -69,8 +69,14 @@ class FileCopyEngine:
 		"""Refreshes the destination panel's file list and free space counter."""
 		if panel_dict.get("is_in_container") and panel_dict.get("vfs_handler"):
 			h = panel_dict["vfs_handler"]
-			panel_dict["file_list"] = h.list_directory()
+			if hasattr(h, "mount"):
+				h.mount()
+			res_fl = h.list_directory()
+			if isinstance(res_fl, list):
+				h.file_list = res_fl
+			panel_dict["file_list"] = getattr(h, "file_list", [])
 			panel_dict["free_sectors_count"] = getattr(h, "free_sectors_count", 0)
+			panel_dict["disk_label_msg"] = getattr(h, "disk_label_msg", panel_dict.get("disk_label_msg", ""))
 			if panel_dict["file_list"]:
 				for node in panel_dict["file_list"]:
 					nm = node.get("name", "")

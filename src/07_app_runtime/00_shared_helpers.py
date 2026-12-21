@@ -1742,38 +1742,9 @@ def main_orchestration_loop(stdscr):
 			# Evaluate current menu target panel parameters cleanly
 			show_editor = live_panel_state.get("is_in_container", False) and menu_handler is not None and not live_panel_state.get("no_sector_editor", False) and getattr(menu_handler, "format_type", "") not in ("D2M", "D4M", "DHD")
 			
-			if m_idx == 0 or m_idx == 4:
-				if show_editor:
-					fmt = getattr(menu_handler, "format_type", "HOST")
-					items = [" Rescan Directory ", " View Sector Editor ", " View BAM Editor "]
-					if fmt == "G64":
-						items.append(" View GCR Stream ")
-					if fmt == "D81":
-						items.append(" Create 1581 Partition ")
-				else:
-					items = [" Rescan Directory "]
-				if ImageCreatorEngine.is_panel_writable(live_panel_state):
-					items.append(" Create Image ")
-				if CMDPartitionManager.is_cmd_pt_view(live_panel_state):
-					items.extend([" Create New Partition ", " Delete Partition ", " Partition Cleanup "])
-				if SubdirCreatorEngine.get_panel_mkdir_mode(live_panel_state) is not None:
-					items.append(" Make Subdir ")
-				dc_show, _, dc_lbl, _ = DiskCopyEngine.get_disk_copy_menu_state(app_state, "left" if m_idx == 0 else "right")
-				if dc_show:
-					items.append(dc_lbl)
-				if DiskValidatorEngine.can_validate_panel(live_panel_state):
-					items.append(" Validate Disk ")
-
-
-			elif m_idx == 1:
-				items = [" View File ", " Copy File ", " Delete ", " File Info "]
-			elif m_idx == 2:
-				items = [" Mount Archive ", " Run Script Macro "]
-			elif m_idx == 3:
-				items = [" Settings ", " Dev Mode ", " ───────────────── ", " Credits Info "]
-			else:
+			items = TUIDropDownMenu.build_menu_items(m_idx, app_state)
+			if not items:
 				items = [" Close Sub-Menu "]
-			items = TUIDropDownMenu.format_aligned_menu_items(items)
 
 			if key_stroke == curses.KEY_LEFT:
 				app_state["active_menu_header_idx"] = (m_idx - 1) % 5
@@ -1790,6 +1761,9 @@ def main_orchestration_loop(stdscr):
 				app_state["active_menu_item_idx"] = (i_idx + 1) % len(items)
 				continue
 			elif key_stroke == 10 or key_stroke == 13 or key_stroke == 343:
+				if i_idx < 0 or i_idx >= len(items):
+					app_state["menu_mode"] = "PANELS"
+					continue
 				if "─────" in items[i_idx]:
 					continue
 				# Close the menu overlay since an action choice has been made
@@ -1804,6 +1778,25 @@ def main_orchestration_loop(stdscr):
 						continue
 					elif m_idx == 3 and i_idx == 3:
 						TUIDropDownMenu.show_credits_popup(stdscr)
+						continue
+					elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Rescan Directory" in items[i_idx]:
+						target_side = "left" if m_idx == 0 else "right"
+						t_p = app_state[target_side]
+						app_state["menu_mode"] = "PANELS"
+						if t_p.get("is_in_container") and t_p.get("vfs_handler"):
+							vh = t_p["vfs_handler"]
+							if hasattr(vh, "mount"):
+								vh.mount()
+							if hasattr(vh, "list_directory"):
+								res_fl = vh.list_directory()
+								if isinstance(res_fl, list):
+									vh.file_list = res_fl
+							t_p["file_list"] = getattr(vh, "file_list", [])
+							t_p["free_sectors_count"] = getattr(vh, "free_sectors_count", t_p.get("free_sectors_count", 0))
+							t_p["disk_label_msg"] = getattr(vh, "disk_label_msg", t_p.get("disk_label_msg", ""))
+						else:
+							FileCopyEngine._refresh_panel_view(t_p)
+						app_state["command_buffer"] = f"Rescanned {target_side.upper()} panel."
 						continue
 					elif (m_idx == 0 or m_idx == 4) and i_idx == 1 and show_editor:
 						# View Sector Editor action chosen

@@ -42,6 +42,44 @@ class TUIDropDownMenu:
 		return formatted
 
 	@staticmethod
+	def build_menu_items(menu_idx, global_tui_state=None, panel_state=None):
+		"""Single source of truth for Left, File, Command, Options, and Right menus across TUI & Pygame."""
+		current_view_side = "left" if menu_idx == 0 else "right" if menu_idx == 4 else global_tui_state.get("active_side", "left") if global_tui_state else "left"
+		true_panel = global_tui_state[current_view_side] if global_tui_state else (panel_state or {})
+		show_sector_editor = true_panel.get("is_in_container", False) and not true_panel.get("no_sector_editor", False) and getattr(true_panel.get("vfs_handler"), "format_type", "") not in ("D2M", "D4M", "DHD")
+
+		menu_items = []
+		if menu_idx == 0 or menu_idx == 4:
+			if show_sector_editor:
+				handler = true_panel.get("vfs_handler")
+				fmt = getattr(handler, "format_type", "HOST") if handler else "HOST"
+				menu_items = [" Rescan Directory ", " View Sector Editor ", " View BAM Editor "]
+				if fmt == "G64":
+					menu_items.append(" View GCR Stream ")
+				if fmt == "D81":
+					menu_items.append(" Create 1581 Partition ")
+			else:
+				menu_items = [" Rescan Directory "]
+			if ImageCreatorEngine.is_panel_writable(true_panel):
+				menu_items.append(" Create Image ")
+			if CMDPartitionManager.is_cmd_pt_view(true_panel):
+				menu_items.extend([" Create New Partition ", " Delete Partition ", " Partition Cleanup "])
+			if SubdirCreatorEngine.get_panel_mkdir_mode(true_panel) is not None:
+				menu_items.append(" Make Subdir ")
+			dc_show, _, dc_lbl, _ = DiskCopyEngine.get_disk_copy_menu_state(global_tui_state, "left" if menu_idx == 0 else "right")
+			if dc_show:
+				menu_items.append(dc_lbl)
+			if DiskValidatorEngine.can_validate_panel(true_panel):
+				menu_items.append(" Validate Disk ")
+		elif menu_idx == 1:
+			menu_items = [" View File ", " Copy File ", " Delete ", " File Info "]
+		elif menu_idx == 2:
+			menu_items = [" Mount Archive ", " Run Script Macro "]
+		elif menu_idx == 3:
+			menu_items = [" Settings ", " Dev Mode ", " ─────────────── ", " Credits Info "]
+		return TUIDropDownMenu.format_aligned_menu_items(menu_items)
+
+	@staticmethod
 	def draw_menu_card(stdscr, menu_idx, active_item_idx, panel_state, global_tui_state=None):
 		menu_columns = {0: 2, 1: 10, 2: 18, 3: 29, 4: 40}
 		start_x = menu_columns[menu_idx]
@@ -56,46 +94,8 @@ class TUIDropDownMenu:
 		no_editor_flag = true_panel.get("no_sector_editor", False)
 		show_sector_editor = true_panel.get("is_in_container", False) and not true_panel.get("no_sector_editor", False) and getattr(true_panel.get("vfs_handler"), "format_type", "") not in ("D2M", "D4M", "DHD")
 
-
 		menu_items = []
-		if menu_idx == 0 or menu_idx == 4:
-			if show_sector_editor:
-				# 1. RESOLVE THE ACTIVE FILE SYSTEM FORMAT LAYER
-				handler = true_panel.get("vfs_handler")
-				fmt = getattr(handler, "format_type", "HOST") if handler else "HOST"
-				
-				# 2. BUILD CONTEXT-AWARE DROP-DOWN MENU ARRAYS
-				# Start with your universal base options available for all configurations
-				menu_items = [" Rescan Directory ", " View Sector Editor ", " View BAM Editor "]
-				
-				# EXCLUSIVE GUARD: Show 'GCR Stream Viewer' ONLY if a true G64 image is mounted! [1.1]
-				if fmt == "G64":
-					menu_items.append(" View GCR Stream ")
-					
-				# EXCLUSIVE GUARD: Show 'Create 1581 Partition' ONLY if a D81 image is mounted! [1.13]
-				if fmt == "D81":
-					menu_items.append(" Create 1581 Partition ")
-			else:
-					menu_items = [" Rescan Directory "]
-			if ImageCreatorEngine.is_panel_writable(true_panel):
-				menu_items.append(" Create Image ")
-			if CMDPartitionManager.is_cmd_pt_view(true_panel):
-				menu_items.extend([" Create New Partition ", " Delete Partition ", " Partition Cleanup "])
-			if SubdirCreatorEngine.get_panel_mkdir_mode(true_panel) is not None:
-				menu_items.append(" Make Subdir ")
-			dc_show, _, dc_lbl, _ = DiskCopyEngine.get_disk_copy_menu_state(global_tui_state, "left" if menu_idx == 0 else "right")
-			if dc_show:
-				menu_items.append(dc_lbl)
-			if DiskValidatorEngine.can_validate_panel(true_panel):
-				menu_items.append(" Validate Disk ")
-
-		elif menu_idx == 1:
-			menu_items = [" View File ", " Copy File ", " Delete ", " File Info "]
-		elif menu_idx == 2:
-			menu_items = [" Mount Archive ", " Run Script Macro "]
-		elif menu_idx == 3:
-			menu_items = [" Settings ", " Dev Mode ", " ───────────────── ", " Credits Info "]
-		menu_items = TUIDropDownMenu.format_aligned_menu_items(menu_items)
+		menu_items = TUIDropDownMenu.build_menu_items(menu_idx, global_tui_state, panel_state)
 
 		# FIXED: Guard check and geometry dimension variables restored cleanly! [1.26]
 		if not menu_items: 

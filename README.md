@@ -1,7 +1,7 @@
-C64_File_Explorer - A Python program to perform various functions on C64 disk images and files! (v2.0.0)
+C64_File_Explorer - A Python program to perform various functions on C64 disk images and files! (v2.0.6)
 
 Users may now download and run a standalone executable instead of installing Python.
-Check out the releases page on the right side of the main repo page.
+Check out the releases page on the right side of the main repo page for executables for Windows x64, Linux x64, macOS Intel and macOS Silicon
 
 NOTE: This program is still in BETA. While some features do work, others do not work at all or may work incorrectly. Before testing this on any image files, please make sure you have a backup just in case!!
 If you are simply wanting to run the program, you only need the main file c64_file_explorer.py. Otherwise it's broken up by the individual source
@@ -31,12 +31,12 @@ Currently the program has a dual-pane explorer setup (similar to Norton Commande
 	DHD - CMD Hard Drive disk image
 
 
- 
-The sector/editor and BAM however are able to make changes
 
 Currently working functions:
 
 	Option to create a working .D64, .G64, .D71, .D81, D2M, .D4M, .DNP and .DHD disk image
+	
+	Windows users can user the explorer panes to back out of the current root drive to a list of available drive letters.
 	
 	Options for the .d2m, .d4m, and .dhd images to create, delete and clean up supported partitions
 	NOTE: The cleanup option is made to relocate all existing partitions, in case a deleted partition left
@@ -67,6 +67,12 @@ Currently working functions:
 	Allocation Map editor) - Allows you to examine the BAM on any of the disk image formats (except for DHD 
 	which does not have a BAM). You can navigate the BAM, to see sectors that are allocated or not and change 
 	them if you wish. The BAM display even supports DNP images. I'm not aware of another utility that does this)
+	I've also added a new option to reverse/inverse the current BAM. Any easy way to either mark a completely empty
+	BAM to being almost full, or if you accidently confused the USED and FREE sectors.
+	
+	A validate disk option - Unlike a normal disk valiation, this safely cleans up unclosed "splat" files and
+	rebuilds accurate BAM bitmaps while protecting GEOS border/info blocks, REL side-sector chains, VLIR records, 
+	and nested DNP/D81 directory boundaries
 	
 	Some working mouse support, for the files/directories, menus, and bottom bar options with more plans to add
 	more support as progress moves forward.
@@ -78,7 +84,8 @@ Currently working functions:
 	job.) 
 	True PETSCII viewer (this requires that you have the C64 Mono Pro.ttf font that was released by Style.
 	It must be installed and set as the active font for your terminal) 
-	https://style64.org/release/c64-truetype-v1.2.1-style 
+	https://style64.org/release/c64-truetype-v1.2.1-style
+	
 	A HEX display viewer - Allows you to examine a file at the binary level as both hex and text display. 
 	
 	Currently it also supports .LNX (lynx) archive files, as well as standard zip-code (4pack) and 6-pack archives.
@@ -87,11 +94,11 @@ Currently working functions:
 	archive to a created .d64 or .g64 disk image.
 	
 	There also is a graphical (pygame) visual mode, which is intended to have all of the same features as the 
-	text/curses standard display. It's planned to have this be able to handle displaying PETSCII text files 
+	text/curses standard display. It's primary purpose is to have this be able to handle displaying PETSCII text files 
 	without needing to install the C64 Mono Pro.ttf font
 
  This is still a work in progress. Some other features I have planned to include: 
- A BASIC program display option plus inport/export between a tokenized BASIC program to a print/viewable format
+ A BASIC program display option plus import/export between a tokenized BASIC program to a print/viewable format
  An ML disassembler viewer
  Add it so Home and End keys to quickly move to the top or bottom of lists
  Support for other archive formats including ARC, LBR, WRA, SDA and SFX.
@@ -121,6 +128,6 @@ Pygame visual mode: Dual-pane showing a mounted .lnx file on the left and a .d81
 partition/subdirectory.
 <img width="759" height="485" alt="image" src="https://github.com/user-attachments/assets/6c07fbcc-2daa-4d53-b07e-103a9ef038b6" />
 
-Pygame visual mode: Showing off the it's PETSCII file viewer mode (no extra font needed)
+Pygame visual mode: Showing off the Pygame PETSCII file viewer mode (no extra font needed)
 <img width="757" height="483" alt="image" src="https://github.com/user-attachments/assets/8d74ddda-1190-4921-8951-87420ffac531" />
 

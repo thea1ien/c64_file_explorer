@@ -1,8 +1,8 @@
 {
-    "version": "2.0.4",
+    "version": "2.0.5",
     "visual_mode": "PETSCII",
     "respect_cbm_extensions": true,
-    "default_cbm_filetype": "SEQ",
+    "default_cbm_filetype": "PRG",
     "override_cmd_hd_max_size": false,
     "custom_cmd_hd_size_str": "8G",
     "custom_cmd_hd_blocks_value": 16777216,

@@ -156,13 +156,37 @@ class SharedVFSController:
 		if sel_item["name"] == "..":
 			if panel.get("is_in_container"):
 				vfs_obj = panel["vfs_handler"]
-				
-				# Format-aware verification splits .d64 flat sectors from complex nested .dnp partitions
+
+				def _pop_to_parent_vfs(child_h):
+					p_dhd = getattr(child_h, "parent_dhd_handler", None)
+					p_vfs = getattr(child_h, "parent_vfs_handler", None)
+					parent_h = p_dhd if p_dhd is not None else p_vfs
+					if parent_h is None:
+						return False
+					if hasattr(parent_h, "list_directory"):
+						fl_p = parent_h.list_directory()
+						if isinstance(fl_p, list):
+							parent_h.file_list = fl_p
+					panel["vfs_handler"] = parent_h
+					panel["file_list"] = getattr(parent_h, "file_list", [])
+					panel["disk_label_msg"] = getattr(parent_h, "disk_label_msg", panel.get("disk_label_msg", ""))
+					panel["free_sectors_count"] = getattr(parent_h, "free_sectors_count", 0)
+					panel["read_only_container"] = bool(getattr(parent_h, "read_only", False))
+					panel["no_sector_editor"] = bool(getattr(parent_h, "no_sector_editor", False) or getattr(parent_h, "format_type", "") in ("D2M", "D4M", "DHD"))
+					panel["active_partition_prefix"] = ""
+					p_name = getattr(child_h, "parent_vfs_name", "") or getattr(parent_h, "archive_name", "")
+					panel["current_path"] = f"VFS://{os.path.basename(p_name) if p_name else panel.get('archive_root', '')}"
+					panel["highlight_index"] = 0
+					panel["top_visible_row"] = 0
+					return True
+
+				# Format-aware verification splits .dnp subdirectories from flat disk images
 				if "DNP" in vfs_obj.__class__.__name__ or hasattr(vfs_obj, "dnp_h"):
 					inner_h = getattr(vfs_obj, "dnp_h", vfs_obj)
-					
-					# FIXED: If we are already at the top layer of the archive, back out completely into the local computer!
-					if inner_h.current_track == 1 and inner_h.current_sector == 1 or inner_h.current_path == "":
+					# If at root of DNP/NAT partition, pop to parent VFS/DHD if nested, else exit to Host OS
+					if (inner_h.current_track == 1 and inner_h.current_sector == 1) or inner_h.current_path == "":
+						if _pop_to_parent_vfs(vfs_obj) or _pop_to_parent_vfs(inner_h):
+							return True
 						panel["current_path"] = panel["backed_host_path"]
 						panel["file_list"] = HostSystemScanner.scan_directory(panel["backed_host_path"])
 						panel["free_space_msg"] = TUIController.get_host_free_space_string(panel["backed_host_path"])
@@ -174,14 +198,13 @@ class SharedVFSController:
 						panel["highlight_index"] = 0
 						panel["top_visible_row"] = 0
 						return True
-						
+
 					current_blk = inner_h.read_virtual_sector(inner_h.current_track, inner_h.current_sector)
-					
 					parent_track = int(current_blk[34])
 					parent_sector = int(current_blk[35])
 					grandparent_track = int(current_blk[36])
 					grandparent_sector = int(current_blk[37])
-					
+
 					if parent_track == grandparent_track and parent_sector == grandparent_sector:
 						inner_h.current_track = 1
 						inner_h.current_sector = 1
@@ -190,9 +213,8 @@ class SharedVFSController:
 						inner_h.current_track = parent_track
 						inner_h.current_sector = parent_sector
 						path_segments = inner_h.current_path.split("\\")
-						# FIXED: Drops "ROOT" placeholder completely to prevent path array bloat
 						inner_h.current_path = "\\".join(path_segments[:-1]) if len(path_segments) > 1 else ""
-						
+
 					base_vfs = panel.get("active_partition_prefix") or f"VFS://{panel['archive_root']}"
 					if inner_h.current_path == "" or inner_h.current_path == "\\":
 						panel["current_path"] = base_vfs
@@ -202,7 +224,9 @@ class SharedVFSController:
 					panel["file_list"] = TUIController.mine_dnp_entries(inner_h, inner_h.current_track, inner_h.current_sector)
 					SharedVFSController._sync_dnp_header_label(panel, app_state, inner_h)
 				else:
-					# Clean .d64 exit strategy: drop back directly into the physical host path location
+					# Non-DNP container (D64, G64, D71, D81, LNX, etc.): pop 1 level if nested, else exit to Host OS
+					if _pop_to_parent_vfs(vfs_obj):
+						return True
 					panel["current_path"] = panel["backed_host_path"]
 					panel["file_list"] = HostSystemScanner.scan_directory(panel["backed_host_path"])
 					panel["free_space_msg"] = TUIController.get_host_free_space_string(panel["backed_host_path"])

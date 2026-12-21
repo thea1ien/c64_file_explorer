@@ -1004,13 +1004,37 @@ class SharedVFSController:
 		if sel_item["name"] == "..":
 			if panel.get("is_in_container"):
 				vfs_obj = panel["vfs_handler"]
-				
-				# Format-aware verification splits .d64 flat sectors from complex nested .dnp partitions
+
+				def _pop_to_parent_vfs(child_h):
+					p_dhd = getattr(child_h, "parent_dhd_handler", None)
+					p_vfs = getattr(child_h, "parent_vfs_handler", None)
+					parent_h = p_dhd if p_dhd is not None else p_vfs
+					if parent_h is None:
+						return False
+					if hasattr(parent_h, "list_directory"):
+						fl_p = parent_h.list_directory()
+						if isinstance(fl_p, list):
+							parent_h.file_list = fl_p
+					panel["vfs_handler"] = parent_h
+					panel["file_list"] = getattr(parent_h, "file_list", [])
+					panel["disk_label_msg"] = getattr(parent_h, "disk_label_msg", panel.get("disk_label_msg", ""))
+					panel["free_sectors_count"] = getattr(parent_h, "free_sectors_count", 0)
+					panel["read_only_container"] = bool(getattr(parent_h, "read_only", False))
+					panel["no_sector_editor"] = bool(getattr(parent_h, "no_sector_editor", False) or getattr(parent_h, "format_type", "") in ("D2M", "D4M", "DHD"))
+					panel["active_partition_prefix"] = ""
+					p_name = getattr(child_h, "parent_vfs_name", "") or getattr(parent_h, "archive_name", "")
+					panel["current_path"] = f"VFS://{os.path.basename(p_name) if p_name else panel.get('archive_root', '')}"
+					panel["highlight_index"] = 0
+					panel["top_visible_row"] = 0
+					return True
+
+				# Format-aware verification splits .dnp subdirectories from flat disk images
 				if "DNP" in vfs_obj.__class__.__name__ or hasattr(vfs_obj, "dnp_h"):
 					inner_h = getattr(vfs_obj, "dnp_h", vfs_obj)
-					
-					# FIXED: If we are already at the top layer of the archive, back out completely into the local computer!
-					if inner_h.current_track == 1 and inner_h.current_sector == 1 or inner_h.current_path == "":
+					# If at root of DNP/NAT partition, pop to parent VFS/DHD if nested, else exit to Host OS
+					if (inner_h.current_track == 1 and inner_h.current_sector == 1) or inner_h.current_path == "":
+						if _pop_to_parent_vfs(vfs_obj) or _pop_to_parent_vfs(inner_h):
+							return True
 						panel["current_path"] = panel["backed_host_path"]
 						panel["file_list"] = HostSystemScanner.scan_directory(panel["backed_host_path"])
 						panel["free_space_msg"] = TUIController.get_host_free_space_string(panel["backed_host_path"])
@@ -1022,14 +1046,13 @@ class SharedVFSController:
 						panel["highlight_index"] = 0
 						panel["top_visible_row"] = 0
 						return True
-						
+
 					current_blk = inner_h.read_virtual_sector(inner_h.current_track, inner_h.current_sector)
-					
 					parent_track = int(current_blk[34])
 					parent_sector = int(current_blk[35])
 					grandparent_track = int(current_blk[36])
 					grandparent_sector = int(current_blk[37])
-					
+
 					if parent_track == grandparent_track and parent_sector == grandparent_sector:
 						inner_h.current_track = 1
 						inner_h.current_sector = 1
@@ -1038,9 +1061,8 @@ class SharedVFSController:
 						inner_h.current_track = parent_track
 						inner_h.current_sector = parent_sector
 						path_segments = inner_h.current_path.split("\\")
-						# FIXED: Drops "ROOT" placeholder completely to prevent path array bloat
 						inner_h.current_path = "\\".join(path_segments[:-1]) if len(path_segments) > 1 else ""
-						
+
 					base_vfs = panel.get("active_partition_prefix") or f"VFS://{panel['archive_root']}"
 					if inner_h.current_path == "" or inner_h.current_path == "\\":
 						panel["current_path"] = base_vfs
@@ -1050,7 +1072,9 @@ class SharedVFSController:
 					panel["file_list"] = TUIController.mine_dnp_entries(inner_h, inner_h.current_track, inner_h.current_sector)
 					SharedVFSController._sync_dnp_header_label(panel, app_state, inner_h)
 				else:
-					# Clean .d64 exit strategy: drop back directly into the physical host path location
+					# Non-DNP container (D64, G64, D71, D81, LNX, etc.): pop 1 level if nested, else exit to Host OS
+					if _pop_to_parent_vfs(vfs_obj):
+						return True
 					panel["current_path"] = panel["backed_host_path"]
 					panel["file_list"] = HostSystemScanner.scan_directory(panel["backed_host_path"])
 					panel["free_space_msg"] = TUIController.get_host_free_space_string(panel["backed_host_path"])
@@ -2323,6 +2347,12 @@ class PygameVisualEngine:
 				for ev in pygame.event.get():
 					if ev.type == pygame.QUIT:
 						return False
+					if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
+						mx_c, my_c = ev.pos
+						if py + char_h * (4 + len(lines)) <= my_c < py + char_h * (5 + len(lines)):
+							if mx_c < px + (pw // 2):
+								return True
+							return False
 					if ev.type == pygame.KEYDOWN:
 						if ev.key == pygame.K_y: return True
 						if ev.key in (pygame.K_n, pygame.K_ESCAPE): return False
@@ -2493,7 +2523,18 @@ class PygameVisualEngine:
 										f_out.write(img_bytes)
 									global_tui_state["command_buffer"] = f"SUCCESS: Created '{raw_fn}' ({len(img_bytes)} bytes)."
 
-							FileCopyEngine._refresh_panel_view(panel)
+							if panel.get("is_in_container") and panel.get("vfs_handler"):
+								vh = panel["vfs_handler"]
+								if hasattr(vh, "list_directory"):
+									res_fl = vh.list_directory()
+									if isinstance(res_fl, list):
+										vh.file_list = res_fl
+								panel["file_list"] = getattr(vh, "file_list", [])
+								panel["free_sectors_count"] = getattr(vh, "free_sectors_count", panel.get("free_sectors_count", 0))
+								panel["disk_label_msg"] = getattr(vh, "disk_label_msg", panel.get("disk_label_msg", ""))
+							else:
+								FileCopyEngine._refresh_panel_view(panel)
+							pygame.event.clear()
 							return True
 						elif ev.unicode and ev.unicode.isprintable():
 							ch = ev.unicode
@@ -2770,6 +2811,37 @@ class PygameVisualEngine:
 				for ev in pygame.event.get():
 					if ev.type == pygame.QUIT:
 						return False
+					if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
+						mx_i, my_i = ev.pos
+						ci_x, ci_y = mx_i // char_w, my_i // char_h
+						if ci_y == 14:
+							bx = 8
+							for idx_b, act_b in enumerate(actions):
+								lbl_b = "[ Change File Type ]" if act_b == "CHANGE_TYPE" else ("[ Display File Chain ]" if act_b == "SHOW_CHAIN" else "[ Close ]")
+								bw_c = len(lbl_b)
+								if bx <= ci_x < bx + bw_c:
+									act_idx = idx_b
+									selecting_type = False
+									chosen_b = actions[act_idx]
+									if chosen_b == "CHANGE_TYPE":
+										selecting_type = True
+									elif chosen_b == "SHOW_CHAIN":
+										chain_list, loop_ts = FileInfoEngine.trace_file_chain(info)
+										chain_scroll = 0
+										show_chain = True
+									else:
+										return True
+									break
+								bx += bw_c + 2
+						elif selecting_type and ci_y == 16 and 8 <= ci_x < 72:
+							new_b = type_opts[type_idx]["byte"]
+							ok, msg = FileInfoEngine.change_cbm_file_type(panel, info, new_b)
+							selecting_type = False
+							status_banner = msg
+							if ok:
+								info = FileInfoEngine.inspect_selected_item(panel) or info
+						elif ci_y == 23 or not (6 <= ci_x < 74 and 4 <= ci_y < 25):
+							return True
 					if ev.type == pygame.KEYDOWN:
 						status_banner = ""
 						if ev.key == pygame.K_ESCAPE:
@@ -2809,6 +2881,206 @@ class PygameVisualEngine:
 								else:
 									return True
 
+		def pg_help_modal():
+			lines = [
+				" [TAB]			 Switch Active Left / Right Panel",
+				" [ENTER]		 Open Folder / Mount Image / Run Action",
+				" [ESC] / [..]	 Step Back / Unmount Container",
+				" [F1]			 Show This Quick Reference Help",
+				" [F2] / [F9]	 Open Left / Right Context Pull-Down Menu",
+				" [F3]			 View File (ASCII / Commodore PETSCII / Hex)",
+				" [F4]			 Open Sector Editor (Mounted Disk / Partition)",
+				" [F5]			 Copy File(s) Across Panels",
+				" [F7]			 Make Subdir (Host/DNP) or 1581 Partition (D81)",
+				" [F8] / [DEL]	 Delete File / Subdir / 1581 Partition",
+				" [CTRL+G]		 File Info Inspector / Change Type / Trace Chain",
+				" [F10]			 Exit Application",
+			]
+			px, py, pw, ph = char_w * 5, char_h * 5, char_w * 70, char_h * 20
+			pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
+			pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
+			screen.blit(font_obj.render(" C64 FILE EXPLORER - KEYBOARD & MOUSE REFERENCE", True, (255, 255, 85)), (px + char_w * 2, py + char_h))
+			screen.blit(font_obj.render("-" * 66, True, (170, 255, 238)), (px + char_w * 2, py + char_h * 2))
+			for idx_h, l_h in enumerate(lines):
+				screen.blit(font_obj.render(l_h[:66], True, (255, 255, 255)), (px + char_w * 2, py + char_h * (4 + idx_h)))
+			screen.blit(font_obj.render(" Press [ESC], [ENTER], or Click to Close ", True, (170, 255, 255)), (px + char_w * 14, py + char_h * 17))
+			pygame.display.flip()
+			while True:
+				for ev in pygame.event.get():
+					if ev.type == pygame.QUIT:
+						return False
+					if ev.type == pygame.MOUSEBUTTONDOWN or (ev.type == pygame.KEYDOWN and ev.key in (pygame.K_ESCAPE, pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE, pygame.K_F1)):
+						pygame.event.clear()
+						return True
+
+		def pg_d81_partition_wizard(target_side):
+			panel = global_tui_state[target_side]
+			h_inst = panel.get("vfs_handler")
+			if not panel.get("is_in_container") or not h_inst or getattr(h_inst, "format_type", "") != "D81":
+				global_tui_state["command_buffer"] = "ALERT: Mount a 1581 (.d81) image first."
+				return False
+			if getattr(h_inst, "read_only", False) or panel.get("read_only_container", False):
+				global_tui_state["command_buffer"] = "ERROR: Target 1581 image is read-only."
+				return False
+
+			elig = h_inst.get_partition_creation_track_matrix()
+			cur_t = next((t for t in range(1, 81) if elig.get(t) == "."), 1)
+			start_t = None
+			err_m = ""
+			px, py, pw, ph = char_w * 5, char_h * 5, char_w * 70, char_h * 20
+
+			while start_t is None:
+				win_s = max(1, min(69, cur_t - 6))
+				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
+				pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
+				screen.blit(font_obj.render(" COMMODORE 1581 VIRTUAL PARTITION ARCHITECT", True, (255, 255, 85)), (px + char_w * 2, py + char_h))
+				screen.blit(font_obj.render("-" * 66, True, (170, 255, 238)), (px + char_w * 2, py + char_h * 2))
+				screen.blit(font_obj.render(" STEP 1: Select Starting Track ([L/R] Move, [ENTER] Lock)", True, (255, 255, 255)), (px + char_w * 2, py + char_h * 4))
+				screen.blit(font_obj.render("Track:", True, (255, 255, 85)), (px + char_w * 2, py + char_h * 7))
+				screen.blit(font_obj.render("State:", True, (255, 255, 255)), (px + char_w * 2, py + char_h * 8))
+				for c_i, t in enumerate(range(win_s, win_s + 12)):
+					cx = px + char_w * (9 + c_i * 4)
+					st = elig.get(t, "X")
+					screen.blit(font_obj.render(f" T{t:02d}", True, (255, 255, 255)), (cx, py + char_h * 7))
+					screen.blit(font_obj.render(f"\x20\x20{st}\x20", True, (170, 255, 170) if st == "." else (255, 119, 119)), (cx, py + char_h * 8))
+					if t == cur_t:
+						screen.blit(font_obj.render("^", True, (255, 255, 85)), (cx + char_w * 2, py + char_h * 9))
+				screen.blit(font_obj.render(f" Active Focus: Track {cur_t:02d} | Eligible: {'YES' if elig.get(cur_t) == '.' else 'NO'}", True, (170, 255, 238)), (px + char_w * 2, py + char_h * 12))
+				if err_m:
+					screen.blit(font_obj.render(err_m[:66], True, (255, 119, 119)), (px + char_w * 2, py + char_h * 14))
+				screen.blit(font_obj.render(" [LEFT/RIGHT] Move | [ENTER] Confirm | [ESC] Cancel ", True, (170, 255, 255)), (px + char_w * 8, py + char_h * 17))
+				pygame.display.flip()
+				for ev in pygame.event.get():
+					if ev.type == pygame.QUIT:
+						return False
+					if ev.type == pygame.KEYDOWN:
+						err_m = ""
+						if ev.key == pygame.K_ESCAPE:
+							global_tui_state["command_buffer"] = "Create 1581 Partition cancelled."
+							pygame.event.clear()
+							return False
+						elif ev.key == pygame.K_LEFT and cur_t > 1:
+							cur_t -= 1
+						elif ev.key == pygame.K_RIGHT and cur_t < 80:
+							cur_t += 1
+						elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+							if elig.get(cur_t) == ".":
+								start_t = cur_t
+							else:
+								err_m = "ERROR: Track locked or lacks 3-track look-ahead."
+			min_end = start_t + 2
+			end_cur = min_end
+			end_elig = {t: "X" for t in range(1, 81)}
+			act_ctx = getattr(h_inst, "current_dir_track", 40)
+			ceil_max = 80 if act_ctx == 40 else getattr(h_inst, "current_partition_end_track", 80)
+			for t in range(min_end, ceil_max + 1):
+				if t == 40:
+					break
+				b_sec = 1 if t <= 40 else 2
+				l_t = t if t <= 40 else (t - 40)
+				b_data = h_inst.read_virtual_sector(act_ctx, b_sec)
+				if not b_data or len(b_data) < 256:
+					break
+				if int(b_data[16 + ((l_t - 1) * 6)]) < 40:
+					break
+				end_elig[t] = "."
+
+			end_t = None
+			while end_t is None:
+				win_e = max(1, min(69, end_cur - 6))
+				span_trks = (end_cur - start_t) + 1
+				calc_blks = (span_trks - 1) * 40
+				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
+				pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
+				screen.blit(font_obj.render(" COMMODORE 1581 VIRTUAL PARTITION ARCHITECT", True, (255, 255, 85)), (px + char_w * 2, py + char_h))
+				screen.blit(font_obj.render("-" * 66, True, (170, 255, 238)), (px + char_w * 2, py + char_h * 2))
+				screen.blit(font_obj.render(f" STEP 2: Select Ending Track Ceiling (Start: Track {start_t:02d})", True, (255, 255, 255)), (px + char_w * 2, py + char_h * 4))
+				screen.blit(font_obj.render("Track:", True, (255, 255, 85)), (px + char_w * 2, py + char_h * 7))
+				screen.blit(font_obj.render("State:", True, (255, 255, 255)), (px + char_w * 2, py + char_h * 8))
+				for c_i, t in enumerate(range(win_e, win_e + 12)):
+					cx = px + char_w * (9 + c_i * 4)
+					st = end_elig.get(t, "X")
+					screen.blit(font_obj.render(f" T{t:02d}", True, (255, 255, 255)), (cx, py + char_h * 7))
+					screen.blit(font_obj.render(f"\x20\x20{st}\x20", True, (170, 255, 170) if st == "." else (255, 119, 119)), (cx, py + char_h * 8))
+					if t == end_cur:
+						screen.blit(font_obj.render("^", True, (255, 255, 85)), (cx + char_w * 2, py + char_h * 9))
+				screen.blit(font_obj.render(f" Span: Tracks {start_t:02d}-{end_cur:02d} ({span_trks} tracks) | {calc_blks} Blocks Free", True, (170, 255, 238)), (px + char_w * 2, py + char_h * 12))
+				screen.blit(font_obj.render(" [LEFT/RIGHT] Move | [ENTER] Confirm | [ESC] Cancel ", True, (170, 255, 255)), (px + char_w * 8, py + char_h * 17))
+				pygame.display.flip()
+				for ev in pygame.event.get():
+					if ev.type == pygame.QUIT:
+						return False
+					if ev.type == pygame.KEYDOWN:
+						if ev.key == pygame.K_ESCAPE:
+							global_tui_state["command_buffer"] = "Create 1581 Partition cancelled."
+							pygame.event.clear()
+							return False
+						elif ev.key == pygame.K_LEFT and end_cur > min_end:
+							end_cur -= 1
+						elif ev.key == pygame.K_RIGHT and end_elig.get(end_cur + 1) == ".":
+							end_cur += 1
+						elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER) and end_elig.get(end_cur) == ".":
+							end_t = end_cur
+
+			f_buf, l_buf, id_buf = list("PARTITION"), list("PART TITLE"), list("82")
+			fld = 0
+			while True:
+				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
+				pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
+				screen.blit(font_obj.render(" STEP 3: 1581 PARTITION METADATA", True, (255, 255, 85)), (px + char_w * 2, py + char_h))
+				screen.blit(font_obj.render("-" * 66, True, (170, 255, 238)), (px + char_w * 2, py + char_h * 2))
+				m_rows = [
+					(0, f" Partition Filename : [ {''.join(f_buf):<16} ] "),
+					(1, f" Volume Disk Label  : [ {''.join(l_buf):<16} ] "),
+					(2, f" 2-Char Disk ID	  : [ {''.join(id_buf):<2} ] "),
+				]
+				for idx_m, (fid, ftxt) in enumerate(m_rows):
+					ry_m = py + char_h * (5 + idx_m * 2)
+					if fld == fid:
+						pygame.draw.rect(screen, (255, 255, 255), (px + char_w * 2, ry_m, pw - char_w * 4, char_h))
+						screen.blit(font_obj.render(ftxt, True, (0, 0, 0)), (px + char_w * 2, ry_m))
+					else:
+						screen.blit(font_obj.render(ftxt, True, (255, 255, 255)), (px + char_w * 2, ry_m))
+				screen.blit(font_obj.render(" [UP/DN] Field | [ENTER] Create | [ESC] Cancel ", True, (170, 255, 255)), (px + char_w * 10, py + char_h * 17))
+				pygame.display.flip()
+				for ev in pygame.event.get():
+					if ev.type == pygame.QUIT:
+						return False
+					if ev.type == pygame.KEYDOWN:
+						if ev.key == pygame.K_ESCAPE:
+							global_tui_state["command_buffer"] = "Create 1581 Partition cancelled."
+							pygame.event.clear()
+							return False
+						elif ev.key == pygame.K_UP:
+							fld = (fld - 1) % 3
+						elif ev.key == pygame.K_DOWN:
+							fld = (fld + 1) % 3
+						elif ev.key == pygame.K_BACKSPACE:
+							target_b = [f_buf, l_buf, id_buf][fld]
+							if target_b:
+								target_b.pop()
+						elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+							p_fn = "".join(f_buf).strip() or "PARTITION"
+							p_lb = "".join(l_buf).strip() or "PART TITLE"
+							p_id = ("".join(id_buf).strip() or "82")[:2]
+							ok = h_inst.create_1581_partition_sectors(start_t, end_t, p_fn, p_lb, p_id)
+							res_fl = h_inst.list_directory()
+							if isinstance(res_fl, list):
+								h_inst.file_list = res_fl
+							panel["file_list"] = getattr(h_inst, "file_list", [])
+							panel["free_sectors_count"] = getattr(h_inst, "free_sectors_count", 0)
+							global_tui_state["command_buffer"] = f"SUCCESS: Created 1581 partition '{p_fn}' (T{start_t:02d}-T{end_t:02d})." if ok else "ERROR: Failed to create 1581 partition."
+							pygame.event.clear()
+							return ok
+						elif ev.unicode and ev.unicode.isprintable():
+							ch = ev.unicode.upper()
+							if fld == 0 and len(f_buf) < 16 and ch not in '\\/:*?"<>|':
+								f_buf.append(ch)
+							elif fld == 1 and len(l_buf) < 16:
+								l_buf.append(ch)
+							elif fld == 2 and len(id_buf) < 2:
+								id_buf.append(ch)
+
 		last_updir_click = {"side": None, "ts": 0}
 		running_mirror = True
 		while running_mirror:
@@ -2832,7 +3104,7 @@ class PygameVisualEngine:
 					screen.blit(font_obj.render(f" {h_text} ", True, PygameVisualEngine.C64_PALETTE.get(1)), ((col_char_pos + 1) * char_w, char_h * 2))
 				screen.blit(font_obj.render("═" * 76, True, PygameVisualEngine.C64_PALETTE.get(3)), (char_w * 2, char_h * 3))
 
-			if global_tui_state.get("menu_mode") not in ["PYGAME_EDITOR", "PYGAME_VIEWER"]:
+			if global_tui_state.get("menu_mode") not in ["PYGAME_EDITOR", "PYGAME_VIEWER", "PYGAME_BAM", "PYGAME_GCR"]:
 				panel_width_chars = 37
 				
 				# --- LEFT COLUMN FILE PANEL SURFACES ---
@@ -2921,30 +3193,9 @@ class PygameVisualEngine:
 					active_p_dict = global_tui_state.get("left") if (m_idx == 0 or m_idx == 1 or m_idx == 2 or m_idx == 3) else global_tui_state.get("right")
 					show_editor = active_p_dict.get("is_in_container", False) and not active_p_dict.get("no_sector_editor", False) and getattr(active_p_dict.get("vfs_handler"), "format_type", "") not in ("D2M", "D4M", "DHD")
 					
-					if m_idx == 0 or m_idx == 4:
-						items = [" Rescan Directory ", " View Sector Editor "] if show_editor else [" Rescan Directory "]
-					if ImageCreatorEngine.is_panel_writable(active_p_dict):
-						items.append(" Create Image ")
-					if SubdirCreatorEngine.get_panel_mkdir_mode(active_p_dict) is not None:
-						items.append(" Make Subdir ")
-					if CMDPartitionManager.is_cmd_pt_view(active_p_dict):
-						items.extend([" Create New Partition ", " Delete Partition ", " Partition Cleanup "])
-					dc_show, _, dc_lbl, _ = DiskCopyEngine.get_disk_copy_menu_state(global_tui_state, "left" if m_idx == 0 else "right")
-					if dc_show:
-						items.append(dc_lbl)
-					if DiskValidatorEngine.can_validate_panel(active_p_dict):
-						items.append(" Validate Disk ")
-
-
-					elif m_idx == 1:
-						items = [" View File ", " Copy File ", " Delete ", " File Info "]
-					elif m_idx == 2:
-						items = [" Mount Archive ", " Run Script Macro "]
-					elif m_idx == 3:
-						items = [" Settings ", " ───────────────── ", " Credits Info "]
-					else:
+					items = TUIDropDownMenu.build_menu_items(m_idx, global_tui_state)
+					if not items:
 						items = [" Close Sub-Menu "]
-					items = TUIDropDownMenu.format_aligned_menu_items(items)
 
 					mw = (max(len(x) for x in items) + 2) * char_w
 					mh = (len(items) + 2) * char_h
@@ -2964,50 +3215,77 @@ class PygameVisualEngine:
 				# FIXED: Aligned target runtime context references cleanly to use the proper loop variable tracking name
 				# --- POPUP SETTINGS HUD MANAGER BAR ---
 				elif global_tui_state.get("menu_mode") == "PYGAME_SETTINGS":
+					cfg_live = ConfigurationManager.load_application_settings()
 					if "pygame_settings_row" not in global_tui_state:
 						global_tui_state["pygame_settings_row"] = 0
-						
-					# Expand box height parameters dynamically to fit all three options safely
-					px, py, pw, ph = 12 * char_w, 8 * char_h, 56 * char_w, 13 * char_h
-					pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE.get(1), (px, py, pw, ph)) # White border line
-					pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE.get(0), (px + 2, py + 2, pw - 4, ph - 4)) # Black interior
-					
-					# Render the main HUD title row header text asset
-					screen.blit(font_obj.render(" GLOBAL EXPLORER CONFIGURATION PANELS", True, PygameVisualEngine.C64_PALETTE.get(1)), (px + 3 * char_w, py + 1 * char_h))
-					screen.blit(font_obj.render("─" * 50, True, PygameVisualEngine.C64_PALETTE.get(12)), (px + 3 * char_w, py + 2 * char_h))
-					
-					active_row = global_tui_state["pygame_settings_row"]
-					
-					# Row 0: Visual Style Mode
-					box0 = "[X]" if global_tui_state.get("visual_mode") == "PETSCII" else "[ ]"
-					text0 = f" {box0} Switch visual mode to PETSCII "
-					if active_row == 0:
-						pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE.get(1), (px + 3 * char_w, py + 4 * char_h, 50 * char_w, char_h))
-						screen.blit(font_obj.render(text0, True, PygameVisualEngine.C64_PALETTE.get(0)), (px + 3 * char_w, py + 4 * char_h))
-					else:
-						screen.blit(font_obj.render(text0, True, PygameVisualEngine.C64_PALETTE.get(1)), (px + 3 * char_w, py + 4 * char_h))
-						
-					# Row 1: Extension Verification Toggle
-					box1 = "[X]" if global_tui_state.get("respect_cbm_extensions", True) else "[ ]"
-					text1 = f" {box1} Respect CBM file name extensions (.prg/.seq) "
-					if active_row == 1:
-						pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE.get(1), (px + 3 * char_w, py + 6 * char_h, 50 * char_w, char_h))
-						screen.blit(font_obj.render(text1, True, PygameVisualEngine.C64_PALETTE.get(0)), (px + 3 * char_w, py + 6 * char_h))
-					else:
-						screen.blit(font_obj.render(text1, True, PygameVisualEngine.C64_PALETTE.get(1)), (px + 3 * char_w, py + 6 * char_h))
-						
-					# Row 2: Default Fallback Filetype Selector
-					fallback_type = global_tui_state.get("default_cbm_filetype", "PRG")
-					text2 = f" [ ] Default Fallback Filetype Selector: < {fallback_type} > "
-					if active_row == 2:
-						pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE.get(1), (px + 3 * char_w, py + 8 * char_h, 50 * char_w, char_h))
-						screen.blit(font_obj.render(text2, True, PygameVisualEngine.C64_PALETTE.get(0)), (px + 3 * char_w, py + 8 * char_h))
-					else:
-						screen.blit(font_obj.render(text2, True, PygameVisualEngine.C64_PALETTE.get(1)), (px + 3 * char_w, py + 8 * char_h))
-						
-					# Bottom Info Toolbar Text
-					screen.blit(font_obj.render(" [W/S] Move │ [ENTER/SPACE] Toggle │ [ESC] Save & Exit", True, PygameVisualEngine.C64_PALETTE.get(1)), (px + 4 * char_w, py + 11 * char_h))
+					if "override_cmd_hd_max_size" not in global_tui_state:
+						global_tui_state["override_cmd_hd_max_size"] = cfg_live.get("override_cmd_hd_max_size", False)
+					if "custom_cmd_hd_size_str" not in global_tui_state:
+						global_tui_state["custom_cmd_hd_size_str"] = str(cfg_live.get("custom_cmd_hd_size_str", "8G")).strip().upper()
+					if "disable_file_delete_warning" not in global_tui_state:
+						global_tui_state["disable_file_delete_warning"] = cfg_live.get("disable_file_delete_warning", False)
 
+					px, py, pw, ph = 6 * char_w, 4 * char_h, 68 * char_w, 20 * char_h
+					pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE.get(1), (px, py, pw, ph))
+					pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE.get(0), (px + 2, py + 2, pw - 4, ph - 4))
+					screen.blit(font_obj.render(f" GLOBAL EXPLORER CONFIGURATION (v{ConfigurationManager.VERSION})", True, PygameVisualEngine.C64_PALETTE.get(1)), (px + 3 * char_w, py + 1 * char_h))
+					screen.blit(font_obj.render("-" * 62, True, PygameVisualEngine.C64_PALETTE.get(12)), (px + 3 * char_w, py + 2 * char_h))
+
+					active_row = global_tui_state["pygame_settings_row"]
+					curr_ov = global_tui_state.get("override_cmd_hd_max_size", False)
+					sz_str = global_tui_state.get("custom_cmd_hd_size_str", "8G")
+					cur_p = "_" if active_row == 4 else ""
+					s_rows = [
+						(0, 4, f" {'[X]' if global_tui_state.get('visual_mode') == 'PETSCII' else '[ ]'} Switch visual mode to PETSCII ", True),
+						(1, 6, f" {'[X]' if global_tui_state.get('respect_cbm_extensions', True) else '[ ]'} Respect CBM file name extensions (.prg/.seq) ", True),
+						(2, 8, f" [ ] Default Fallback Filetype Selector: < {global_tui_state.get('default_cbm_filetype', 'PRG')} > ", True),
+						(3, 10, f" {'[X]' if curr_ov else '[ ]'} Override CMD-HD Max Size Setting ", True),
+						(4, 11, f"	   Target Disk Image Max Size: [ {sz_str}{cur_p} ] ", curr_ov),
+						(5, 14, f" {'[X]' if global_tui_state.get('disable_file_delete_warning', False) else '[ ]'} Disable file delete warning ", True),
+					]
+					for r_id, y_off, r_txt, is_en in s_rows:
+						if active_row == r_id:
+							pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE.get(1), (px + 3 * char_w, py + y_off * char_h, 62 * char_w, char_h))
+							screen.blit(font_obj.render(r_txt, True, PygameVisualEngine.C64_PALETTE.get(0)), (px + 3 * char_w, py + y_off * char_h))
+						else:
+							col = PygameVisualEngine.C64_PALETTE.get(1) if is_en else PygameVisualEngine.C64_PALETTE.get(12)
+							screen.blit(font_obj.render(r_txt, True, col), (px + 3 * char_w, py + y_off * char_h))
+
+					screen.blit(font_obj.render("Accepts 'G'/'GB' or 'MB' (20MB - 8G).", True, PygameVisualEngine.C64_PALETTE.get(12)), (px + 3 * char_w, py + 12 * char_h))
+					screen.blit(font_obj.render(" [UP/DN] Move | [ENTER/SPACE] Toggle/Edit | [ESC] Save & Exit ", True, PygameVisualEngine.C64_PALETTE.get(1)), (px + 3 * char_w, py + 17 * char_h))
+
+				elif global_tui_state.get("menu_mode") == "PYGAME_DEV_MODE":
+					insp_side = global_tui_state.get("dev_inspect_side", global_tui_state.get("active_side", "left"))
+					dev_row = global_tui_state.get("dev_selected_row", 0)
+					p = global_tui_state[insp_side]
+					h = p.get("vfs_handler")
+					d_rows = [
+						("Target Panel Side", f"< {insp_side.upper()} > (ENTER/SPACE switch)", True),
+						("panel['is_in_container']", str(p.get("is_in_container", False)), True),
+						("panel['read_only_container']", str(p.get("read_only_container", False)), True),
+						("panel['no_sector_editor']", str(p.get("no_sector_editor", False)), True),
+						("handler.read_only", str(getattr(h, "read_only", False) if h else False), h is not None),
+						("handler.no_sector_editor", str(getattr(h, "no_sector_editor", False) if h else False), h is not None),
+						("vfs_handler Class", h.__class__.__name__ if h else "None (Host OS)", False),
+						("handler.format_type", str(getattr(h, "format_type", "HOST") if h else "HOST"), False),
+						("current_path", str(p.get("current_path", ""))[:36], False),
+					]
+					px, py, pw, ph = 3 * char_w, 4 * char_h, 74 * char_w, 19 * char_h
+					pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE.get(1), (px, py, pw, ph))
+					pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE.get(0), (px + 2, py + 2, pw - 4, ph - 4))
+					screen.blit(font_obj.render(" DEV MODE: LIVE PANEL & VFS STATE INSPECTOR", True, PygameVisualEngine.C64_PALETTE.get(1)), (px + 2 * char_w, py + 1 * char_h))
+					screen.blit(font_obj.render("-" * 70, True, PygameVisualEngine.C64_PALETTE.get(12)), (px + 2 * char_w, py + 2 * char_h))
+					for idx_d, (lbl_d, val_d, ed_d) in enumerate(d_rows):
+						tag_d = "[TOGGLE]" if ed_d else "[READ]	 "
+						txt_d = f"{tag_d} {lbl_d:<26}: {val_d}"[:70]
+						ry_d = py + (4 + idx_d) * char_h
+						if idx_d == dev_row:
+							pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE.get(1), (px + 2 * char_w, ry_d, pw - 4 * char_w, char_h))
+							screen.blit(font_obj.render(txt_d, True, PygameVisualEngine.C64_PALETTE.get(0)), (px + 2 * char_w, ry_d))
+						else:
+							col_d = PygameVisualEngine.C64_PALETTE.get(1) if ed_d else PygameVisualEngine.C64_PALETTE.get(12)
+							screen.blit(font_obj.render(txt_d, True, col_d), (px + 2 * char_w, ry_d))
+					screen.blit(font_obj.render(" [UP/DN] Select | [ENTER/SPACE] Toggle Value | [Q/ESC] Close ", True, PygameVisualEngine.C64_PALETTE.get(1)), (px + 6 * char_w, py + 16 * char_h))
 
 				# --- DESIGN ACKNOWLEDGEMENTS POPUP CREDIT CARDS ---
 				elif global_tui_state.get("menu_mode") == "PYGAME_CREDITS":
@@ -3064,6 +3342,69 @@ class PygameVisualEngine:
 				screen.blit(font_obj.render(" [R] Read Sec │ [W] Write Sec │ [J] Context Jump │ [+/-] Next/Prev Sec ", True, PygameVisualEngine.C64_PALETTE[1]), (2 * char_w, 25 * char_h))
 				screen.blit(font_obj.render(" [T] Type Text │ [@] Change Hex │ [Q/ESC] Exit Editor to Panels ", True, PygameVisualEngine.C64_PALETTE[1]), (2 * char_w, 26 * char_h))
 				screen.blit(font_obj.render(f" STATUS: {ctx.get('status_msg', 'Active.')}"[:76], True, PygameVisualEngine.C64_PALETTE[1]), (2 * char_w, 28 * char_h))
+			elif global_tui_state.get("menu_mode") == "PYGAME_BAM":
+				b_ctx = global_tui_state.get("bam_editor_state", {})
+				b_mgr = b_ctx.get("bam_manager")
+				cur_t = b_ctx.get("cursor_track", 1)
+				cur_s = b_ctx.get("cursor_sector", 0)
+				top_s = b_ctx.get("top_visible_sector", 0)
+				left_t = b_ctx.get("left_visible_track", 1)
+				max_t = b_ctx.get("max_track", 35)
+				s_map = b_ctx.get("sector_map", {})
+				free_b = b_mgr.count_free_blocks(use_historical=False) if b_mgr else 0
+				dirty_tag = " [MODIFIED]" if b_ctx.get("dirty") else ""
+
+				screen.blit(font_obj.render(f" DISK BAM EDITOR ({b_ctx.get('format_type', 'D64')}) | FREE: {free_b} BLOCKS{dirty_tag}"[:76], True, PygameVisualEngine.C64_PALETTE[7]), (3 * char_w, 4 * char_h))
+				screen.blit(font_obj.render("-" * 74, True, PygameVisualEngine.C64_PALETTE[3]), (3 * char_w, 5 * char_h))
+
+				vis_tracks = list(range(left_t, min(max_t + 1, left_t + 12)))
+				screen.blit(font_obj.render("SEC", True, PygameVisualEngine.C64_PALETTE[1]), (3 * char_w, 6 * char_h))
+				for idx_t, trk_num in enumerate(vis_tracks):
+					t_col = PygameVisualEngine.C64_PALETTE[7] if trk_num == cur_t else PygameVisualEngine.C64_PALETTE[1]
+					screen.blit(font_obj.render(f"T{trk_num:02d}", True, t_col), ((9 + idx_t * 5) * char_w, 6 * char_h))
+
+				for r_s in range(16):
+					sec_num = top_s + r_s
+					ry_b = (8 + r_s) * char_h
+					screen.blit(font_obj.render(f"S{sec_num:03d}", True, PygameVisualEngine.C64_PALETTE[12]), (3 * char_w, ry_b))
+					for idx_t, trk_num in enumerate(vis_tracks):
+						cx_b = (9 + idx_t * 5) * char_w
+						t_max_s = s_map.get(trk_num, 21)
+						if sec_num >= t_max_s:
+							glyph, g_col = " ", PygameVisualEngine.C64_PALETTE[12]
+						else:
+							is_free = b_mgr.check_sector_status(trk_num, sec_num) if b_mgr else True
+							glyph = "-" if is_free else "*"
+							g_col = PygameVisualEngine.C64_PALETTE[13] if is_free else PygameVisualEngine.C64_PALETTE[10]
+						if trk_num == cur_t and sec_num == cur_s:
+							pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE[1], (cx_b, ry_b, 3 * char_w, char_h))
+							screen.blit(font_obj.render(f" {glyph} ", True, PygameVisualEngine.C64_PALETTE[6]), (cx_b, ry_b))
+						else:
+							screen.blit(font_obj.render(f" {glyph} ", True, g_col), (cx_b, ry_b))
+
+				screen.blit(font_obj.render(" [-] = Free | [*] = Used | ARROWS = Move | SPACE = Toggle", True, PygameVisualEngine.C64_PALETTE[1]), (3 * char_w, 25 * char_h))
+				screen.blit(font_obj.render(" [R] = Reverse BAM | [W] = Write to Disk | [Q/ESC] = Exit", True, PygameVisualEngine.C64_PALETTE[1]), (3 * char_w, 26 * char_h))
+				screen.blit(font_obj.render(f" STATUS: {b_ctx.get('status_msg', 'Active.')}"[:74], True, PygameVisualEngine.C64_PALETTE[7]), (3 * char_w, 28 * char_h))
+
+			elif global_tui_state.get("menu_mode") == "PYGAME_GCR":
+				g_ctx = global_tui_state.get("gcr_viewer_state", {})
+				raw_gcr = g_ctx.get("raw_stream", b"")
+				s_off = g_ctx.get("scroll_offset", 0)
+				g_trk = g_ctx.get("track", 18)
+				screen.blit(font_obj.render(f" G64 RAW GCR STREAM VIEWER | TRACK: {g_trk:.1f} | SIZE: {len(raw_gcr)} BYTES"[:76], True, PygameVisualEngine.C64_PALETTE[7]), (3 * char_w, 4 * char_h))
+				screen.blit(font_obj.render("-" * 74, True, PygameVisualEngine.C64_PALETTE[3]), (3 * char_w, 5 * char_h))
+				for r_g in range(18):
+					off_g = s_off + (r_g * 16)
+					if off_g >= len(raw_gcr):
+						break
+					chunk_g = raw_gcr[off_g : off_g + 16]
+					hex_g = " ".join(f"{b:02X}" for b in chunk_g)
+					sync_tag = " [SYNC]" if b"\xFF\xFF" in chunk_g else ""
+					row_g = f"${off_g:04X}: {hex_g:<48}{sync_tag}"
+					col_g = PygameVisualEngine.C64_PALETTE[13] if sync_tag else PygameVisualEngine.C64_PALETTE[1]
+					screen.blit(font_obj.render(row_g[:74], True, col_g), (3 * char_w, (6 + r_g) * char_h))
+				screen.blit(font_obj.render(" [UP/DN/PGUP/PGDN] Scroll | [+/-] Half-Track | [Q/ESC] Exit", True, PygameVisualEngine.C64_PALETTE[1]), (3 * char_w, 26 * char_h))
+
 			# --- NATIVE GRAPHICAL TEXT REPRESENTATION FILE VIEWING HUD ---
 			elif global_tui_state.get("menu_mode") == "PYGAME_VIEWER":
 				v_ctx = global_tui_state.get("viewer_runtime_context", {})
@@ -3085,7 +3426,20 @@ class PygameVisualEngine:
 					pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE[0], (px, py, pw, ph))
 					pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE[1], (px, py, pw, ph), 2)
 					screen.blit(font_obj.render(" SELECT TEXT TRANSLATION REPRESENTATION MODE: ", True, PygameVisualEngine.C64_PALETTE[1]), (px + 2 * char_w, py + 1 * char_h))
-					screen.blit(font_obj.render(" [A] Standard ASCII │ [P] Commodore PETSCII ", True, PygameVisualEngine.C64_PALETTE[1]), (px + 3 * char_w, py + 3 * char_h))
+					screen.blit(font_obj.render(" [A] ASCII | [P] Commodore PETSCII | [H] Hex Dump ", True, PygameVisualEngine.C64_PALETTE[1]), (px + 2 * char_w, py + 3 * char_h))
+				elif disp_m == "HEX":
+					total_h_rows = max(1, (len(raw_payload) + 15) // 16)
+					v_ctx["max_computed_rows"] = total_h_rows
+					for r_h in range(20):
+						row_idx_h = start_row + r_h
+						if row_idx_h >= total_h_rows:
+							break
+						off_h = row_idx_h * 16
+						chk_h = raw_payload[off_h : off_h + 16]
+						hex_h = " ".join(f"{b:02X}" for b in chk_h)
+						asc_h = "".join(chr(b) if 32 <= b <= 126 else "." for b in chk_h)
+						line_h = f"${off_h:04X}: {hex_h:<48} | {asc_h}"
+						screen.blit(font_obj.render(line_h[:76], True, PygameVisualEngine.C64_PALETTE[1]), (2 * char_w, (6 + r_h) * char_h))
 				else:
 					col_cnt, row_cnt = 0, 0
 					curr_fg = 15
@@ -3156,7 +3510,7 @@ class PygameVisualEngine:
 				screen.blit(font_obj.render(" [UP/DOWN] Scroll File │ [PAGE UP/DOWN] Large Leap │ [C] Toggle Casing ", True, PygameVisualEngine.C64_PALETTE.get(1)), (3 * char_w, 29 * char_h))
 				screen.blit(font_obj.render(" [ESC] Exit Viewer File and Return cleanly to Dual Explorer Panel Dashboards ", True, PygameVisualEngine.C64_PALETTE.get(1)), (3 * char_w, 30 * char_h))
 
-			if global_tui_state.get("menu_mode") != "PYGAME_VIEWER" and global_tui_state.get("menu_mode") != "PYGAME_EDITOR":
+			if global_tui_state.get("menu_mode") not in ["PYGAME_VIEWER", "PYGAME_EDITOR", "PYGAME_BAM", "PYGAME_GCR"]:
 				screen.blit(font_obj.render(f" SYSTEM: {global_tui_state['command_buffer']}"[:76], True, PygameVisualEngine.C64_PALETTE.get(1)), (char_w * 3, char_h * 25))
 				pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE.get(1), (char_w * 2, char_h * 27, 76 * char_w, char_h))
 				screen.blit(font_obj.render(" 1 Help  2 Left   3 View  4 Edit  5 Copy  6 RenMov 7 Mkdir	 8 Delete 9 Right 10 Quit ", True, PygameVisualEngine.C64_PALETTE.get(0)), (char_w * 2, char_h * 27))
@@ -3175,13 +3529,13 @@ class PygameVisualEngine:
 						cur_mm = global_tui_state.get("menu_mode", "PANELS")
 						is_panel_mode = cur_mm in ("PANELS", "PYGAME_PANELS", "NORMAL")
 
-						# 1. Pygame Settings Popup Mouse Clicks (px=12, py=8, pw=56, ph=13)
+						# 1. Pygame Settings Popup Mouse Clicks (px=6, py=4, pw=68, ph=20)
 						if cur_mm == "PYGAME_SETTINGS":
-							settings_rows = {12: 0, 14: 1, 16: 2}
-							if 15 <= col_c < 65 and row_c in settings_rows:
+							settings_rows = {8: 0, 10: 1, 12: 2, 14: 3, 15: 4, 18: 5}
+							if 9 <= col_c < 71 and row_c in settings_rows:
 								global_tui_state["pygame_settings_row"] = settings_rows[row_c]
 								pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN))
-							elif row_c == 19 or not (12 <= col_c < 68 and 8 <= row_c < 21):
+							elif row_c == 21 or not (6 <= col_c < 74 and 4 <= row_c < 24):
 								pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE))
 							continue
 
@@ -3269,17 +3623,18 @@ class PygameVisualEngine:
 										if clicked_item.get("name") == "..":
 												now_ms = pygame.time.get_ticks()
 												if last_updir_click["side"] == clicked_side and (now_ms - last_updir_click["ts"]) <= 450:
-														last_updir_click["side"] = None
-														SharedVFSController.execute_file_activation(
-															global_tui_state, active_side_key,
-															lambda msg: pg_show_copy_progress(1, 1, msg)
-														)
+													last_updir_click["side"] = None
+													SharedVFSController.execute_file_activation(
+														global_tui_state,
+														clicked_side,
+														lambda msg: pg_show_copy_progress(1, 1, msg)
+													)
 												else:
-														last_updir_click["side"] = clicked_side
-														last_updir_click["ts"] = now_ms
+													last_updir_click["side"] = clicked_side
+													last_updir_click["ts"] = now_ms
 										elif already_sel:
 											SharedVFSController.execute_file_activation(
-												global_tui_state, active_side_key,
+												global_tui_state, clicked_side,
 												lambda msg: pg_show_copy_progress(1, 1, msg)
 											)
 							continue
@@ -3340,7 +3695,7 @@ class PygameVisualEngine:
 									try:
 										nt_str, ns_str = input_raw.split(",")
 										nt, ns = int(nt_str.strip()), int(ns_str.strip())
-										max_sectors_limit = 256 if ctx.get("format_type") == "DNP" else 21
+										max_sectors_limit = ImageGeometryRegistry.get_sectors_in_track(ctx.get("format_type", "D64"), nt)
 										if 1 <= nt <= ctx["max_track"] and 0 <= ns < max_sectors_limit:
 
 											ctx["buffer"] = bytearray(active_handler.read_virtual_sector(nt, ns))
@@ -3435,7 +3790,7 @@ class PygameVisualEngine:
 							try:
 								tgt_track = ctx["buffer"][c_off]
 								tgt_sector = ctx["buffer"][(c_off + 1) % 256]
-								max_sectors_limit = 256 if ctx.get("format_type") == "DNP" else 21
+								max_sectors_limit = ImageGeometryRegistry.get_sectors_in_track(ctx.get("format_type", "D64"), tgt_track)
 								if 1 <= tgt_track <= ctx["max_track"] and 0 <= tgt_sector < max_sectors_limit:
 
 									ctx["buffer"] = bytearray(active_handler.read_virtual_sector(tgt_track, tgt_sector))
@@ -3464,52 +3819,194 @@ class PygameVisualEngine:
 					elif mm_mode == "PYGAME_CREDITS":
 						global_tui_state["menu_mode"] = "PANELS"
 					elif mm_mode == "PYGAME_SETTINGS":
-						# Initialize an internal tracking row state variable inside app_state if it doesn't exist yet
 						if "pygame_settings_row" not in global_tui_state:
 							global_tui_state["pygame_settings_row"] = 0
-							
+						sel_row = global_tui_state["pygame_settings_row"]
+						curr_ov = global_tui_state.get("override_cmd_hd_max_size", False)
+
 						if event.key == pygame.K_ESCAPE:
 							current_visual_mode = global_tui_state.get("visual_mode", "STANDARD")
-							
-							# Commit all three dynamic configurations natively to your persistent configuration file
+							raw_sz = str(global_tui_state.get("custom_cmd_hd_size_str", "8G")).strip().upper() or "8G"
+							digits = "".join(c for c in raw_sz if c.isdigit())
+							scalar = int(digits) if digits else 8
+							blocks = (scalar * 1048576) // 512 if "M" in raw_sz else (scalar * 1073741824) // 512
+							if blocks < 40960:
+								blocks, raw_sz = 40960, "20MB"
+							elif blocks > 16777216:
+								blocks, raw_sz = 16777216, "8G"
 							ConfigurationManager.save_application_settings({
 								"version": ConfigurationManager.VERSION,
 								"visual_mode": current_visual_mode,
 								"respect_cbm_extensions": global_tui_state.get("respect_cbm_extensions", True),
-								"default_cbm_filetype": global_tui_state.get("default_cbm_filetype", "PRG")
+								"default_cbm_filetype": global_tui_state.get("default_cbm_filetype", "PRG"),
+								"override_cmd_hd_max_size": curr_ov,
+								"custom_cmd_hd_size_str": raw_sz,
+								"custom_cmd_hd_blocks_value": blocks,
+								"disable_file_delete_warning": global_tui_state.get("disable_file_delete_warning", False),
 							})
-							
 							if current_visual_mode == "STANDARD":
-								pygame.quit()
-								import sys
-								sys.exit(0)
+								global_tui_state["visual_mode"] = "STANDARD"
+								running_mirror = False
 							else:
 								global_tui_state["menu_mode"] = "PANELS"
-								continue
-								
-						# FIXED: Row selection navigation engine handles scrolling through all three toggles cleanly!
-						elif event.key == pygame.K_UP or event.key == pygame.K_w:
-							global_tui_state["pygame_settings_row"] = (global_tui_state["pygame_settings_row"] - 1) % 3
 							continue
-						elif event.key == pygame.K_DOWN or event.key == pygame.K_s:
-							global_tui_state["pygame_settings_row"] = (global_tui_state["pygame_settings_row"] + 1) % 3
+						elif event.key in (pygame.K_UP, pygame.K_w):
+							global_tui_state["pygame_settings_row"] = (sel_row - 1) % 6
 							continue
-							
+						elif event.key in (pygame.K_DOWN, pygame.K_s):
+							global_tui_state["pygame_settings_row"] = (sel_row + 1) % 6
+							continue
+						elif sel_row == 4 and curr_ov and event.key == pygame.K_BACKSPACE:
+							cur_s = str(global_tui_state.get("custom_cmd_hd_size_str", "8G"))
+							global_tui_state["custom_cmd_hd_size_str"] = cur_s[:-1]
+							continue
+						elif sel_row == 4 and curr_ov and event.unicode and event.unicode.isprintable():
+							ch_u = event.unicode.upper()
+							cur_s = str(global_tui_state.get("custom_cmd_hd_size_str", "8G"))
+							if (ch_u.isdigit() or ch_u in ("M", "G", "B")) and len(cur_s) < 8:
+								global_tui_state["custom_cmd_hd_size_str"] = cur_s + ch_u
+							continue
 						elif event.key in [pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE]:
-							sel_row = global_tui_state["pygame_settings_row"]
-							
-							if sel_row == 0: # Row 0: Visual Style Toggle
+							if sel_row == 0:
 								curr = global_tui_state.get("visual_mode", "STANDARD")
 								global_tui_state["visual_mode"] = "STANDARD" if curr == "PETSCII" else "PETSCII"
-							elif sel_row == 1: # Row 1: Extension Verification Toggle
+							elif sel_row == 1:
 								global_tui_state["respect_cbm_extensions"] = not global_tui_state.get("respect_cbm_extensions", True)
-							elif sel_row == 2: # Row 2: Default Format Suffix Selector
+							elif sel_row == 2:
 								curr_type = global_tui_state.get("default_cbm_filetype", "PRG")
 								global_tui_state["default_cbm_filetype"] = "SEQ" if curr_type == "PRG" else "PRG"
+							elif sel_row == 3:
+								global_tui_state["override_cmd_hd_max_size"] = not curr_ov
+							elif sel_row == 5:
+								global_tui_state["disable_file_delete_warning"] = not global_tui_state.get("disable_file_delete_warning", False)
 							continue
 
+					elif mm_mode == "PYGAME_DEV_MODE":
+						insp_side = global_tui_state.get("dev_inspect_side", global_tui_state.get("active_side", "left"))
+						dev_row = global_tui_state.get("dev_selected_row", 0)
+						p = global_tui_state[insp_side]
+						h = p.get("vfs_handler")
+						if event.key in (pygame.K_ESCAPE, pygame.K_q):
+							global_tui_state["menu_mode"] = "PANELS"
+							continue
+						elif event.key == pygame.K_UP:
+							global_tui_state["dev_selected_row"] = (dev_row - 1) % 9
+							continue
+						elif event.key == pygame.K_DOWN:
+							global_tui_state["dev_selected_row"] = (dev_row + 1) % 9
+							continue
+						elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
+							if dev_row == 0:
+								global_tui_state["dev_inspect_side"] = "right" if insp_side == "left" else "left"
+							elif dev_row in (1, 2, 3):
+								tk = ["is_in_container", "read_only_container", "no_sector_editor"][dev_row - 1]
+								p[tk] = not bool(p.get(tk, False))
+							elif dev_row == 4 and h is not None:
+								h.read_only = not bool(getattr(h, "read_only", False))
+							elif dev_row == 5 and h is not None:
+								h.no_sector_editor = not bool(getattr(h, "no_sector_editor", False))
+							continue
 
 					
+					elif mm_mode == "PYGAME_BAM":
+						b_ctx = global_tui_state.get("bam_editor_state", {})
+						b_mgr = b_ctx.get("bam_manager")
+						cur_t = b_ctx.get("cursor_track", 1)
+						cur_s = b_ctx.get("cursor_sector", 0)
+						max_t = b_ctx.get("max_track", 35)
+						s_map = b_ctx.get("sector_map", {})
+						if event.key in (pygame.K_ESCAPE, pygame.K_q):
+							global_tui_state["menu_mode"] = "PANELS"
+							global_tui_state["command_buffer"] = "Returned cleanly from BAM Editor."
+						elif event.key == pygame.K_UP and cur_s > 0:
+							b_ctx["cursor_sector"] = cur_s - 1
+							if b_ctx["cursor_sector"] < b_ctx.get("top_visible_sector", 0):
+								b_ctx["top_visible_sector"] = b_ctx["cursor_sector"]
+						elif event.key == pygame.K_DOWN and cur_s < s_map.get(cur_t, 21) - 1:
+							b_ctx["cursor_sector"] = cur_s + 1
+							if b_ctx["cursor_sector"] >= b_ctx.get("top_visible_sector", 0) + 16:
+								b_ctx["top_visible_sector"] = b_ctx["cursor_sector"] - 15
+						elif event.key == pygame.K_LEFT and cur_t > 1:
+							b_ctx["cursor_track"] = cur_t - 1
+							b_ctx["cursor_sector"] = min(cur_s, s_map.get(b_ctx["cursor_track"], 21) - 1)
+							if b_ctx["cursor_track"] < b_ctx.get("left_visible_track", 1):
+								b_ctx["left_visible_track"] = b_ctx["cursor_track"]
+						elif event.key == pygame.K_RIGHT and cur_t < max_t:
+							b_ctx["cursor_track"] = cur_t + 1
+							b_ctx["cursor_sector"] = min(cur_s, s_map.get(b_ctx["cursor_track"], 21) - 1)
+							if b_ctx["cursor_track"] >= b_ctx.get("left_visible_track", 1) + 12:
+								b_ctx["left_visible_track"] = b_ctx["cursor_track"] - 11
+						elif event.key == pygame.K_SPACE and b_mgr:
+							b_mgr.toggle_sector(cur_t, cur_s)
+							b_ctx["dirty"] = True
+						elif event.key == pygame.K_r and b_mgr:
+							b_mgr.reverse_bam()
+							b_ctx["dirty"] = True
+							b_ctx["status_msg"] = "BAM bits reversed (press [W] to save to disk)."
+						elif event.key == pygame.K_w and b_mgr:
+							if pg_confirm_delete("Write BAM changes permanently to disk image?"):
+								b_mgr.flush_bam_changes_to_media()
+								ah = b_mgr.driver
+								if ah:
+									if getattr(ah, "format_type", "") == "DNP" and hasattr(ah, "dnp_h"):
+										SubdirCreatorEngine._flush_dnp_to_parent(ah, ah.dnp_h)
+									if hasattr(ah, "mount"):
+										ah.mount()
+									if hasattr(ah, "list_directory"):
+										res_fl = ah.list_directory()
+										if isinstance(res_fl, list):
+											ah.file_list = res_fl
+									new_f = b_mgr.count_free_blocks(use_historical=False)
+									ah.free_sectors_count = new_f
+									tp = global_tui_state.get(global_tui_state.get("active_side", "left"), {})
+									tp["file_list"] = getattr(ah, "file_list", [])
+									tp["free_sectors_count"] = new_f
+									tp["disk_label_msg"] = getattr(ah, "disk_label_msg", "")
+								b_ctx["dirty"] = False
+								b_ctx["status_msg"] = "SUCCESS: BAM maps written to disk."
+						continue
+
+					elif mm_mode == "PYGAME_GCR":
+						g_ctx = global_tui_state.get("gcr_viewer_state", {})
+						ah = g_ctx.get("vfs_handler")
+						g_trk = g_ctx.get("track", 18)
+						s_off = g_ctx.get("scroll_offset", 0)
+						r_len = len(g_ctx.get("raw_stream", b""))
+						if event.key in (pygame.K_ESCAPE, pygame.K_q):
+							global_tui_state["menu_mode"] = "PANELS"
+							global_tui_state["command_buffer"] = "Returned from GCR Stream Viewer."
+						elif event.key == pygame.K_DOWN and s_off + 16 < r_len:
+							g_ctx["scroll_offset"] = s_off + 16
+						elif event.key == pygame.K_UP and s_off >= 16:
+							g_ctx["scroll_offset"] = s_off - 16
+						elif event.key == pygame.K_PAGEDOWN and s_off + 288 < r_len:
+							g_ctx["scroll_offset"] = s_off + 288
+						elif event.key == pygame.K_PAGEUP:
+							g_ctx["scroll_offset"] = max(0, s_off - 288)
+						elif event.key in (pygame.K_PLUS, pygame.K_KP_PLUS, pygame.K_EQUALS) and g_trk < 42.5 and ah:
+							g_ctx["track"] = g_trk + 0.5
+							td, _ = ah.get_raw_gcr_track_stream(g_ctx["track"])
+							g_ctx["raw_stream"] = bytearray(td)
+							g_ctx["scroll_offset"] = 0
+						elif event.key in (pygame.K_MINUS, pygame.K_KP_MINUS) and g_trk > 1.0 and ah:
+							g_ctx["track"] = g_trk - 0.5
+							td, _ = ah.get_raw_gcr_track_stream(g_ctx["track"])
+							g_ctx["raw_stream"] = bytearray(td)
+							g_ctx["scroll_offset"] = 0
+						continue
+
+					elif event.key == pygame.K_F1:
+						pg_help_modal()
+						continue
+					elif event.key == pygame.K_F4:
+						if active_panel.get("is_in_container") and not active_panel.get("no_sector_editor", False):
+							global_tui_state["menu_mode"] = "MENU"
+							global_tui_state["active_menu_header_idx"] = 0 if active_side_key == "left" else 4
+							global_tui_state["active_menu_item_idx"] = 1
+							pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN))
+						else:
+							global_tui_state["command_buffer"] = "ALERT: Mount a disk image first to open Sector Editor."
+						continue
 					elif event.key == pygame.K_F3:
 						global_tui_state["menu_mode"] = "MENU"
 						global_tui_state["active_menu_header_idx"] = 1
@@ -3520,7 +4017,13 @@ class PygameVisualEngine:
 						FileCopyEngine.execute_copy(global_tui_state)
 						continue
 					elif event.key == pygame.K_F7:
-						pg_make_subdir_wizard(global_tui_state.get("active_side", "left"))
+						t_s = global_tui_state.get("active_side", "left")
+						t_p = global_tui_state[t_s]
+						h_i = t_p.get("vfs_handler")
+						if t_p.get("is_in_container") and h_i and getattr(h_i, "format_type", "") == "D81":
+							pg_d81_partition_wizard(t_s)
+						else:
+							pg_make_subdir_wizard(t_s)
 						continue
 					elif event.key in (pygame.K_F8, pygame.K_DELETE):
 						FileDeleteEngine.execute_delete(global_tui_state, pg_confirm_delete)
@@ -3546,36 +4049,92 @@ class PygameVisualEngine:
 							global_tui_state["active_menu_item_idx"] = (i_idx - 1) % len(items)
 						elif event.key == pygame.K_DOWN:
 							global_tui_state["active_menu_item_idx"] = (i_idx + 1) % len(items)
-						elif event.key in [pygame.K_RETURN, pygame.K_SPACE]:
+						elif event.key in [pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE]:
 							if i_idx < 0 or i_idx >= len(items):
 								global_tui_state["menu_mode"] = "PANELS"
 								continue
 							if "─────" in items[i_idx]:
 								continue
-							active_side_str = "left" if (m_idx == 0 or m_idx == 1 or m_idx == 2 or m_idx == 3) else "right"
+							active_side_str = "left" if m_idx == 0 else ("right" if m_idx == 4 else global_tui_state.get("active_side", "left"))
 							target_panel = global_tui_state[active_side_str]
 							if m_idx == 3 and i_idx == 0:
 								global_tui_state["menu_mode"] = "PYGAME_SETTINGS"
-							elif m_idx == 3 and i_idx == 2:
+							elif m_idx == 3 and i_idx == 1:
+								global_tui_state["dev_inspect_side"] = global_tui_state.get("active_side", "left")
+								global_tui_state["dev_selected_row"] = 0
+								global_tui_state["menu_mode"] = "PYGAME_DEV_MODE"
+							elif m_idx == 3 and i_idx == 3:
 								global_tui_state["menu_mode"] = "PYGAME_CREDITS"
 								continue
 							elif (m_idx == 0 or m_idx == 4) and i_idx == 1 and show_editor:
-								# Safe properties check: inspects the underlying broker wrapper class name
-								is_dnp = "DNP" in active_p_dict["vfs_handler"].__class__.__name__
-								fmt_type = "DNP" if is_dnp else "D64"
-								
+								h_ed = active_p_dict["vfs_handler"]
+								fmt_type = getattr(h_ed, "format_type", "D64")
+								start_t = getattr(h_ed, "default_dir_track", 1 if fmt_type == "DNP" else (40 if fmt_type == "D81" else 18))
+								start_s = getattr(h_ed, "default_dir_sector", 1 if fmt_type == "DNP" else 0)
+								max_t = getattr(h_ed, "max_tracks_limit", 255 if fmt_type == "DNP" else (80 if fmt_type == "D81" else (70 if fmt_type == "D71" else 35)))
 								global_tui_state["editor_runtime_context"] = {
-									"archive_name": active_p_dict["current_path"].split("//")[-1], 
+									"archive_name": active_p_dict["current_path"].split("//")[-1],
 									"format_type": fmt_type,
-									"track": 1 if is_dnp else 18, 
-									"sector": 34 if is_dnp else 0, 
-									"max_track": 255 if is_dnp else 35,
-									"cursor_offset": 0, 
-									"edit_mode": "NAV", 
-									"status_msg": "Sector Editor Active. Arrow keys navigation.",
-									"buffer": bytearray(active_p_dict["vfs_handler"].read_virtual_sector(1 if is_dnp else 18, 34 if is_dnp else 0))
+									"track": start_t,
+									"sector": start_s,
+									"max_track": max_t,
+									"cursor_offset": 0,
+									"edit_mode": "NAV",
+									"status_msg": f"Sector Editor Active ({fmt_type}). Arrow keys navigation.",
+									"buffer": bytearray(h_ed.read_virtual_sector(start_t, start_s))
 								}
 								global_tui_state["menu_mode"] = "PYGAME_EDITOR"
+							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "View BAM Editor" in items[i_idx]:
+								target_side = "left" if m_idx == 0 else "right"
+								m_panel = global_tui_state[target_side]
+								h_inst = m_panel.get("vfs_handler")
+								if m_panel.get("is_in_container") and h_inst and not m_panel.get("no_sector_editor", False):
+									b_trk = getattr(h_inst, "current_dir_track", 40) if getattr(h_inst, "format_type", "") == "D81" else 40
+									b_mgr = BAMManager(h_inst, bam_track=b_trk)
+									global_tui_state["bam_editor_state"] = {
+										"archive_name": m_panel["current_path"].split("//")[-1],
+										"format_type": b_mgr.params["format_type"],
+										"cursor_track": 1,
+										"cursor_sector": 0,
+										"top_visible_sector": 0,
+										"left_visible_track": 1,
+										"max_track": b_mgr.params["max_tracks"],
+										"sector_map": b_mgr.params["sector_map"],
+										"bam_manager": b_mgr,
+										"status_msg": f"BAM Editor Active ({b_mgr.params['format_type']}).",
+										"dirty": False,
+									}
+									global_tui_state["menu_mode"] = "PYGAME_BAM"
+								continue
+							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "View GCR Stream" in items[i_idx]:
+								target_side = "left" if m_idx == 0 else "right"
+								m_panel = global_tui_state[target_side]
+								h_inst = m_panel.get("vfs_handler")
+								if m_panel.get("is_in_container") and h_inst and getattr(h_inst, "format_type", "") == "G64":
+									td, _ = h_inst.get_raw_gcr_track_stream(18)
+									global_tui_state["gcr_viewer_state"] = {
+										"archive_name": m_panel["current_path"].split("//")[-1],
+										"track": 18,
+										"scroll_offset": 0,
+										"raw_stream": bytearray(td),
+										"vfs_handler": h_inst,
+									}
+									global_tui_state["menu_mode"] = "PYGAME_GCR"
+								continue
+							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Create 1581 Partition" in items[i_idx]:
+								target_side = "left" if m_idx == 0 else "right"
+								global_tui_state["menu_mode"] = "PANELS"
+								pg_d81_partition_wizard(target_side)
+								continue
+							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Validate Disk" in items[i_idx]:
+								target_side = "left" if m_idx == 0 else "right"
+								global_tui_state["menu_mode"] = "PANELS"
+								if pg_confirm_delete("Validate Disk? Unclosed splat files will be scratched and BAM rebuilt."):
+									_, msg = DiskValidatorEngine.validate_disk(global_tui_state[target_side])
+									global_tui_state["command_buffer"] = msg
+								else:
+									global_tui_state["command_buffer"] = "Validate Disk cancelled."
+								continue
 							elif (m_idx == 0 or m_idx == 4) and "Create Image" in items[i_idx]:
 								global_tui_state["menu_mode"] = "PANELS"
 								pg_create_image_wizard("left" if m_idx == 0 else "right")
@@ -3598,6 +4157,19 @@ class PygameVisualEngine:
 									global_tui_state, src_side,
 									progress_cb=lambda m: pg_show_copy_progress(1, 1, m)
 								)
+								dst_side = "right" if src_side == "left" else "left"
+								dst_p = global_tui_state.get(dst_side, {})
+								if dst_p.get("is_in_container") and dst_p.get("vfs_handler"):
+									dh = dst_p["vfs_handler"]
+									if hasattr(dh, "mount"):
+										dh.mount()
+									if hasattr(dh, "list_directory"):
+										res_fl = dh.list_directory()
+										if isinstance(res_fl, list):
+											dh.file_list = res_fl
+									dst_p["file_list"] = getattr(dh, "file_list", [])
+									dst_p["free_sectors_count"] = getattr(dh, "free_sectors_count", 0)
+									dst_p["disk_label_msg"] = getattr(dh, "disk_label_msg", "")
 								global_tui_state["command_buffer"] = msg
 								continue
 
@@ -3625,27 +4197,57 @@ class PygameVisualEngine:
 										_, msg = CMDPartitionManager.cleanup_partitions(t_handler)
 										FileCopyEngine._refresh_panel_view(t_panel)
 										global_tui_state["command_buffer"] = msg
-								continue
-
+									continue
+								elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Rescan Directory" in items[i_idx]:
+									target_side = "left" if m_idx == 0 else "right"
+									t_p = global_tui_state[target_side]
+									global_tui_state["menu_mode"] = "PANELS"
+									if t_p.get("is_in_container") and t_p.get("vfs_handler"):
+										vh = t_p["vfs_handler"]
+										if hasattr(vh, "mount"):
+											vh.mount()
+										if hasattr(vh, "list_directory"):
+											res_fl = vh.list_directory()
+											if isinstance(res_fl, list):
+												vh.file_list = res_fl
+										t_p["file_list"] = getattr(vh, "file_list", [])
+										t_p["free_sectors_count"] = getattr(vh, "free_sectors_count", t_p.get("free_sectors_count", 0))
+										t_p["disk_label_msg"] = getattr(vh, "disk_label_msg", t_p.get("disk_label_msg", ""))
+									else:
+										FileCopyEngine._refresh_panel_view(t_p)
+									global_tui_state["command_buffer"] = f"Rescanned {target_side.upper()} panel."
+									continue
 							elif m_idx == 1 and i_idx == 0:
 								ledger = target_panel.get("file_list", [])
 								h_index = target_panel.get("highlight_index", 0)
 								if ledger and h_index < len(ledger):
 									sel_file = ledger[h_index]
-									if "vfs_meta" in sel_file and not sel_file.get("is_directory") and not sel_file.get("is_virtual_container"):
+									if not sel_file.get("is_directory") and not sel_file.get("is_virtual_container"):
 										try:
-											vfs_node = sel_file["vfs_meta"]
-											payload = target_panel["vfs_handler"].extract_file_bytes(vfs_node)
-											global_tui_state["viewer_runtime_context"] = {"file_name": sel_file["name"], "payload": payload, "display_mode": "PROMPT", "scroll_row": 0, "lowercase_toggle": True, "reverse_state": False}
-											if global_tui_state.get("visual_mode") == "PETSCII":
-												global_tui_state["menu_mode"] = "PYGAME_VIEWER"
+											if target_panel.get("is_in_container") and target_panel.get("vfs_handler") and "vfs_meta" in sel_file:
+												vfs_node = sel_file["vfs_meta"]
+												payload = target_panel["vfs_handler"].extract_file_bytes(vfs_node)
 											else:
-												global_tui_state["menu_mode"] = "VIEWER"
-												running_mirror = False
+												full_host_p = os.path.join(target_panel.get("current_path", ""), sel_file["name"])
+												with open(full_host_p, "rb") as f_host:
+													payload = f_host.read()
+											global_tui_state["viewer_runtime_context"] = {
+												"file_name": sel_file["name"],
+												"payload": payload,
+												"display_mode": "PROMPT",
+												"scroll_row": 0,
+												"lowercase_toggle": True,
+												"reverse_state": False
+											}
+											global_tui_state["menu_mode"] = "PYGAME_VIEWER"
 										except Exception as e:
 											global_tui_state["command_buffer"] = f"LOAD FAULT: {str(e)}"
+											global_tui_state["menu_mode"] = "PANELS"
 									else:
 										global_tui_state["menu_mode"] = "PANELS"
+								else:
+									global_tui_state["menu_mode"] = "PANELS"
+								continue
 							elif m_idx == 1 and i_idx == 1:
 									global_tui_state["menu_mode"] = "PANELS"
 									FileCopyEngine.execute_copy(global_tui_state)
@@ -3669,6 +4271,9 @@ class PygameVisualEngine:
 								v_ctx["display_mode"] = "ASCII"
 							elif event.key == pygame.K_p:
 								v_ctx["display_mode"] = "PETSCII"
+							elif event.key == pygame.K_h:
+								v_ctx["display_mode"] = "HEX"
+								v_ctx["scroll_row"] = 0
 						else:
 							cur_scroll = v_ctx.get("scroll_row", 0)
 							max_avail = v_ctx.get("max_computed_rows", 1)
@@ -3691,6 +4296,24 @@ class PygameVisualEngine:
 						TUIController.process_scrolling_movement(active_panel, "UP", (24, 80))
 					elif event.key == pygame.K_DOWN:
 						TUIController.process_scrolling_movement(active_panel, "DOWN", (24, 80))
+					elif event.key == pygame.K_PAGEUP:
+						for _ in range(16):
+							TUIController.process_scrolling_movement(active_panel, "UP", (24, 80))
+					elif event.key == pygame.K_PAGEDOWN:
+						for _ in range(16):
+							TUIController.process_scrolling_movement(active_panel, "DOWN", (24, 80))
+					elif event.key == pygame.K_ESCAPE:
+						if active_panel.get("is_in_container"):
+							active_panel["current_path"] = active_panel.get("backed_host_path", os.getcwd())
+							active_panel["file_list"] = HostSystemScanner.scan_directory(active_panel["current_path"])
+							active_panel["free_space_msg"] = TUIController.get_host_free_space_string(active_panel["current_path"])
+							active_panel["is_in_container"] = False
+							active_panel["vfs_handler"] = None
+							active_panel["disk_label_msg"] = None
+							active_panel["highlight_index"] = 0
+							active_panel["top_visible_row"] = 0
+							global_tui_state["command_buffer"] = "VFS Dropped: Returned cleanly to host filesystem views."
+						continue
 					elif event.key in [pygame.K_RETURN, pygame.K_KP_ENTER]:
 						# FIXED: Strip away all duplicated code and pass calculations directly to our shared, bug-free driver tracks!
 						active_side_key = global_tui_state["active_side"]
@@ -4004,6 +4627,44 @@ class TUIDropDownMenu:
 		return formatted
 
 	@staticmethod
+	def build_menu_items(menu_idx, global_tui_state=None, panel_state=None):
+		"""Single source of truth for Left, File, Command, Options, and Right menus across TUI & Pygame."""
+		current_view_side = "left" if menu_idx == 0 else "right" if menu_idx == 4 else global_tui_state.get("active_side", "left") if global_tui_state else "left"
+		true_panel = global_tui_state[current_view_side] if global_tui_state else (panel_state or {})
+		show_sector_editor = true_panel.get("is_in_container", False) and not true_panel.get("no_sector_editor", False) and getattr(true_panel.get("vfs_handler"), "format_type", "") not in ("D2M", "D4M", "DHD")
+
+		menu_items = []
+		if menu_idx == 0 or menu_idx == 4:
+			if show_sector_editor:
+				handler = true_panel.get("vfs_handler")
+				fmt = getattr(handler, "format_type", "HOST") if handler else "HOST"
+				menu_items = [" Rescan Directory ", " View Sector Editor ", " View BAM Editor "]
+				if fmt == "G64":
+					menu_items.append(" View GCR Stream ")
+				if fmt == "D81":
+					menu_items.append(" Create 1581 Partition ")
+			else:
+				menu_items = [" Rescan Directory "]
+			if ImageCreatorEngine.is_panel_writable(true_panel):
+				menu_items.append(" Create Image ")
+			if CMDPartitionManager.is_cmd_pt_view(true_panel):
+				menu_items.extend([" Create New Partition ", " Delete Partition ", " Partition Cleanup "])
+			if SubdirCreatorEngine.get_panel_mkdir_mode(true_panel) is not None:
+				menu_items.append(" Make Subdir ")
+			dc_show, _, dc_lbl, _ = DiskCopyEngine.get_disk_copy_menu_state(global_tui_state, "left" if menu_idx == 0 else "right")
+			if dc_show:
+				menu_items.append(dc_lbl)
+			if DiskValidatorEngine.can_validate_panel(true_panel):
+				menu_items.append(" Validate Disk ")
+		elif menu_idx == 1:
+			menu_items = [" View File ", " Copy File ", " Delete ", " File Info "]
+		elif menu_idx == 2:
+			menu_items = [" Mount Archive ", " Run Script Macro "]
+		elif menu_idx == 3:
+			menu_items = [" Settings ", " Dev Mode ", " ─────────────── ", " Credits Info "]
+		return TUIDropDownMenu.format_aligned_menu_items(menu_items)
+
+	@staticmethod
 	def draw_menu_card(stdscr, menu_idx, active_item_idx, panel_state, global_tui_state=None):
 		menu_columns = {0: 2, 1: 10, 2: 18, 3: 29, 4: 40}
 		start_x = menu_columns[menu_idx]
@@ -4018,46 +4679,8 @@ class TUIDropDownMenu:
 		no_editor_flag = true_panel.get("no_sector_editor", False)
 		show_sector_editor = true_panel.get("is_in_container", False) and not true_panel.get("no_sector_editor", False) and getattr(true_panel.get("vfs_handler"), "format_type", "") not in ("D2M", "D4M", "DHD")
 
-
 		menu_items = []
-		if menu_idx == 0 or menu_idx == 4:
-			if show_sector_editor:
-				# 1. RESOLVE THE ACTIVE FILE SYSTEM FORMAT LAYER
-				handler = true_panel.get("vfs_handler")
-				fmt = getattr(handler, "format_type", "HOST") if handler else "HOST"
-				
-				# 2. BUILD CONTEXT-AWARE DROP-DOWN MENU ARRAYS
-				# Start with your universal base options available for all configurations
-				menu_items = [" Rescan Directory ", " View Sector Editor ", " View BAM Editor "]
-				
-				# EXCLUSIVE GUARD: Show 'GCR Stream Viewer' ONLY if a true G64 image is mounted! [1.1]
-				if fmt == "G64":
-					menu_items.append(" View GCR Stream ")
-					
-				# EXCLUSIVE GUARD: Show 'Create 1581 Partition' ONLY if a D81 image is mounted! [1.13]
-				if fmt == "D81":
-					menu_items.append(" Create 1581 Partition ")
-			else:
-					menu_items = [" Rescan Directory "]
-			if ImageCreatorEngine.is_panel_writable(true_panel):
-				menu_items.append(" Create Image ")
-			if CMDPartitionManager.is_cmd_pt_view(true_panel):
-				menu_items.extend([" Create New Partition ", " Delete Partition ", " Partition Cleanup "])
-			if SubdirCreatorEngine.get_panel_mkdir_mode(true_panel) is not None:
-				menu_items.append(" Make Subdir ")
-			dc_show, _, dc_lbl, _ = DiskCopyEngine.get_disk_copy_menu_state(global_tui_state, "left" if menu_idx == 0 else "right")
-			if dc_show:
-				menu_items.append(dc_lbl)
-			if DiskValidatorEngine.can_validate_panel(true_panel):
-				menu_items.append(" Validate Disk ")
-
-		elif menu_idx == 1:
-			menu_items = [" View File ", " Copy File ", " Delete ", " File Info "]
-		elif menu_idx == 2:
-			menu_items = [" Mount Archive ", " Run Script Macro "]
-		elif menu_idx == 3:
-			menu_items = [" Settings ", " Dev Mode ", " ───────────────── ", " Credits Info "]
-		menu_items = TUIDropDownMenu.format_aligned_menu_items(menu_items)
+		menu_items = TUIDropDownMenu.build_menu_items(menu_idx, global_tui_state, panel_state)
 
 		# FIXED: Guard check and geometry dimension variables restored cleanly! [1.26]
 		if not menu_items: 
@@ -10611,38 +11234,9 @@ def main_orchestration_loop(stdscr):
 			# Evaluate current menu target panel parameters cleanly
 			show_editor = live_panel_state.get("is_in_container", False) and menu_handler is not None and not live_panel_state.get("no_sector_editor", False) and getattr(menu_handler, "format_type", "") not in ("D2M", "D4M", "DHD")
 			
-			if m_idx == 0 or m_idx == 4:
-				if show_editor:
-					fmt = getattr(menu_handler, "format_type", "HOST")
-					items = [" Rescan Directory ", " View Sector Editor ", " View BAM Editor "]
-					if fmt == "G64":
-						items.append(" View GCR Stream ")
-					if fmt == "D81":
-						items.append(" Create 1581 Partition ")
-				else:
-					items = [" Rescan Directory "]
-				if ImageCreatorEngine.is_panel_writable(live_panel_state):
-					items.append(" Create Image ")
-				if CMDPartitionManager.is_cmd_pt_view(live_panel_state):
-					items.extend([" Create New Partition ", " Delete Partition ", " Partition Cleanup "])
-				if SubdirCreatorEngine.get_panel_mkdir_mode(live_panel_state) is not None:
-					items.append(" Make Subdir ")
-				dc_show, _, dc_lbl, _ = DiskCopyEngine.get_disk_copy_menu_state(app_state, "left" if m_idx == 0 else "right")
-				if dc_show:
-					items.append(dc_lbl)
-				if DiskValidatorEngine.can_validate_panel(live_panel_state):
-					items.append(" Validate Disk ")
-
-
-			elif m_idx == 1:
-				items = [" View File ", " Copy File ", " Delete ", " File Info "]
-			elif m_idx == 2:
-				items = [" Mount Archive ", " Run Script Macro "]
-			elif m_idx == 3:
-				items = [" Settings ", " Dev Mode ", " ───────────────── ", " Credits Info "]
-			else:
+			items = TUIDropDownMenu.build_menu_items(m_idx, app_state)
+			if not items:
 				items = [" Close Sub-Menu "]
-			items = TUIDropDownMenu.format_aligned_menu_items(items)
 
 			if key_stroke == curses.KEY_LEFT:
 				app_state["active_menu_header_idx"] = (m_idx - 1) % 5
@@ -10659,6 +11253,9 @@ def main_orchestration_loop(stdscr):
 				app_state["active_menu_item_idx"] = (i_idx + 1) % len(items)
 				continue
 			elif key_stroke == 10 or key_stroke == 13 or key_stroke == 343:
+				if i_idx < 0 or i_idx >= len(items):
+					app_state["menu_mode"] = "PANELS"
+					continue
 				if "─────" in items[i_idx]:
 					continue
 				# Close the menu overlay since an action choice has been made
@@ -10673,6 +11270,25 @@ def main_orchestration_loop(stdscr):
 						continue
 					elif m_idx == 3 and i_idx == 3:
 						TUIDropDownMenu.show_credits_popup(stdscr)
+						continue
+					elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Rescan Directory" in items[i_idx]:
+						target_side = "left" if m_idx == 0 else "right"
+						t_p = app_state[target_side]
+						app_state["menu_mode"] = "PANELS"
+						if t_p.get("is_in_container") and t_p.get("vfs_handler"):
+							vh = t_p["vfs_handler"]
+							if hasattr(vh, "mount"):
+								vh.mount()
+							if hasattr(vh, "list_directory"):
+								res_fl = vh.list_directory()
+								if isinstance(res_fl, list):
+									vh.file_list = res_fl
+							t_p["file_list"] = getattr(vh, "file_list", [])
+							t_p["free_sectors_count"] = getattr(vh, "free_sectors_count", t_p.get("free_sectors_count", 0))
+							t_p["disk_label_msg"] = getattr(vh, "disk_label_msg", t_p.get("disk_label_msg", ""))
+						else:
+							FileCopyEngine._refresh_panel_view(t_p)
+						app_state["command_buffer"] = f"Rescanned {target_side.upper()} panel."
 						continue
 					elif (m_idx == 0 or m_idx == 4) and i_idx == 1 and show_editor:
 						# View Sector Editor action chosen
@@ -11248,8 +11864,14 @@ class FileCopyEngine:
 		"""Refreshes the destination panel's file list and free space counter."""
 		if panel_dict.get("is_in_container") and panel_dict.get("vfs_handler"):
 			h = panel_dict["vfs_handler"]
-			panel_dict["file_list"] = h.list_directory()
+			if hasattr(h, "mount"):
+				h.mount()
+			res_fl = h.list_directory()
+			if isinstance(res_fl, list):
+				h.file_list = res_fl
+			panel_dict["file_list"] = getattr(h, "file_list", [])
 			panel_dict["free_sectors_count"] = getattr(h, "free_sectors_count", 0)
+			panel_dict["disk_label_msg"] = getattr(h, "disk_label_msg", panel_dict.get("disk_label_msg", ""))
 			if panel_dict["file_list"]:
 				for node in panel_dict["file_list"]:
 					nm = node.get("name", "")
@@ -12779,6 +13401,8 @@ class FileInfoEngine:
 				try:
 					raw_bytes = handler.extract_file_bytes(vfs_meta) or b""
 					byte_size = len(raw_bytes)
+					if cbm_blocks == 0 and byte_size > 0:
+						cbm_blocks = max(1, (byte_size + 253) // 254)
 				except Exception:
 					raw_bytes = b""
 					byte_size = cbm_blocks * 254
@@ -13954,15 +14578,20 @@ class DiskValidatorEngine:
 					else:
 						bam_mgr.free_sector(t, s)
 			bam_mgr.flush_bam_changes_to_media()
+		if fmt == "DNP" and hasattr(h, "dnp_h"):
+			SubdirCreatorEngine._flush_dnp_to_parent(h, h.dnp_h)
 		if hasattr(h, "mount"):
 			h.mount()
-		h.list_directory()
+		res_fl = h.list_directory()
+		if isinstance(res_fl, list):
+			h.file_list = res_fl
 		new_free = bam_mgr.count_free_blocks(use_historical=False)
 		h.free_sectors_count = new_free
 		panel["file_list"] = getattr(h, "file_list", [])
 		panel["free_sectors_count"] = new_free
 		panel["disk_label_msg"] = getattr(h, "disk_label_msg", "")
 		return True, f"SUCCESS: Validated {fmt} ({stats['files']} entries, {stats['splats']} splat scratched)."
+
 
 
 # ----------------------------------------------------------------------------

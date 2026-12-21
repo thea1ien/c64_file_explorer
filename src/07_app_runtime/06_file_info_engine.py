@@ -162,6 +162,8 @@ class FileInfoEngine:
 				try:
 					raw_bytes = handler.extract_file_bytes(vfs_meta) or b""
 					byte_size = len(raw_bytes)
+					if cbm_blocks == 0 and byte_size > 0:
+						cbm_blocks = max(1, (byte_size + 253) // 254)
 				except Exception:
 					raw_bytes = b""
 					byte_size = cbm_blocks * 254

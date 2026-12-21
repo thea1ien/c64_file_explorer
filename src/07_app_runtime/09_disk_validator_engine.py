@@ -274,13 +274,18 @@ class DiskValidatorEngine:
 					else:
 						bam_mgr.free_sector(t, s)
 			bam_mgr.flush_bam_changes_to_media()
+		if fmt == "DNP" and hasattr(h, "dnp_h"):
+			SubdirCreatorEngine._flush_dnp_to_parent(h, h.dnp_h)
 		if hasattr(h, "mount"):
 			h.mount()
-		h.list_directory()
+		res_fl = h.list_directory()
+		if isinstance(res_fl, list):
+			h.file_list = res_fl
 		new_free = bam_mgr.count_free_blocks(use_historical=False)
 		h.free_sectors_count = new_free
 		panel["file_list"] = getattr(h, "file_list", [])
 		panel["free_sectors_count"] = new_free
 		panel["disk_label_msg"] = getattr(h, "disk_label_msg", "")
 		return True, f"SUCCESS: Validated {fmt} ({stats['files']} entries, {stats['splats']} splat scratched)."
+
 

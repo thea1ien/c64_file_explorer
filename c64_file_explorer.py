@@ -1968,7 +1968,7 @@ class BAMManager:
 
 class ConfigurationManager:
 	"""Handles robust JSON configuration file operations with version matrix matching."""
-	VERSION = "2.0.6" # Synced Pygame so it should now have all the options/features that TUI mode has
+	VERSION = "2.0.7" # Added rename options for files, sub-directories, partitions, and disk label/ID
 	FILE_NAME = "c64_file_explorer_config.json"
 	DEFAULT_CONFIG = {
 		"version": VERSION,

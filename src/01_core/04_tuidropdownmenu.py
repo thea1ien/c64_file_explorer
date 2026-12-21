@@ -6,6 +6,8 @@ class TUIDropDownMenu:
 		"Create 1581 Partition": "F7",
 		"View File": "F3",
 		"Copy File": "F5",
+		"Rename": "F6",
+		"Rename Disk / ID": "CTRL+F6",
 		"Delete": "F8",
 		"File Info": "CTRL+G",
 	}
@@ -21,11 +23,7 @@ class TUIDropDownMenu:
 				parsed.append((raw, None))
 				continue
 			lbl = raw.rstrip()
-			sc = ""
-			for k_name, k_bind in TUIDropDownMenu.SHORTCUT_MAP.items():
-				if k_name in lbl:
-					sc = k_bind
-					break
+			sc = TUIDropDownMenu.SHORTCUT_MAP.get(lbl.strip(), "")
 			max_lbl = max(max_lbl, len(lbl))
 			max_key = max(max_key, len(sc))
 			parsed.append((lbl, sc))
@@ -71,8 +69,10 @@ class TUIDropDownMenu:
 				menu_items.append(dc_lbl)
 			if DiskValidatorEngine.can_validate_panel(true_panel):
 				menu_items.append(" Validate Disk ")
+			if RenameEngine.can_rename_disk_header(true_panel):
+				menu_items.append(" Rename Disk / ID ")
 		elif menu_idx == 1:
-			menu_items = [" View File ", " Copy File ", " Delete ", " File Info "]
+			menu_items = [" View File ", " Copy File ", " Rename ", " Delete ", " File Info "]
 		elif menu_idx == 2:
 			menu_items = [" Mount Archive ", " Run Script Macro "]
 		elif menu_idx == 3:

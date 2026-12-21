@@ -155,7 +155,7 @@ class TUIRenderer:
 			return
 		hotkeys = [
 			("1", "Help"), ("2", "Left"), ("3", "View"), ("4", "Edit"),
-			("5", "Copy"), ("6", "RenMov"), ("7", "Mkdir"), ("8", "Delete"),
+			("5", "Copy"), ("6", "Rename"), ("7", "Mkdir"), ("8", "Delete"),
 			("9", "Right"), ("10", "Quit")
 		]
 		current_col = 0

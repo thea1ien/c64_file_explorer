@@ -3081,6 +3081,135 @@ class PygameVisualEngine:
 							elif fld == 2 and len(id_buf) < 2:
 								id_buf.append(ch)
 
+		def pg_rename_item_wizard(target_side):
+			panel = global_tui_state[target_side]
+			files = panel.get("file_list", [])
+			h_idx = panel.get("highlight_index", 0)
+			if not files or h_idx >= len(files):
+				global_tui_state["command_buffer"] = "ALERT: Nothing selected to rename."
+				return False
+			old_nm = files[h_idx].get("name", "")
+			if old_nm == ".." or files[h_idx].get("type_display") == "SYSTEM":
+				global_tui_state["command_buffer"] = "ALERT: Cannot rename system or parent '..' entry."
+				return False
+
+			is_vfs = bool(panel.get("is_in_container") and panel.get("vfs_handler"))
+			max_len = 16 if is_vfs else 48
+			name_buf = list((old_nm.replace("_", " ").lower() if is_vfs else old_nm)[:max_len])
+			err_msg = ""
+			px, py, pw, ph = char_w * 9, char_h * 9, char_w * 62, char_h * 11
+			while True:
+				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
+				pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
+				screen.blit(font_obj.render(f" RENAME: '{old_nm[:36]}'", True, (255, 255, 85)), (px + char_w * 2, py + char_h))
+				screen.blit(font_obj.render("-" * 58, True, (170, 255, 238)), (px + char_w * 2, py + char_h * 2))
+				disp_nm = "".join(name_buf)[-36:]
+				ry = py + char_h * 4
+				pygame.draw.rect(screen, (255, 255, 255), (px + char_w * 2, ry, pw - char_w * 4, char_h))
+				screen.blit(font_obj.render(f" New Name : [ {disp_nm:<36} ] ", True, (0, 0, 0)), (px + char_w * 2, ry))
+				if err_msg:
+					screen.blit(font_obj.render(f" {err_msg[:56]}", True, (255, 119, 119)), (px + char_w * 2, py + char_h * 6))
+				screen.blit(font_obj.render(" [ENTER] Rename | [ESC] Cancel ", True, (170, 255, 255)), (px + char_w * 15, py + char_h * 8))
+				pygame.display.flip()
+				for ev in pygame.event.get():
+					if ev.type == pygame.QUIT:
+						return False
+					if ev.type == pygame.KEYDOWN:
+						err_msg = ""
+						if ev.key == pygame.K_ESCAPE:
+							global_tui_state["command_buffer"] = "Rename cancelled."
+							pygame.event.clear()
+							return False
+						elif ev.key == pygame.K_BACKSPACE:
+							if name_buf:
+								name_buf.pop()
+						elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+							ok, msg = RenameEngine.rename_selected_item(panel, "".join(name_buf))
+							if not ok:
+								err_msg = msg
+								continue
+							global_tui_state["command_buffer"] = msg
+							pygame.event.clear()
+							return True
+						elif ev.unicode and ev.unicode.isprintable():
+							ch = ev.unicode
+							if len(name_buf) < max_len and ch not in '\\/:*?"<>|':
+								name_buf.append(ch.lower() if is_vfs else ch)
+
+		def pg_rename_disk_wizard(target_side):
+			panel = global_tui_state[target_side]
+			if not RenameEngine.can_rename_disk_header(panel):
+				global_tui_state["command_buffer"] = "ERROR: Active disk/partition header cannot be modified."
+				return False
+			h = panel["vfs_handler"]
+			fmt = getattr(h, "format_type", "D64")
+			cur_lbl, cur_id = "DISK LABEL", ("81" if fmt == "D81" else "2A")
+			try:
+				if fmt in ("D64", "G64", "D71"):
+					hdr = h.read_virtual_sector(18, 0)
+					cur_lbl = PETSCIIDecoder.decode_name(hdr[144:160]).replace("_", " ").rstrip()
+					cur_id = PETSCIIDecoder.decode_name(hdr[162:164]).strip().upper() or "2A"
+				elif fmt == "D81":
+					hdr = h.read_virtual_sector(int(getattr(h, "current_dir_track", 40)), 0)
+					cur_lbl = PETSCIIDecoder.decode_name(hdr[4:20]).replace("_", " ").rstrip()
+					cur_id = PETSCIIDecoder.decode_name(hdr[22:24]).strip().upper() or "81"
+				elif fmt == "DNP":
+					inner = getattr(h, "dnp_h", h)
+					hdr = h.read_virtual_sector(int(getattr(inner, "current_track", 1)), int(getattr(inner, "current_sector", 1)))
+					cur_lbl = PETSCIIDecoder.decode_name(hdr[4:20]).replace("_", " ").rstrip()
+					cur_id = PETSCIIDecoder.decode_name(hdr[22:24]).strip().upper() or "1H"
+			except Exception:
+				pass
+
+			lbl_buf = list(cur_lbl[:16])
+			id_buf = list(cur_id[:2])
+			fld = 0
+			px, py, pw, ph = char_w * 9, char_h * 8, char_w * 62, char_h * 13
+			while True:
+				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
+				pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
+				screen.blit(font_obj.render(f" RENAME {fmt} DISK HEADER & ID", True, (255, 255, 85)), (px + char_w * 2, py + char_h))
+				screen.blit(font_obj.render("-" * 58, True, (170, 255, 238)), (px + char_w * 2, py + char_h * 2))
+				rows = [
+					(0, f" Disk Label (16 max): [ {''.join(lbl_buf):<16} ] "),
+					(1, f" Disk ID	  (2 max) : [ {''.join(id_buf):<2} ] "),
+				]
+				for fid, ftxt in rows:
+					ry = py + char_h * (4 + fid * 2)
+					if fld == fid:
+						pygame.draw.rect(screen, (255, 255, 255), (px + char_w * 2, ry, pw - char_w * 4, char_h))
+						screen.blit(font_obj.render(ftxt, True, (0, 0, 0)), (px + char_w * 2, ry))
+					else:
+						screen.blit(font_obj.render(ftxt, True, (255, 255, 255)), (px + char_w * 2, ry))
+				screen.blit(font_obj.render(" [UP/DN] Field | [ENTER] Save | [ESC] Cancel ", True, (170, 255, 255)), (px + char_w * 10, py + char_h * 9))
+				pygame.display.flip()
+				for ev in pygame.event.get():
+					if ev.type == pygame.QUIT:
+						return False
+					if ev.type == pygame.KEYDOWN:
+						if ev.key == pygame.K_ESCAPE:
+							global_tui_state["command_buffer"] = "Disk header rename cancelled."
+							pygame.event.clear()
+							return False
+						elif ev.key in (pygame.K_UP, pygame.K_DOWN, pygame.K_TAB):
+							fld = 1 - fld
+						elif ev.key == pygame.K_BACKSPACE:
+							if fld == 0 and lbl_buf:
+								lbl_buf.pop()
+							elif fld == 1 and id_buf:
+								id_buf.pop()
+						elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+							_, msg = RenameEngine.rename_disk_header(panel, "".join(lbl_buf), "".join(id_buf))
+							global_tui_state["command_buffer"] = msg
+							pygame.event.clear()
+							return True
+						elif ev.unicode and ev.unicode.isprintable():
+							ch = ev.unicode.lower() if fld == 0 else ev.unicode.upper()
+							if fld == 0 and len(lbl_buf) < 16:
+								lbl_buf.append(ch)
+							elif fld == 1 and len(id_buf) < 2:
+								id_buf.append(ch)
+
 		last_updir_click = {"side": None, "ts": 0}
 		running_mirror = True
 		while running_mirror:
@@ -3120,15 +3249,23 @@ class PygameVisualEngine:
 				screen.blit(font_obj.render(" Name │ Type │ Size ", True, PygameVisualEngine.C64_PALETTE.get(1)), (left_x, char_h * 6))
 				screen.blit(font_obj.render("────────────────────┼──────┼──────", True, PygameVisualEngine.C64_PALETTE.get(1)), (left_x, char_h * 7))
 
+				has_hdr_l = bool(left_state.get("is_in_container") and left_state.get("disk_label_msg"))
+				start_row_l = 9 if has_hdr_l else 8
+				vis_rows_l = 15 if has_hdr_l else 16
+				if has_hdr_l:
+					hdr_col_l = PygameVisualEngine.C64_PALETTE.get(7) if left_active else PygameVisualEngine.C64_PALETTE.get(1)
+					hdr_txt_l = f"{left_state.get('disk_label_msg', ''):<33}Blks"[:37]
+					screen.blit(font_obj.render(hdr_txt_l, True, hdr_col_l), (left_x, 8 * char_h))
+
 				file_items_l = left_state["file_list"]
 				top_visible_l = left_state.get("top_visible_row", 0)
 				highlight_idx_l = left_state.get("highlight_index", 0)
-				for r_idx in range(16):
+				for r_idx in range(vis_rows_l):
 					f_idx = top_visible_l + r_idx
 					if f_idx >= len(file_items_l):
 						break
 					item = file_items_l[f_idx]
-					px_y = (8 + r_idx) * char_h
+					px_y = (start_row_l + r_idx) * char_h
 					c_nm = f"{item['name']:<18}"[:18]
 					t_lb = f"{item.get('type_display', 'PRG'):<4}"[:4]
 					s_lb = f"{str(item.get('size_display', '0')):>4}"[:4]
@@ -3157,15 +3294,23 @@ class PygameVisualEngine:
 				screen.blit(font_obj.render(" Name │ Type │ Size ", True, PygameVisualEngine.C64_PALETTE.get(1)), (right_x, char_h * 6))
 				screen.blit(font_obj.render("────────────────────┼──────┼──────", True, PygameVisualEngine.C64_PALETTE.get(1)), (right_x, char_h * 7))
 
+				has_hdr_r = bool(right_state.get("is_in_container") and right_state.get("disk_label_msg"))
+				start_row_r = 9 if has_hdr_r else 8
+				vis_rows_r = 15 if has_hdr_r else 16
+				if has_hdr_r:
+					hdr_col_r = PygameVisualEngine.C64_PALETTE.get(7) if right_active else PygameVisualEngine.C64_PALETTE.get(1)
+					hdr_txt_r = f"{right_state.get('disk_label_msg', ''):<33}Blks"[:37]
+					screen.blit(font_obj.render(hdr_txt_r, True, hdr_col_r), (right_x, 8 * char_h))
+
 				file_items_r = right_state["file_list"]
 				top_visible_r = right_state.get("top_visible_row", 0)
 				highlight_idx_r = right_state.get("highlight_index", 0)
-				for r_idx in range(16):
+				for r_idx in range(vis_rows_r):
 					f_idx = top_visible_r + r_idx
 					if f_idx >= len(file_items_r):
 						break
 					item = file_items_r[f_idx]
-					px_y = (8 + r_idx) * char_h
+					px_y = (start_row_r + r_idx) * char_h
 					c_nm = f"{item['name']:<18}"[:18]
 					t_lb = f"{item.get('type_display', 'PRG'):<4}"[:4]
 					s_lb = f"{str(item.get('size_display', '0')):>4}"[:4]
@@ -3513,7 +3658,7 @@ class PygameVisualEngine:
 			if global_tui_state.get("menu_mode") not in ["PYGAME_VIEWER", "PYGAME_EDITOR", "PYGAME_BAM", "PYGAME_GCR"]:
 				screen.blit(font_obj.render(f" SYSTEM: {global_tui_state['command_buffer']}"[:76], True, PygameVisualEngine.C64_PALETTE.get(1)), (char_w * 3, char_h * 25))
 				pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE.get(1), (char_w * 2, char_h * 27, 76 * char_w, char_h))
-				screen.blit(font_obj.render(" 1 Help  2 Left   3 View  4 Edit  5 Copy  6 RenMov 7 Mkdir	 8 Delete 9 Right 10 Quit ", True, PygameVisualEngine.C64_PALETTE.get(0)), (char_w * 2, char_h * 27))
+				screen.blit(font_obj.render(" 1 Help  2 Left   3 View  4 Edit  5 Copy  6 Rename 7 Mkdir	 8 Delete 9 Right 10 Quit ", True, PygameVisualEngine.C64_PALETTE.get(0)), (char_w * 2, char_h * 27))
 				screen.blit(font_obj.render(" [F2/F9/M] Dropdown Menu │ [TAB] Swap Panel │ [Arrows] Move Highlight ", True, PygameVisualEngine.C64_PALETTE.get(1)), (char_w * 3, char_h * 29))
 
 
@@ -3594,6 +3739,8 @@ class PygameVisualEngine:
 									global_tui_state["command_buffer"] = "ALERT: Mount a disk image first to open Sector Editor."
 							elif 30 <= col_c < 37:							# 5 Copy
 								FileCopyEngine.execute_copy(global_tui_state)
+							elif 37 <= col_c < 41: # 6 RenMov
+								pg_rename_item_wizard(global_tui_state.get("active_side", "left"))
 							elif 41 <= col_c < 47:							# 7 Mkdir
 								pg_make_subdir_wizard(global_tui_state.get("active_side", "left"))
 							elif 47 <= col_c < 55:							# 8 Delete
@@ -3615,7 +3762,11 @@ class PygameVisualEngine:
 								was_same = (global_tui_state["active_side"] == clicked_side)
 								global_tui_state["active_side"] = clicked_side
 								p_dict = global_tui_state[clicked_side]
-								clicked_idx = p_dict.get("top_visible_row", 0) + (row_c - 8)
+								has_hdr_row = bool(p_dict.get("is_in_container") and p_dict.get("disk_label_msg"))
+								row_start_c = 9 if has_hdr_row else 8
+								if row_c < row_start_c:
+									continue
+								clicked_idx = p_dict.get("top_visible_row", 0) + (row_c - row_start_c)
 								if 0 <= clicked_idx < len(p_dict.get("file_list", [])):
 										clicked_item = p_dict["file_list"][clicked_idx]
 										already_sel = was_same and (p_dict.get("highlight_index") == clicked_idx)
@@ -3667,6 +3818,11 @@ class PygameVisualEngine:
 					continue
 	
 				elif event.type == pygame.KEYDOWN:
+					if getattr(event, "repeat", False) and event.key in (
+						pygame.K_F1, pygame.K_F3, pygame.K_F4, pygame.K_F5, pygame.K_F6,
+						pygame.K_F7, pygame.K_F8, pygame.K_DELETE, pygame.K_RETURN, pygame.K_KP_ENTER
+					):
+						continue
 					if event.key == pygame.K_F10:
 						pygame.quit()
 						import sys
@@ -4016,6 +4172,12 @@ class PygameVisualEngine:
 					elif event.key == pygame.K_F5:
 						FileCopyEngine.execute_copy(global_tui_state)
 						continue
+					elif event.key == pygame.K_F6 and (pygame.key.get_mods() & pygame.KMOD_CTRL):
+						pg_rename_disk_wizard(global_tui_state.get("active_side", "left"))
+						continue
+					elif event.key == pygame.K_F6:
+						pg_rename_item_wizard(global_tui_state.get("active_side", "left"))
+						continue
 					elif event.key == pygame.K_F7:
 						t_s = global_tui_state.get("active_side", "left")
 						t_p = global_tui_state[t_s]
@@ -4134,6 +4296,11 @@ class PygameVisualEngine:
 									global_tui_state["command_buffer"] = msg
 								else:
 									global_tui_state["command_buffer"] = "Validate Disk cancelled."
+								continue
+							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Rename Disk / ID" in items[i_idx]:
+								target_side = "left" if m_idx == 0 else "right"
+								global_tui_state["menu_mode"] = "PANELS"
+								pg_rename_disk_wizard(target_side)
 								continue
 							elif (m_idx == 0 or m_idx == 4) and "Create Image" in items[i_idx]:
 								global_tui_state["menu_mode"] = "PANELS"
@@ -4254,9 +4421,13 @@ class PygameVisualEngine:
 									continue
 							elif m_idx == 1 and i_idx == 2:
 								global_tui_state["menu_mode"] = "PANELS"
-								FileDeleteEngine.execute_delete(global_tui_state, pg_confirm_delete)
+								pg_rename_item_wizard(global_tui_state.get("active_side", "left"))
 								continue
 							elif m_idx == 1 and i_idx == 3:
+								global_tui_state["menu_mode"] = "PANELS"
+								FileDeleteEngine.execute_delete(global_tui_state, pg_confirm_delete)
+								continue
+							elif m_idx == 1 and i_idx == 4:
 								global_tui_state["menu_mode"] = "PANELS"
 								pg_file_info_modal(global_tui_state.get("active_side", "left"))
 								continue
@@ -4591,6 +4762,8 @@ class TUIDropDownMenu:
 		"Create 1581 Partition": "F7",
 		"View File": "F3",
 		"Copy File": "F5",
+		"Rename": "F6",
+		"Rename Disk / ID": "CTRL+F6",
 		"Delete": "F8",
 		"File Info": "CTRL+G",
 	}
@@ -4606,11 +4779,7 @@ class TUIDropDownMenu:
 				parsed.append((raw, None))
 				continue
 			lbl = raw.rstrip()
-			sc = ""
-			for k_name, k_bind in TUIDropDownMenu.SHORTCUT_MAP.items():
-				if k_name in lbl:
-					sc = k_bind
-					break
+			sc = TUIDropDownMenu.SHORTCUT_MAP.get(lbl.strip(), "")
 			max_lbl = max(max_lbl, len(lbl))
 			max_key = max(max_key, len(sc))
 			parsed.append((lbl, sc))
@@ -4656,8 +4825,10 @@ class TUIDropDownMenu:
 				menu_items.append(dc_lbl)
 			if DiskValidatorEngine.can_validate_panel(true_panel):
 				menu_items.append(" Validate Disk ")
+			if RenameEngine.can_rename_disk_header(true_panel):
+				menu_items.append(" Rename Disk / ID ")
 		elif menu_idx == 1:
-			menu_items = [" View File ", " Copy File ", " Delete ", " File Info "]
+			menu_items = [" View File ", " Copy File ", " Rename ", " Delete ", " File Info "]
 		elif menu_idx == 2:
 			menu_items = [" Mount Archive ", " Run Script Macro "]
 		elif menu_idx == 3:
@@ -5233,7 +5404,7 @@ class TUIRenderer:
 			return
 		hotkeys = [
 			("1", "Help"), ("2", "Left"), ("3", "View"), ("4", "Edit"),
-			("5", "Copy"), ("6", "RenMov"), ("7", "Mkdir"), ("8", "Delete"),
+			("5", "Copy"), ("6", "Rename"), ("7", "Mkdir"), ("8", "Delete"),
 			("9", "Right"), ("10", "Quit")
 		]
 		current_col = 0
@@ -10099,6 +10270,140 @@ def tui_file_info_modal(stdscr, app_state, target_side):
 				else:
 					return True
 
+def tui_rename_item_wizard(stdscr, app_state, target_side):
+	panel = app_state[target_side]
+	files = panel.get("file_list", [])
+	h_idx = panel.get("highlight_index", 0)
+	if not files or h_idx >= len(files):
+		app_state["command_buffer"] = "ALERT: Nothing selected to rename."
+		return False
+	old_nm = files[h_idx].get("name", "")
+	if old_nm == ".." or files[h_idx].get("type_display") == "SYSTEM":
+		app_state["command_buffer"] = "ALERT: Cannot rename system or parent '..' entry."
+		return False
+
+	is_vfs = bool(panel.get("is_in_container") and panel.get("vfs_handler"))
+	max_len = 16 if is_vfs else 48
+	name_buf = list((old_nm.replace("_", " ").lower() if is_vfs else old_nm)[:max_len])
+	err_msg = ""
+	max_y, max_x = stdscr.getmaxyx()
+	box_w, box_h = 62, 11
+	sx = max(0, (max_x - box_w) // 2)
+	sy = max(0, (max_y - box_h) // 2)
+
+	while True:
+		stdscr.attron(curses.color_pair(4))
+		for r in range(box_h):
+			if r == 0:
+				stdscr.addstr(sy + r, sx, "+" + "-" * (box_w - 2) + "+")
+			elif r == box_h - 1:
+				stdscr.addstr(sy + r, sx, "+" + "-" * (box_w - 2) + "+")
+			else:
+				stdscr.addstr(sy + r, sx, "|" + " " * (box_w - 2) + "|")
+		stdscr.addstr(sy + 1, sx + 3, f"RENAME: '{old_nm[:36]}'", curses.A_BOLD)
+		stdscr.addstr(sy + 2, sx + 2, "-" * (box_w - 4))
+		disp_nm = "".join(name_buf)[-36:]
+		stdscr.addstr(sy + 4, sx + 3, f" New Name : [ {disp_nm:<36} ] ", curses.color_pair(3))
+		if err_msg:
+			stdscr.addstr(sy + 6, sx + 3, f"{err_msg:<{box_w - 6}}"[:box_w - 6], curses.color_pair(2) | curses.A_BOLD)
+		footer = " [ENTER] Rename | [ESC] Cancel "
+		stdscr.addstr(sy + 8, sx + max(2, (box_w - len(footer)) // 2), footer, curses.A_REVERSE)
+		stdscr.attroff(curses.color_pair(4))
+		stdscr.refresh()
+
+		k = stdscr.getch()
+		err_msg = ""
+		if k == 27:
+			app_state["command_buffer"] = "Rename cancelled."
+			return False
+		elif k in (8, 127, 263, curses.KEY_BACKSPACE):
+			if name_buf:
+				name_buf.pop()
+		elif 32 <= k <= 126:
+			ch = chr(k)
+			if len(name_buf) < max_len and ch not in '\\/:*?"<>|':
+				name_buf.append(ch.lower() if is_vfs else ch)
+		elif k in (10, 13):
+			ok, msg = RenameEngine.rename_selected_item(panel, "".join(name_buf))
+			if not ok:
+				err_msg = msg
+				continue
+			app_state["command_buffer"] = msg
+			return True
+
+def tui_rename_disk_wizard(stdscr, app_state, target_side):
+	panel = app_state[target_side]
+	if not RenameEngine.can_rename_disk_header(panel):
+		app_state["command_buffer"] = "ERROR: Active disk/partition header cannot be modified."
+		return False
+	h = panel["vfs_handler"]
+	fmt = getattr(h, "format_type", "D64")
+	cur_lbl, cur_id = "DISK LABEL", ("81" if fmt == "D81" else "2A")
+	try:
+		if fmt in ("D64", "G64", "D71"):
+			hdr = h.read_virtual_sector(18, 0)
+			cur_lbl = PETSCIIDecoder.decode_name(hdr[144:160]).replace("_", " ").rstrip()
+			cur_id = PETSCIIDecoder.decode_name(hdr[162:164]).strip().upper() or "2A"
+		elif fmt == "D81":
+			hdr = h.read_virtual_sector(int(getattr(h, "current_dir_track", 40)), 0)
+			cur_lbl = PETSCIIDecoder.decode_name(hdr[4:20]).replace("_", " ").rstrip()
+			cur_id = PETSCIIDecoder.decode_name(hdr[22:24]).strip().upper() or "81"
+		elif fmt == "DNP":
+			inner = getattr(h, "dnp_h", h)
+			hdr = h.read_virtual_sector(int(getattr(inner, "current_track", 1)), int(getattr(inner, "current_sector", 1)))
+			cur_lbl = PETSCIIDecoder.decode_name(hdr[4:20]).replace("_", " ").rstrip()
+			cur_id = PETSCIIDecoder.decode_name(hdr[22:24]).strip().upper() or "1H"
+	except Exception:
+		pass
+
+	lbl_buf = list(cur_lbl[:16])
+	id_buf = list(cur_id[:2])
+	fld = 0
+	max_y, max_x = stdscr.getmaxyx()
+	box_w, box_h = 62, 13
+	sx = max(0, (max_x - box_w) // 2)
+	sy = max(0, (max_y - box_h) // 2)
+
+	while True:
+		stdscr.attron(curses.color_pair(4))
+		for r in range(box_h):
+			if r == 0 or r == box_h - 1:
+				stdscr.addstr(sy + r, sx, "+" + "-" * (box_w - 2) + "+")
+			else:
+				stdscr.addstr(sy + r, sx, "|" + " " * (box_w - 2) + "|")
+		stdscr.addstr(sy + 1, sx + 3, f"RENAME {fmt} DISK HEADER & ID", curses.A_BOLD)
+		stdscr.addstr(sy + 2, sx + 2, "-" * (box_w - 4))
+		r0 = f" Disk Label (16 max): [ {''.join(lbl_buf):<16} ] "
+		r1 = f" Disk ID	   (2 max) : [ {''.join(id_buf):<2} ] "
+		stdscr.addstr(sy + 4, sx + 3, r0, curses.color_pair(3) if fld == 0 else curses.color_pair(4))
+		stdscr.addstr(sy + 6, sx + 3, r1, curses.color_pair(3) if fld == 1 else curses.color_pair(4))
+		footer = " [UP/DN] Field | [ENTER] Save | [ESC] Cancel "
+		stdscr.addstr(sy + 10, sx + max(2, (box_w - len(footer)) // 2), footer, curses.A_REVERSE)
+		stdscr.attroff(curses.color_pair(4))
+		stdscr.refresh()
+
+		k = stdscr.getch()
+		if k == 27:
+			app_state["command_buffer"] = "Disk header rename cancelled."
+			return False
+		elif k in (curses.KEY_UP, curses.KEY_DOWN, 9):
+			fld = 1 - fld
+		elif k in (8, 127, 263, curses.KEY_BACKSPACE):
+			if fld == 0 and lbl_buf:
+				lbl_buf.pop()
+			elif fld == 1 and id_buf:
+				id_buf.pop()
+		elif 32 <= k <= 126:
+			ch = chr(k).lower() if fld == 0 else chr(k).upper()
+			if fld == 0 and len(lbl_buf) < 16:
+				lbl_buf.append(ch)
+			elif fld == 1 and len(id_buf) < 2:
+				id_buf.append(ch)
+		elif k in (10, 13):
+			_, msg = RenameEngine.rename_disk_header(panel, "".join(lbl_buf), "".join(id_buf))
+			app_state["command_buffer"] = msg
+			return True
+
 def main_orchestration_loop(stdscr):
 	"""Main baseline launch controller coordinating curses events or handing off to Pygame."""
 	curses.curs_set(0)
@@ -10672,6 +10977,17 @@ def main_orchestration_loop(stdscr):
 				key_stroke = stdscr.getch()
 			except KeyboardInterrupt:
 				break
+		if key_stroke != -1:
+			import time
+			now_ts = time.monotonic()
+			last_k = app_state.get("_last_tui_key", -1)
+			last_ts = app_state.get("_last_tui_key_ts", 0.0)
+			guarded_keys = (10, 13, 343, curses.KEY_F0 + 3, curses.KEY_F0 + 5, curses.KEY_F0 + 6, curses.KEY_F0 + 7, curses.KEY_F0 + 8, curses.KEY_DC)
+			if key_stroke == last_k and key_stroke in guarded_keys and (now_ts - last_ts) < 0.35:
+				continue
+			app_state["_last_tui_key"] = key_stroke
+			app_state["_last_tui_key_ts"] = now_ts
+
 		if key_stroke == getattr(curses, "KEY_MOUSE", 409):
 				try:
 					_, mx, my, _, bstate = curses.getmouse()
@@ -10712,7 +11028,7 @@ def main_orchestration_loop(stdscr):
 						m_hdr = app_state.get("active_menu_header_idx", 0)
 						menu_cols = {0: 2, 1: 10, 2: 18, 3: 29, 4: 40}
 						sx = menu_cols.get(m_hdr, 2)
-						if sx <= mx <= sx + 54 and 2 <= my <= 13:
+						if sx <= mx <= sx + 54 and 2 <= my <= 14:
 							app_state["active_menu_item_idx"] = my - 2
 							key_stroke = 10	 # Trigger Enter on the clicked dropdown item
 						else:
@@ -10738,6 +11054,8 @@ def main_orchestration_loop(stdscr):
 							key_stroke = 10
 						elif slot == 4:			# 5 Copy
 							key_stroke = curses.KEY_F0 + 5
+						elif slot == 5: # 6 RenMov
+							key_stroke = curses.KEY_F0 + 6
 						elif slot == 6: # 7 Mkdir
 							key_stroke = curses.KEY_F0 + 7
 						elif slot == 7:			# 8 Delete
@@ -11356,6 +11674,11 @@ def main_orchestration_loop(stdscr):
 						else:
 							app_state["command_buffer"] = "Validate Disk cancelled."
 						continue
+					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Rename Disk / ID" in items[i_idx]:
+						target_side = "left" if m_idx == 0 else "right"
+						app_state["menu_mode"] = "PANELS"
+						tui_rename_disk_wizard(stdscr, app_state, target_side)
+						continue
 
 					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items):
 						sel_txt = items[i_idx]
@@ -11717,14 +12040,18 @@ def main_orchestration_loop(stdscr):
 									lambda c, t, fn: tui_show_copy_progress(stdscr, c, t, fn)
 								)
 								continue
-							elif i_idx == 2: # "Delete" selection executed
+							elif i_idx == 2: # "Rename" selection executed
+								app_state["menu_mode"] = "PANELS"
+								tui_rename_item_wizard(stdscr, app_state, app_state.get("active_side", "left"))
+								continue
+							elif i_idx == 3: # "Delete" selection executed
 								app_state["menu_mode"] = "PANELS"
 								FileDeleteEngine.execute_delete(
 									app_state,
 									lambda msg: tui_confirm_delete(stdscr, msg)
 								)
 								continue
-							elif i_idx == 3: # "File Info" selection executed
+							elif i_idx == 4: # "File Info" selection executed
 								app_state["menu_mode"] = "PANELS"
 								tui_file_info_modal(stdscr, app_state, app_state.get("active_side", "left"))
 								continue
@@ -11785,6 +12112,12 @@ def main_orchestration_loop(stdscr):
 			else:
 				tui_make_subdir_wizard(stdscr, app_state, t_side)
 				continue
+		elif key_stroke == (curses.KEY_F0 + 30):
+			tui_rename_disk_wizard(stdscr, app_state, app_state.get("active_side", "left"))
+			continue
+		elif key_stroke == (curses.KEY_F0 + 6):
+			tui_rename_item_wizard(stdscr, app_state, app_state.get("active_side", "left"))
+			continue
 		elif key_stroke == 7: # Ctrl+G (Get File Info)
 			tui_file_info_modal(stdscr, app_state, app_state.get("active_side", "left"))
 			continue
@@ -14593,6 +14926,204 @@ class DiskValidatorEngine:
 		return True, f"SUCCESS: Validated {fmt} ({stats['files']} entries, {stats['splats']} splat scratched)."
 
 
+
+# ----------------------------------------------------------------------------
+# MODULE: src/07_app_runtime/10_rename_engine.py
+# ----------------------------------------------------------------------------
+
+
+class RenameEngine:
+	"""Unified file, directory, partition, and disk label/ID rename engine for TUI & Pygame."""
+
+	DISK_HEADER_FORMATS = ("D64", "G64", "D71", "D81", "DNP")
+
+	@classmethod
+	def can_rename_disk_header(cls, panel):
+		if not panel or not panel.get("is_in_container"):
+			return False
+		if panel.get("read_only_container", False):
+			return False
+		h = panel.get("vfs_handler")
+		if not h or getattr(h, "read_only", False):
+			return False
+		return getattr(h, "format_type", "") in cls.DISK_HEADER_FORMATS
+
+	@staticmethod
+	def _encode_petscii_16(text_str):
+		clean = str(text_str or "").strip().upper()[:16]
+		out = bytearray([0xA0] * 16)
+		for i, ch in enumerate(clean):
+			c = ord(ch)
+			out[i] = c if 32 <= c <= 126 else 0x3F
+		return bytes(out)
+
+	@staticmethod
+	def _encode_petscii_2(id_str, fallback="2A"):
+		clean = (str(id_str or "").strip().upper() or fallback)[:2]
+		out = bytearray([0xA0, 0xA0])
+		for i, ch in enumerate(clean):
+			c = ord(ch)
+			out[i] = c if 32 <= c <= 126 else 0x3F
+		return bytes(out)
+
+	@classmethod
+	def rename_selected_item(cls, panel, new_name_raw):
+		"""Renames the highlighted file, Host OS folder, DNP subdir, 1581 partition, or CMD partition."""
+		files = panel.get("file_list", [])
+		h_idx = panel.get("highlight_index", 0)
+		if not files or h_idx >= len(files):
+			return False, "ALERT: Nothing selected to rename."
+
+		item = files[h_idx]
+		old_name = item.get("name", "")
+		if old_name == ".." or item.get("type_display") == "SYSTEM":
+			return False, "ALERT: Cannot rename system or parent '..' entry."
+
+		new_clean = str(new_name_raw or "").strip()
+		if not new_clean:
+			return False, "ERROR: New name cannot be empty."
+
+		is_vfs = bool(panel.get("is_in_container") and panel.get("vfs_handler"))
+		if not is_vfs:
+			cur_dir = panel.get("current_path", os.getcwd())
+			old_path = os.path.join(cur_dir, old_name)
+			new_path = os.path.join(cur_dir, new_clean)
+			if not os.path.exists(old_path):
+				return False, f"ERROR: '{old_name}' not found."
+			if os.path.exists(new_path):
+				return False, f"ERROR: '{new_clean}' already exists."
+			try:
+				os.rename(old_path, new_path)
+				FileCopyEngine._refresh_panel_view(panel)
+				return True, f"SUCCESS: Renamed '{old_name}' -> '{new_clean}'."
+			except Exception as err:
+				return False, f"RENAME ERROR: {err}"
+
+		h = panel["vfs_handler"]
+		if getattr(h, "read_only", False) or panel.get("read_only_container", False):
+			return False, "ERROR: Container is read-only."
+
+		fmt = getattr(h, "format_type", "")
+		pet16 = cls._encode_petscii_16(new_clean)
+		disp_new = new_clean.upper()[:16]
+
+		# --- CASE A: CMD Partition Table Entry (D2M / D4M / DHD) ---
+		if fmt in ("D2M", "D4M", "DHD"):
+			part_id = int(item.get("sector", -1))
+			part_info = getattr(h, "partitions_registry", {}).get(part_id)
+			if not part_info:
+				return False, "ERROR: Invalid partition table entry."
+			if part_info.get("type_flag") == 0xFF or part_info.get("name") == "SYSTEM":
+				return False, "LOCKOUT: Cannot rename the SYSTEM partition."
+
+			pt_base, max_secs, _, _ = CMDPartitionManager._get_table_geometry(h)
+			if isinstance(h.payload, bytes):
+				h.payload = bytearray(h.payload)
+
+			target_lba = int(part_info.get("start_lba", -1))
+			found_off = -1
+			for sec_i in range(max_secs):
+				for slot_i in range(8):
+					if sec_i == 0 and slot_i == 0:
+						continue
+					off = pt_base + (sec_i * 256) + (slot_i * 32)
+					if off + 32 > len(h.payload):
+						continue
+					p_type = h.payload[off + 2]
+					s_lba = (h.payload[off + 21] << 16) | (h.payload[off + 22] << 8) | h.payload[off + 23]
+					if p_type != 0x00 and s_lba == target_lba:
+						found_off = off
+						break
+				if found_off != -1:
+					break
+
+			if found_off == -1:
+				return False, f"ERROR: Could not locate '{old_name}' in partition table."
+
+			h.payload[found_off + 5 : found_off + 21] = pet16
+			h.is_dirty = True
+			if hasattr(h, "flush_dhd_to_disk"):
+				h.flush_dhd_to_disk()
+			if hasattr(h, "mount"):
+				h.mount()
+			FileCopyEngine._refresh_panel_view(panel)
+			return True, f"SUCCESS: Renamed partition '{old_name}' -> '{disp_new}'."
+
+
+		# --- CASE B: Standard Commodore / CMD Native Directory Slot ---
+		meta = item.get("vfs_meta") or {}
+		d_t = int(meta.get("dir_track", 0))
+		d_s = int(meta.get("dir_sector", 0))
+		d_off = int(meta.get("dir_offset", -1))
+		if d_t == 0 or d_off < 2 or not hasattr(h, "read_virtual_sector"):
+			return False, f"ALERT: Rename not supported for {fmt}."
+
+		dir_buf = bytearray(h.read_virtual_sector(d_t, d_s))
+		if len(dir_buf) < d_off + 19:
+			return False, "ERROR: Directory sector read failed."
+
+		dir_buf[d_off + 3 : d_off + 19] = pet16
+		h.write_virtual_sector(d_t, d_s, bytes(dir_buf))
+
+		# If 1581 CBM sub-partition (core_type == 5), also update its local Track header label at (sub_t, 0)
+		ft_raw = int(dir_buf[d_off])
+		if fmt == "D81" and (ft_raw & 0x07) == 5:
+			sub_t = int(dir_buf[d_off + 1])
+			if 1 <= sub_t <= 80:
+				hdr_b = bytearray(h.read_virtual_sector(sub_t, 0))
+				if len(hdr_b) >= 20:
+					hdr_b[4:20] = pet16
+					h.write_virtual_sector(sub_t, 0, bytes(hdr_b))
+
+		if fmt == "DNP" and hasattr(h, "dnp_h"):
+			SubdirCreatorEngine._flush_dnp_to_parent(h, h.dnp_h)
+		FileCopyEngine._refresh_panel_view(panel)
+		return True, f"SUCCESS: Renamed '{old_name}' -> '{disp_new}'."
+
+	@classmethod
+	def rename_disk_header(cls, panel, new_label, new_id):
+		"""Updates the 16-char disk/partition label and 2-char ID on the active mounted CBM volume."""
+		if not cls.can_rename_disk_header(panel):
+			return False, "ERROR: Active disk/partition header cannot be modified."
+
+		h = panel["vfs_handler"]
+		fmt = getattr(h, "format_type", "")
+		pet_lbl = cls._encode_petscii_16(new_label)
+		pet_id = cls._encode_petscii_2(new_id, "81" if fmt == "D81" else "2A")
+
+		if fmt in ("D64", "G64", "D71"):
+			hdr = bytearray(h.read_virtual_sector(18, 0))
+			if len(hdr) < 165:
+				return False, "ERROR: Track 18 Sector 0 unreadable."
+			hdr[144:160] = pet_lbl
+			hdr[162:164] = pet_id
+			h.write_virtual_sector(18, 0, bytes(hdr))
+		elif fmt == "D81":
+			dir_t = int(getattr(h, "current_dir_track", 40))
+			hdr = bytearray(h.read_virtual_sector(dir_t, 0))
+			if len(hdr) < 25:
+				return False, f"ERROR: Track {dir_t} Sector 0 unreadable."
+			hdr[4:20] = pet_lbl
+			hdr[22:24] = pet_id
+			h.write_virtual_sector(dir_t, 0, bytes(hdr))
+		elif fmt == "DNP":
+			inner = getattr(h, "dnp_h", h)
+			cur_t = int(getattr(inner, "current_track", 1))
+			cur_s = int(getattr(inner, "current_sector", 1))
+			hdr = bytearray(h.read_virtual_sector(cur_t, cur_s))
+			if len(hdr) < 25:
+				return False, f"ERROR: Track {cur_t} Sector {cur_s} unreadable."
+			hdr[4:20] = pet_lbl
+			hdr[22:24] = pet_id
+			h.write_virtual_sector(cur_t, cur_s, bytes(hdr))
+			if hasattr(h, "dnp_h"):
+				SubdirCreatorEngine._flush_dnp_to_parent(h, h.dnp_h)
+
+		if hasattr(h, "mount"):
+			h.mount()
+		FileCopyEngine._refresh_panel_view(panel)
+		panel["disk_label_msg"] = getattr(h, "disk_label_msg", panel.get("disk_label_msg", ""))
+		return True, f"SUCCESS: Updated {fmt} header to '{str(new_label).strip().upper()[:16]}' (ID: {str(new_id).strip().upper()[:2]})."
 
 # ----------------------------------------------------------------------------
 # MODULE: src/07_app_runtime/99_main_entry.py

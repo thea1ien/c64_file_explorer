@@ -116,20 +116,28 @@ class TUIRenderer:
 			# =========================================================================
 
 
+			is_sel = bool(item.get("selected"))
 			if is_active and file_idx == idx_highlight:
-				stdscr.attron(curses.color_pair(3))
+				row_attr = curses.color_pair(3) | (curses.A_BOLD if is_sel else 0)
+				stdscr.attron(row_attr)
 				stdscr.addstr(display_y, start_col + 1, " " * (width - 2))
 				stdscr.addstr(display_y, start_col + 2, f"{clean_name:<{max_name_len}}")
 				stdscr.addstr(display_y, start_col + int(width * 0.65), f"{t_label:<4}")
 				stdscr.addstr(display_y, start_col + (width - 10), f"{item['size_display']:>8}")
-				stdscr.attroff(curses.color_pair(3))
+				stdscr.attroff(row_attr)
+				stdscr.attron(theme)
+			elif is_sel:
+				stdscr.attron(curses.color_pair(5) | curses.A_BOLD)
+				stdscr.addstr(display_y, start_col + 2, f"{clean_name:<{max_name_len}}")
+				stdscr.addstr(display_y, start_col + int(width * 0.65), f"{t_label:<4}")
+				stdscr.addstr(display_y, start_col + (width - 10), f"{item['size_display']:>8}")
+				stdscr.attroff(curses.color_pair(5) | curses.A_BOLD)
 				stdscr.attron(theme)
 			else:
 				stdscr.addstr(display_y, start_col + 2, f"{clean_name:<{max_name_len}}")
 				stdscr.addstr(display_y, start_col + int(width * 0.65), f"{t_label:<4}")
 				stdscr.addstr(display_y, start_col + (width - 10), f"{item['size_display']:>8}")
-
-		stdscr.attron(theme)
+				stdscr.attron(theme)
 		# FIXED: Safe inline dictionary verification prevents state variable blocking on initial system boots
 		# FIXED: Direct object reference lookup bypasses frame refresh dictionary overwrites completely
 		is_vfs = state_dict.get("is_in_container", False)
@@ -141,12 +149,11 @@ class TUIRenderer:
 		else:
 			free_sectors = state_dict.get("free_sectors_count", 0)
 			
-		free_msg = f" {free_sectors} BLOCKS FREE " if is_vfs else f" {state_dict.get('free_space_msg', '0B FREE')} "
-
-
+		sel_cnt = sum(1 for f in files if f.get("selected") and f.get("name") not in ("..", "SYSTEM"))
+		sel_prefix = f" [{sel_cnt} SEL]" if sel_cnt > 0 else ""
+		free_msg = f"{sel_prefix} {free_sectors} BLOCKS FREE " if is_vfs else f"{sel_prefix} {state_dict.get('free_space_msg', '0B FREE')}"
 		if len(free_msg) < width - 4:
 			stdscr.addstr(panel_bottom_row, start_col + width - len(free_msg) - 2, free_msg)
-		stdscr.attroff(theme)
 		
 	@staticmethod
 	def draw_footer_hotkeys(stdscr, max_rows, max_cols):

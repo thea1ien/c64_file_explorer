@@ -214,6 +214,8 @@ class FileCopyEngine:
 					last_status = f"WRITE ERROR '{host_out_name}': {w_err}"
 					break
 
+		for f_clr in src_panel.get("file_list", []):
+			f_clr.pop("selected", None)
 		FileCopyEngine._refresh_panel_view(dst_panel)
 		app_state["command_buffer"] = last_status if len(selected_items) == 1 else f"Copied {copied_count}/{len(selected_items)} file(s). {last_status}"
 		return copied_count > 0

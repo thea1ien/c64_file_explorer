@@ -756,6 +756,18 @@ def main_orchestration_loop(stdscr):
 		curses.flushinp()
 	except Exception:
 		pass
+	if os.name == "nt":
+		try:
+			import ctypes
+			k32 = ctypes.windll.kernel32
+			h_in = k32.GetStdHandle(-10) # STD_INPUT_HANDLE
+			mode = ctypes.c_uint32()
+			if k32.GetConsoleMode(h_in, ctypes.byref(mode)):
+				# Clear ENABLE_QUICK_EDIT_MODE (0x0040), set ENABLE_MOUSE_INPUT (0x0010) & ENABLE_EXTENDED_FLAGS (0x0080)
+				new_mode = (mode.value & ~0x0040) | 0x0010 | 0x0080
+				k32.SetConsoleMode(h_in, new_mode)
+		except Exception:
+			pass
 
 	initial_path = os.getcwd()
 	app_state = {
@@ -1299,17 +1311,70 @@ def main_orchestration_loop(stdscr):
 			m_item_idx = app_state.get("active_menu_item_idx", 0)
 			TUIDropDownMenu.draw_menu_card(stdscr, m_header_idx, m_item_idx, panel_dict, app_state)
 
+		key_stroke = -1
 		if app_state.pop("_auto_exec_menu", False):
 			key_stroke = 10
 		else:
 			if app_state["menu_mode"] == "MENU":
-				# Commit the menu pixels over the panels layer and pause the 100ms stutter loop
 				stdscr.refresh()
 				stdscr.timeout(-1)
 			else:
-				# Maintain highly responsive backgrounds when just browsing lists
 				stdscr.timeout(100)
+		win_shift_click = None
+		if os.name == "nt" and app_state.get("menu_mode") == "PANELS":
+			try:
+				import ctypes
+				from ctypes import wintypes
+				u32 = ctypes.windll.user32
+				u32.GetAsyncKeyState.restype = ctypes.c_short
+				if u32.GetAsyncKeyState(0x10) < 0: # Physical Shift key held
+					k32 = ctypes.windll.kernel32
+					h_in = k32.GetStdHandle(-10)
+					class _COORD(ctypes.Structure):
+						_fields_ = [("X", wintypes.SHORT), ("Y", wintypes.SHORT)]
+					class _MOUSE_EVENT_RECORD(ctypes.Structure):
+						_fields_ = [
+							("dwMousePosition", _COORD),
+							("dwButtonState", wintypes.DWORD),
+							("dwControlKeyState", wintypes.DWORD),
+							("dwEventFlags", wintypes.DWORD),
+						]
+					class _EVENT_UNION(ctypes.Union):
+						_fields_ = [("MouseEvent", _MOUSE_EVENT_RECORD), ("_pad", wintypes.DWORD * 4)]
+					class _INPUT_RECORD(ctypes.Structure):
+						_fields_ = [("EventType", wintypes.WORD), ("Event", _EVENT_UNION)]
+					rec = _INPUT_RECORD()
+					n_read = wintypes.DWORD(0)
+					if k32.PeekConsoleInputW(h_in, ctypes.byref(rec), 1, ctypes.byref(n_read)) and n_read.value == 1:
+						if rec.EventType == 0x0002: # MOUSE_EVENT
+							me = rec.Event.MouseEvent
+							if (me.dwButtonState & 0x0001) and me.dwEventFlags == 0: # Left button press
+								k32.ReadConsoleInputW(h_in, ctypes.byref(rec), 1, ctypes.byref(n_read))
+								win_shift_click = (int(me.dwMousePosition.X), int(me.dwMousePosition.Y))
+			except Exception:
+				pass
 
+		if win_shift_click is not None:
+			mx, my = win_shift_click
+			max_r, max_c = stdscr.getmaxyx()
+			mid_c = max_c // 2
+			if 4 <= my < max_r - 4:
+				clicked_side = "left" if mx < mid_c else "right"
+				app_state["active_side"] = clicked_side
+				p_dict = app_state[clicked_side]
+				files_len = len(p_dict.get("file_list", []))
+				start_y = 5 if (p_dict["current_path"].startswith("VFS://") and p_dict.get("disk_label_msg")) else 4
+				clicked_idx = p_dict.get("top_visible_row", 0) + (my - start_y)
+				if 0 <= clicked_idx < files_len:
+					anc = p_dict.setdefault("_sel_anchor", p_dict.get("highlight_index", 0))
+					lo_i, hi_i = min(anc, clicked_idx), max(anc, clicked_idx)
+					for r_sel, it_r in enumerate(p_dict["file_list"]):
+						if it_r.get("name") not in ("..", "SYSTEM"):
+							it_r["selected"] = (lo_i <= r_sel <= hi_i)
+					p_dict["highlight_index"] = clicked_idx
+			continue
+
+		if key_stroke == -1:
 			try:
 				key_stroke = stdscr.getch()
 			except KeyboardInterrupt:
@@ -1426,6 +1491,37 @@ def main_orchestration_loop(stdscr):
 							clicked_item = p_dict["file_list"][clicked_idx]
 							is_double = bool(bstate & getattr(curses, "BUTTON1_DOUBLE_CLICKED", 0x0008))
 							already_selected = was_same_side and (p_dict.get("highlight_index") == clicked_idx)
+							is_ctrl_c = bool(bstate & getattr(curses, "BUTTON_CTRL", 0x02000000))
+							is_shift_c = bool(bstate & getattr(curses, "BUTTON_SHIFT", 0x04000000))
+							if os.name == "nt":
+								try:
+									import ctypes
+									u32 = ctypes.windll.user32
+									u32.GetAsyncKeyState.restype = ctypes.c_short
+									is_ctrl_c = is_ctrl_c or (u32.GetAsyncKeyState(0x11) < 0)
+									is_shift_c = is_shift_c or (u32.GetAsyncKeyState(0x10) < 0)
+								except Exception:
+									pass
+
+							if is_ctrl_c:
+								p_dict["highlight_index"] = clicked_idx
+								p_dict["_sel_anchor"] = clicked_idx
+								if clicked_item.get("name") not in ("..", "SYSTEM"):
+									clicked_item["selected"] = not bool(clicked_item.get("selected"))
+								continue
+							elif is_shift_c:
+								anc = p_dict.setdefault("_sel_anchor", p_dict.get("highlight_index", 0))
+								lo_i, hi_i = min(anc, clicked_idx), max(anc, clicked_idx)
+								for r_sel, it_r in enumerate(p_dict["file_list"]):
+									if it_r.get("name") not in ("..", "SYSTEM"):
+										it_r["selected"] = (lo_i <= r_sel <= hi_i)
+								p_dict["highlight_index"] = clicked_idx
+								continue
+
+							# Plain click clears any prior multi-selection and sets new anchor
+							for f_clr in p_dict["file_list"]:
+								f_clr.pop("selected", None)
+							p_dict["_sel_anchor"] = clicked_idx
 							p_dict["highlight_index"] = clicked_idx
 							if clicked_item.get("name") == "..":
 								if is_double:
@@ -2401,10 +2497,128 @@ def main_orchestration_loop(stdscr):
 		# --- FIXED STEP 2: STABLE DUAL SIDEPANELS BROWSING KEYMAPS ---
 		if key_stroke == 9: # TAB Key swaps active focus tracks
 			app_state["active_side"] = "right" if active_side == "left" else "left"
-		elif key_stroke == curses.KEY_UP:
+		elif key_stroke in (curses.KEY_UP, getattr(curses, "KEY_SR", 337), getattr(curses, "KEY_A2", -1), 547, 566):
+			is_shift = key_stroke in (getattr(curses, "KEY_SR", 337), 547, 566)
+			if hasattr(curses, "PDC_get_key_modifiers") and (curses.PDC_get_key_modifiers() & 0x01):
+				is_shift = True
+			if not is_shift and os.name == "nt":
+				try:
+					import ctypes
+					u32 = ctypes.windll.user32
+					is_shift = bool((u32.GetAsyncKeyState(0x10) & 0x8000) or (u32.GetKeyState(0x10) & 0x8000))
+				except Exception:
+					pass
+			fl_s = panel.get("file_list", [])
+			old_i = panel.get("highlight_index", 0)
 			TUIController.process_scrolling_movement(panel, "UP", stdscr.getmaxyx())
-		elif key_stroke == curses.KEY_DOWN:
+			new_i = panel.get("highlight_index", 0)
+			if is_shift and fl_s:
+				anc = panel.setdefault("_sel_anchor", old_i)
+				lo_r, hi_r = min(anc, new_i), max(anc, new_i)
+				for idx_r, it_r in enumerate(fl_s):
+					if it_r.get("name") not in ("..", "SYSTEM"):
+						it_r["selected"] = (lo_r <= idx_r <= hi_r)
+			else:
+				panel.pop("_sel_anchor", None)
+		elif key_stroke in (curses.KEY_DOWN, getattr(curses, "KEY_SF", 336), getattr(curses, "KEY_C2", -1), 548, 525):
+			is_shift = key_stroke in (getattr(curses, "KEY_SF", 336), 548, 525)
+			if hasattr(curses, "PDC_get_key_modifiers") and (curses.PDC_get_key_modifiers() & 0x01):
+				is_shift = True
+			if not is_shift and os.name == "nt":
+				try:
+					import ctypes
+					u32 = ctypes.windll.user32
+					is_shift = bool((u32.GetAsyncKeyState(0x10) & 0x8000) or (u32.GetKeyState(0x10) & 0x8000))
+				except Exception:
+					pass
+			fl_s = panel.get("file_list", [])
+			old_i = panel.get("highlight_index", 0)
 			TUIController.process_scrolling_movement(panel, "DOWN", stdscr.getmaxyx())
+			new_i = panel.get("highlight_index", 0)
+			if is_shift and fl_s:
+				anc = panel.setdefault("_sel_anchor", old_i)
+				lo_r, hi_r = min(anc, new_i), max(anc, new_i)
+				for idx_r, it_r in enumerate(fl_s):
+					if it_r.get("name") not in ("..", "SYSTEM"):
+						it_r["selected"] = (lo_r <= idx_r <= hi_r)
+			else:
+				panel.pop("_sel_anchor", None)
+		elif key_stroke in (32, curses.KEY_IC, 0): # INSERT / Ctrl+Space toggles; plain SPACE selects single & clears others
+			fl_s = panel.get("file_list", [])
+			hi_s = panel.get("highlight_index", 0)
+			is_ctrl_sp = (key_stroke in (curses.KEY_IC, 0))
+			if not is_ctrl_sp and os.name == "nt":
+				try:
+					import ctypes
+					u32 = ctypes.windll.user32
+					u32.GetAsyncKeyState.restype = ctypes.c_short
+					is_ctrl_sp = (u32.GetAsyncKeyState(0x11) < 0)
+				except Exception:
+					pass
+			if not is_ctrl_sp:
+				for f_clr in fl_s:
+					f_clr.pop("selected", None)
+			if 0 <= hi_s < len(fl_s) and fl_s[hi_s].get("name") not in ("..", "SYSTEM"):
+				fl_s[hi_s]["selected"] = True if not is_ctrl_sp else (not bool(fl_s[hi_s].get("selected")))
+				panel["_sel_anchor"] = hi_s
+			TUIController.process_scrolling_movement(panel, "DOWN", stdscr.getmaxyx())
+		elif key_stroke in (curses.KEY_HOME, getattr(curses, "KEY_SHOME", 391), 543):
+			is_shift = key_stroke in (getattr(curses, "KEY_SHOME", 391), 543)
+			if hasattr(curses, "PDC_get_key_modifiers") and (curses.PDC_get_key_modifiers() & 0x01):
+				is_shift = True
+			if not is_shift and os.name == "nt":
+				try:
+					import ctypes
+					u32 = ctypes.windll.user32
+					is_shift = bool((u32.GetAsyncKeyState(0x10) & 0x8000) or (u32.GetKeyState(0x10) & 0x8000))
+				except Exception:
+					pass
+			fl_s = panel.get("file_list", [])
+			if is_shift and fl_s:
+				anc = panel.setdefault("_sel_anchor", panel.get("highlight_index", 0))
+				lo_r, hi_r = min(anc, 0), max(anc, 0)
+				for idx_r, it_r in enumerate(fl_s):
+					if it_r.get("name") not in ("..", "SYSTEM"):
+						it_r["selected"] = (lo_r <= idx_r <= hi_r)
+			else:
+				panel.pop("_sel_anchor", None)
+				for f_clr in fl_s:
+					f_clr.pop("selected", None)
+			panel["highlight_index"] = 0
+			panel["top_visible_row"] = 0
+		elif key_stroke in (curses.KEY_END, getattr(curses, "KEY_SEND", 386), 538):
+			is_shift = key_stroke in (getattr(curses, "KEY_SEND", 386), 538)
+			if hasattr(curses, "PDC_get_key_modifiers") and (curses.PDC_get_key_modifiers() & 0x01):
+				is_shift = True
+			if not is_shift and os.name == "nt":
+				try:
+					import ctypes
+					u32 = ctypes.windll.user32
+					is_shift = bool((u32.GetAsyncKeyState(0x10) & 0x8000) or (u32.GetKeyState(0x10) & 0x8000))
+				except Exception:
+					pass
+			fl_s = panel.get("file_list", [])
+			if is_shift and fl_s:
+				anc = panel.setdefault("_sel_anchor", panel.get("highlight_index", 0))
+				end_i = len(fl_s) - 1
+				lo_r, hi_r = min(anc, end_i), max(anc, end_i)
+				for idx_r, it_r in enumerate(fl_s):
+					if it_r.get("name") not in ("..", "SYSTEM"):
+						it_r["selected"] = (lo_r <= idx_r <= hi_r)
+			else:
+				panel.pop("_sel_anchor", None)
+				for f_clr in fl_s:
+					f_clr.pop("selected", None)
+			if fl_s:
+				panel["highlight_index"] = len(fl_s) - 1
+				vis_h = max(1, stdscr.getmaxyx()[0] - 9)
+				panel["top_visible_row"] = max(0, len(fl_s) - vis_h)
+		elif key_stroke == curses.KEY_PPAGE:
+			for _ in range(16):
+				TUIController.process_scrolling_movement(panel, "UP", stdscr.getmaxyx())
+		elif key_stroke == curses.KEY_NPAGE:
+			for _ in range(16):
+				TUIController.process_scrolling_movement(panel, "DOWN", stdscr.getmaxyx())
 		elif key_stroke == 10 or key_stroke == 13 or key_stroke == 343: # Enter pressed on directory panels rows
 			# FIXED: All old duplicated code sections are swept out to run off our pristine, unified driver center core!
 			active_side_key = app_state["active_side"]

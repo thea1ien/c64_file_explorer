@@ -1009,15 +1009,21 @@ class PygameVisualEngine:
 					t_lb = f"{item.get('type_display', 'PRG'):<4}"[:4]
 					s_lb = f"{str(item.get('size_display', '0')):>4}"[:4]
 					row_str = f" {c_nm} │ {t_lb} │ {s_lb} "
+					is_sel_l = bool(item.get("selected"))
 					if left_active and f_idx == highlight_idx_l:
 						pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE.get(1), (left_x, px_y, panel_width_chars * char_w, char_h))
-						screen.blit(font_obj.render(row_str, True, PygameVisualEngine.C64_PALETTE.get(0)), (left_x, px_y))
+						txt_c_l = PygameVisualEngine.C64_PALETTE.get(6) if is_sel_l else PygameVisualEngine.C64_PALETTE.get(0)
+						screen.blit(font_obj.render(row_str, True, txt_c_l), (left_x, px_y))
+					elif is_sel_l:
+						screen.blit(font_obj.render(row_str, True, PygameVisualEngine.C64_PALETTE.get(7)), (left_x, px_y))
 					else:
 						screen.blit(font_obj.render(row_str, True, PygameVisualEngine.C64_PALETTE.get(1)), (left_x, px_y))
+				sel_cnt_l = sum(1 for f in file_items_l if f.get("selected") and f.get("name") not in ("..", "SYSTEM"))
+				sel_tag_l = f"[{sel_cnt_l} SEL] " if sel_cnt_l > 0 else ""
 				if left_state.get("is_in_container"):
-					free_lbl_l = f"{left_state.get('free_sectors_count', 0)} BLOCKS FREE"
+					free_lbl_l = f"{sel_tag_l}{left_state.get('free_sectors_count', 0)} BLOCKS FREE"
 				else:
-					free_lbl_l = left_state.get("free_space_msg", "SCANNING HOST...")
+					free_lbl_l = f"{sel_tag_l}{left_state.get('free_space_msg', 'SCANNING HOST...')}"
 				screen.blit(font_obj.render(f" {free_lbl_l:<35}", True, PygameVisualEngine.C64_PALETTE.get(3)), (left_x, 24 * char_h))
 
 				# --- RIGHT COLUMN FILE PANEL SURFACES ---
@@ -1054,16 +1060,21 @@ class PygameVisualEngine:
 					t_lb = f"{item.get('type_display', 'PRG'):<4}"[:4]
 					s_lb = f"{str(item.get('size_display', '0')):>4}"[:4]
 					row_str = f" {c_nm} │ {t_lb} │ {s_lb} "
+					is_sel_r = bool(item.get("selected"))
 					if right_active and f_idx == highlight_idx_r:
 						pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE.get(1), (right_x, px_y, panel_width_chars * char_w, char_h))
-						screen.blit(font_obj.render(row_str, True, PygameVisualEngine.C64_PALETTE.get(0)), (right_x, px_y))
+						txt_c_r = PygameVisualEngine.C64_PALETTE.get(6) if is_sel_r else PygameVisualEngine.C64_PALETTE.get(0)
+						screen.blit(font_obj.render(row_str, True, txt_c_r), (right_x, px_y))
+					elif is_sel_r:
+						screen.blit(font_obj.render(row_str, True, PygameVisualEngine.C64_PALETTE.get(7)), (right_x, px_y))
 					else:
 						screen.blit(font_obj.render(row_str, True, PygameVisualEngine.C64_PALETTE.get(1)), (right_x, px_y))
-
+				sel_cnt_r = sum(1 for f in file_items_r if f.get("selected") and f.get("name") not in ("..", "SYSTEM"))
+				sel_tag_r = f"[{sel_cnt_r} SEL] " if sel_cnt_r > 0 else ""
 				if right_state.get("is_in_container"):
-					free_lbl_r = f"{right_state.get('free_sectors_count', 0)} BLOCKS FREE"
+					free_lbl_r = f"{sel_tag_r}{right_state.get('free_sectors_count', 0)} BLOCKS FREE"
 				else:
-					free_lbl_r = right_state.get("free_space_msg", "SCANNING HOST...")
+					free_lbl_r = f"{sel_tag_r}{right_state.get('free_space_msg', 'SCANNING HOST...')}"
 				screen.blit(font_obj.render(f" {free_lbl_r:<35}", True, PygameVisualEngine.C64_PALETTE.get(3)), (right_x, 24 * char_h))
 
 				# --- DUAL VECTOR CORE DRIVER DISK ROUTER MENU COUPLER ---
@@ -1509,25 +1520,45 @@ class PygameVisualEngine:
 								if 0 <= clicked_idx < len(p_dict.get("file_list", [])):
 										clicked_item = p_dict["file_list"][clicked_idx]
 										already_sel = was_same and (p_dict.get("highlight_index") == clicked_idx)
+										mods_c = pygame.key.get_mods()
+										if mods_c & (pygame.KMOD_CTRL | pygame.KMOD_LCTRL | pygame.KMOD_RCTRL):
+											p_dict["highlight_index"] = clicked_idx
+											p_dict["_sel_anchor"] = clicked_idx
+											if clicked_item.get("name") not in ("..", "SYSTEM"):
+												clicked_item["selected"] = not bool(clicked_item.get("selected"))
+											continue
+										elif mods_c & (pygame.KMOD_SHIFT | pygame.KMOD_LSHIFT | pygame.KMOD_RSHIFT):
+											anc = p_dict.setdefault("_sel_anchor", p_dict.get("highlight_index", 0))
+											lo_i, hi_i = min(anc, clicked_idx), max(anc, clicked_idx)
+											for r_sel, it_r in enumerate(p_dict["file_list"]):
+												if it_r.get("name") not in ("..", "SYSTEM"):
+													it_r["selected"] = (lo_i <= r_sel <= hi_i)
+											p_dict["highlight_index"] = clicked_idx
+											continue
+
+										# Plain click clears any prior multi-selection and sets new anchor
+										for f_clr in p_dict["file_list"]:
+											f_clr.pop("selected", None)
+										p_dict["_sel_anchor"] = clicked_idx
 										p_dict["highlight_index"] = clicked_idx
 										if clicked_item.get("name") == "..":
-												now_ms = pygame.time.get_ticks()
-												if last_updir_click["side"] == clicked_side and (now_ms - last_updir_click["ts"]) <= 450:
-													last_updir_click["side"] = None
-													SharedVFSController.execute_file_activation(
-														global_tui_state,
-														clicked_side,
-														lambda msg: pg_show_copy_progress(1, 1, msg)
-													)
-												else:
-													last_updir_click["side"] = clicked_side
-													last_updir_click["ts"] = now_ms
+											now_ms = pygame.time.get_ticks()
+											if last_updir_click["side"] == clicked_side and (now_ms - last_updir_click["ts"]) <= 450:
+												last_updir_click["side"] = None
+												SharedVFSController.execute_file_activation(
+													global_tui_state,
+													clicked_side,
+													lambda msg: pg_show_copy_progress(1, 1, msg)
+												)
+											else:
+												last_updir_click["side"] = clicked_side
+												last_updir_click["ts"] = now_ms
 										elif already_sel:
 											SharedVFSController.execute_file_activation(
 												global_tui_state, clicked_side,
 												lambda msg: pg_show_copy_progress(1, 1, msg)
 											)
-							continue
+										continue
 
 				elif event.type == pygame.MOUSEWHEEL:
 					if global_tui_state.get("menu_mode", "PANELS") in ("PANELS", "PYGAME_PANELS", "NORMAL"):
@@ -2202,10 +2233,79 @@ class PygameVisualEngine:
 
 					elif event.key == pygame.K_TAB:
 						global_tui_state["active_side"] = "right" if (active_side_key == "left") else "left"
-					elif event.key == pygame.K_UP:
-						TUIController.process_scrolling_movement(active_panel, "UP", (24, 80))
-					elif event.key == pygame.K_DOWN:
+					elif event.key in (pygame.K_SPACE, pygame.K_INSERT):
+						fl_s = active_panel.get("file_list", [])
+						hi_s = active_panel.get("highlight_index", 0)
+						mods_sp = pygame.key.get_mods()
+						is_toggle = (event.key == pygame.K_INSERT) or bool(mods_sp & (pygame.KMOD_CTRL | pygame.KMOD_LCTRL | pygame.KMOD_RCTRL))
+						if not is_toggle:
+							for f_clr in fl_s:
+								f_clr.pop("selected", None)
+						if 0 <= hi_s < len(fl_s) and fl_s[hi_s].get("name") not in ("..", "SYSTEM"):
+							fl_s[hi_s]["selected"] = True if not is_toggle else (not bool(fl_s[hi_s].get("selected")))
+							active_panel["_sel_anchor"] = hi_s
 						TUIController.process_scrolling_movement(active_panel, "DOWN", (24, 80))
+					elif event.key == pygame.K_HOME:
+						fl_s = active_panel.get("file_list", [])
+						mods_h = pygame.key.get_mods() & (pygame.KMOD_SHIFT | pygame.KMOD_LSHIFT | pygame.KMOD_RSHIFT)
+						if mods_h and fl_s:
+							anc = active_panel.setdefault("_sel_anchor", active_panel.get("highlight_index", 0))
+							lo_r, hi_r = min(anc, 0), max(anc, 0)
+							for idx_r, it_r in enumerate(fl_s):
+								if it_r.get("name") not in ("..", "SYSTEM"):
+									it_r["selected"] = (lo_r <= idx_r <= hi_r)
+						else:
+							active_panel.pop("_sel_anchor", None)
+							for f_clr in fl_s:
+								f_clr.pop("selected", None)
+						active_panel["highlight_index"] = 0
+						active_panel["top_visible_row"] = 0
+					elif event.key == pygame.K_END:
+						fl_s = active_panel.get("file_list", [])
+						mods_e = pygame.key.get_mods() & (pygame.KMOD_SHIFT | pygame.KMOD_LSHIFT | pygame.KMOD_RSHIFT)
+						if mods_e and fl_s:
+							anc = active_panel.setdefault("_sel_anchor", active_panel.get("highlight_index", 0))
+							end_i = len(fl_s) - 1
+							lo_r, hi_r = min(anc, end_i), max(anc, end_i)
+							for idx_r, it_r in enumerate(fl_s):
+								if it_r.get("name") not in ("..", "SYSTEM"):
+									it_r["selected"] = (lo_r <= idx_r <= hi_r)
+						else:
+							active_panel.pop("_sel_anchor", None)
+							for f_clr in fl_s:
+								f_clr.pop("selected", None)
+						if fl_s:
+							vis_r = 15 if (active_panel.get("is_in_container") and active_panel.get("disk_label_msg")) else 16
+							active_panel["highlight_index"] = len(fl_s) - 1
+							active_panel["top_visible_row"] = max(0, len(fl_s) - vis_r)
+					elif event.key == pygame.K_UP:
+						mods_u = pygame.key.get_mods() & (pygame.KMOD_SHIFT | pygame.KMOD_LSHIFT | pygame.KMOD_RSHIFT)
+						fl_s = active_panel.get("file_list", [])
+						old_i = active_panel.get("highlight_index", 0)
+						TUIController.process_scrolling_movement(active_panel, "UP", (24, 80))
+						new_i = active_panel.get("highlight_index", 0)
+						if mods_u and fl_s:
+							anc = active_panel.setdefault("_sel_anchor", old_i)
+							lo_r, hi_r = min(anc, new_i), max(anc, new_i)
+							for idx_r, it_r in enumerate(fl_s):
+								if it_r.get("name") not in ("..", "SYSTEM"):
+									it_r["selected"] = (lo_r <= idx_r <= hi_r)
+						else:
+							active_panel.pop("_sel_anchor", None)
+					elif event.key == pygame.K_DOWN:
+						mods_d = pygame.key.get_mods() & (pygame.KMOD_SHIFT | pygame.KMOD_LSHIFT | pygame.KMOD_RSHIFT)
+						fl_s = active_panel.get("file_list", [])
+						old_i = active_panel.get("highlight_index", 0)
+						TUIController.process_scrolling_movement(active_panel, "DOWN", (24, 80))
+						new_i = active_panel.get("highlight_index", 0)
+						if mods_d and fl_s:
+							anc = active_panel.setdefault("_sel_anchor", old_i)
+							lo_r, hi_r = min(anc, new_i), max(anc, new_i)
+							for idx_r, it_r in enumerate(fl_s):
+								if it_r.get("name") not in ("..", "SYSTEM"):
+									it_r["selected"] = (lo_r <= idx_r <= hi_r)
+						else:
+							active_panel.pop("_sel_anchor", None)
 					elif event.key == pygame.K_PAGEUP:
 						for _ in range(16):
 							TUIController.process_scrolling_movement(active_panel, "UP", (24, 80))

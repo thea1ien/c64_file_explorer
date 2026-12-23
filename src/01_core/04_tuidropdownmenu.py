@@ -207,7 +207,12 @@ class TUIDropDownMenu:
 			popup_key = stdscr.getch()
 			if popup_key == getattr(curses, "KEY_MOUSE", 409):
 				try:
-					_, mx, my, _, _ = curses.getmouse()
+					_, mx, my, _, bstate = curses.getmouse()
+					import time
+					now_m = time.monotonic()
+					if (now_m - global_tui_state.get("_last_settings_click_ts", 0.0)) < 0.25:
+						continue
+					global_tui_state["_last_settings_click_ts"] = now_m
 					row_map = {
 						start_y + 4: 0,
 						start_y + 6: 1,

@@ -3270,15 +3270,21 @@ class PygameVisualEngine:
 					t_lb = f"{item.get('type_display', 'PRG'):<4}"[:4]
 					s_lb = f"{str(item.get('size_display', '0')):>4}"[:4]
 					row_str = f" {c_nm} │ {t_lb} │ {s_lb} "
+					is_sel_l = bool(item.get("selected"))
 					if left_active and f_idx == highlight_idx_l:
 						pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE.get(1), (left_x, px_y, panel_width_chars * char_w, char_h))
-						screen.blit(font_obj.render(row_str, True, PygameVisualEngine.C64_PALETTE.get(0)), (left_x, px_y))
+						txt_c_l = PygameVisualEngine.C64_PALETTE.get(6) if is_sel_l else PygameVisualEngine.C64_PALETTE.get(0)
+						screen.blit(font_obj.render(row_str, True, txt_c_l), (left_x, px_y))
+					elif is_sel_l:
+						screen.blit(font_obj.render(row_str, True, PygameVisualEngine.C64_PALETTE.get(7)), (left_x, px_y))
 					else:
 						screen.blit(font_obj.render(row_str, True, PygameVisualEngine.C64_PALETTE.get(1)), (left_x, px_y))
+				sel_cnt_l = sum(1 for f in file_items_l if f.get("selected") and f.get("name") not in ("..", "SYSTEM"))
+				sel_tag_l = f"[{sel_cnt_l} SEL] " if sel_cnt_l > 0 else ""
 				if left_state.get("is_in_container"):
-					free_lbl_l = f"{left_state.get('free_sectors_count', 0)} BLOCKS FREE"
+					free_lbl_l = f"{sel_tag_l}{left_state.get('free_sectors_count', 0)} BLOCKS FREE"
 				else:
-					free_lbl_l = left_state.get("free_space_msg", "SCANNING HOST...")
+					free_lbl_l = f"{sel_tag_l}{left_state.get('free_space_msg', 'SCANNING HOST...')}"
 				screen.blit(font_obj.render(f" {free_lbl_l:<35}", True, PygameVisualEngine.C64_PALETTE.get(3)), (left_x, 24 * char_h))
 
 				# --- RIGHT COLUMN FILE PANEL SURFACES ---
@@ -3315,16 +3321,21 @@ class PygameVisualEngine:
 					t_lb = f"{item.get('type_display', 'PRG'):<4}"[:4]
 					s_lb = f"{str(item.get('size_display', '0')):>4}"[:4]
 					row_str = f" {c_nm} │ {t_lb} │ {s_lb} "
+					is_sel_r = bool(item.get("selected"))
 					if right_active and f_idx == highlight_idx_r:
 						pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE.get(1), (right_x, px_y, panel_width_chars * char_w, char_h))
-						screen.blit(font_obj.render(row_str, True, PygameVisualEngine.C64_PALETTE.get(0)), (right_x, px_y))
+						txt_c_r = PygameVisualEngine.C64_PALETTE.get(6) if is_sel_r else PygameVisualEngine.C64_PALETTE.get(0)
+						screen.blit(font_obj.render(row_str, True, txt_c_r), (right_x, px_y))
+					elif is_sel_r:
+						screen.blit(font_obj.render(row_str, True, PygameVisualEngine.C64_PALETTE.get(7)), (right_x, px_y))
 					else:
 						screen.blit(font_obj.render(row_str, True, PygameVisualEngine.C64_PALETTE.get(1)), (right_x, px_y))
-
+				sel_cnt_r = sum(1 for f in file_items_r if f.get("selected") and f.get("name") not in ("..", "SYSTEM"))
+				sel_tag_r = f"[{sel_cnt_r} SEL] " if sel_cnt_r > 0 else ""
 				if right_state.get("is_in_container"):
-					free_lbl_r = f"{right_state.get('free_sectors_count', 0)} BLOCKS FREE"
+					free_lbl_r = f"{sel_tag_r}{right_state.get('free_sectors_count', 0)} BLOCKS FREE"
 				else:
-					free_lbl_r = right_state.get("free_space_msg", "SCANNING HOST...")
+					free_lbl_r = f"{sel_tag_r}{right_state.get('free_space_msg', 'SCANNING HOST...')}"
 				screen.blit(font_obj.render(f" {free_lbl_r:<35}", True, PygameVisualEngine.C64_PALETTE.get(3)), (right_x, 24 * char_h))
 
 				# --- DUAL VECTOR CORE DRIVER DISK ROUTER MENU COUPLER ---
@@ -3770,25 +3781,45 @@ class PygameVisualEngine:
 								if 0 <= clicked_idx < len(p_dict.get("file_list", [])):
 										clicked_item = p_dict["file_list"][clicked_idx]
 										already_sel = was_same and (p_dict.get("highlight_index") == clicked_idx)
+										mods_c = pygame.key.get_mods()
+										if mods_c & (pygame.KMOD_CTRL | pygame.KMOD_LCTRL | pygame.KMOD_RCTRL):
+											p_dict["highlight_index"] = clicked_idx
+											p_dict["_sel_anchor"] = clicked_idx
+											if clicked_item.get("name") not in ("..", "SYSTEM"):
+												clicked_item["selected"] = not bool(clicked_item.get("selected"))
+											continue
+										elif mods_c & (pygame.KMOD_SHIFT | pygame.KMOD_LSHIFT | pygame.KMOD_RSHIFT):
+											anc = p_dict.setdefault("_sel_anchor", p_dict.get("highlight_index", 0))
+											lo_i, hi_i = min(anc, clicked_idx), max(anc, clicked_idx)
+											for r_sel, it_r in enumerate(p_dict["file_list"]):
+												if it_r.get("name") not in ("..", "SYSTEM"):
+													it_r["selected"] = (lo_i <= r_sel <= hi_i)
+											p_dict["highlight_index"] = clicked_idx
+											continue
+
+										# Plain click clears any prior multi-selection and sets new anchor
+										for f_clr in p_dict["file_list"]:
+											f_clr.pop("selected", None)
+										p_dict["_sel_anchor"] = clicked_idx
 										p_dict["highlight_index"] = clicked_idx
 										if clicked_item.get("name") == "..":
-												now_ms = pygame.time.get_ticks()
-												if last_updir_click["side"] == clicked_side and (now_ms - last_updir_click["ts"]) <= 450:
-													last_updir_click["side"] = None
-													SharedVFSController.execute_file_activation(
-														global_tui_state,
-														clicked_side,
-														lambda msg: pg_show_copy_progress(1, 1, msg)
-													)
-												else:
-													last_updir_click["side"] = clicked_side
-													last_updir_click["ts"] = now_ms
+											now_ms = pygame.time.get_ticks()
+											if last_updir_click["side"] == clicked_side and (now_ms - last_updir_click["ts"]) <= 450:
+												last_updir_click["side"] = None
+												SharedVFSController.execute_file_activation(
+													global_tui_state,
+													clicked_side,
+													lambda msg: pg_show_copy_progress(1, 1, msg)
+												)
+											else:
+												last_updir_click["side"] = clicked_side
+												last_updir_click["ts"] = now_ms
 										elif already_sel:
 											SharedVFSController.execute_file_activation(
 												global_tui_state, clicked_side,
 												lambda msg: pg_show_copy_progress(1, 1, msg)
 											)
-							continue
+										continue
 
 				elif event.type == pygame.MOUSEWHEEL:
 					if global_tui_state.get("menu_mode", "PANELS") in ("PANELS", "PYGAME_PANELS", "NORMAL"):
@@ -4463,10 +4494,79 @@ class PygameVisualEngine:
 
 					elif event.key == pygame.K_TAB:
 						global_tui_state["active_side"] = "right" if (active_side_key == "left") else "left"
-					elif event.key == pygame.K_UP:
-						TUIController.process_scrolling_movement(active_panel, "UP", (24, 80))
-					elif event.key == pygame.K_DOWN:
+					elif event.key in (pygame.K_SPACE, pygame.K_INSERT):
+						fl_s = active_panel.get("file_list", [])
+						hi_s = active_panel.get("highlight_index", 0)
+						mods_sp = pygame.key.get_mods()
+						is_toggle = (event.key == pygame.K_INSERT) or bool(mods_sp & (pygame.KMOD_CTRL | pygame.KMOD_LCTRL | pygame.KMOD_RCTRL))
+						if not is_toggle:
+							for f_clr in fl_s:
+								f_clr.pop("selected", None)
+						if 0 <= hi_s < len(fl_s) and fl_s[hi_s].get("name") not in ("..", "SYSTEM"):
+							fl_s[hi_s]["selected"] = True if not is_toggle else (not bool(fl_s[hi_s].get("selected")))
+							active_panel["_sel_anchor"] = hi_s
 						TUIController.process_scrolling_movement(active_panel, "DOWN", (24, 80))
+					elif event.key == pygame.K_HOME:
+						fl_s = active_panel.get("file_list", [])
+						mods_h = pygame.key.get_mods() & (pygame.KMOD_SHIFT | pygame.KMOD_LSHIFT | pygame.KMOD_RSHIFT)
+						if mods_h and fl_s:
+							anc = active_panel.setdefault("_sel_anchor", active_panel.get("highlight_index", 0))
+							lo_r, hi_r = min(anc, 0), max(anc, 0)
+							for idx_r, it_r in enumerate(fl_s):
+								if it_r.get("name") not in ("..", "SYSTEM"):
+									it_r["selected"] = (lo_r <= idx_r <= hi_r)
+						else:
+							active_panel.pop("_sel_anchor", None)
+							for f_clr in fl_s:
+								f_clr.pop("selected", None)
+						active_panel["highlight_index"] = 0
+						active_panel["top_visible_row"] = 0
+					elif event.key == pygame.K_END:
+						fl_s = active_panel.get("file_list", [])
+						mods_e = pygame.key.get_mods() & (pygame.KMOD_SHIFT | pygame.KMOD_LSHIFT | pygame.KMOD_RSHIFT)
+						if mods_e and fl_s:
+							anc = active_panel.setdefault("_sel_anchor", active_panel.get("highlight_index", 0))
+							end_i = len(fl_s) - 1
+							lo_r, hi_r = min(anc, end_i), max(anc, end_i)
+							for idx_r, it_r in enumerate(fl_s):
+								if it_r.get("name") not in ("..", "SYSTEM"):
+									it_r["selected"] = (lo_r <= idx_r <= hi_r)
+						else:
+							active_panel.pop("_sel_anchor", None)
+							for f_clr in fl_s:
+								f_clr.pop("selected", None)
+						if fl_s:
+							vis_r = 15 if (active_panel.get("is_in_container") and active_panel.get("disk_label_msg")) else 16
+							active_panel["highlight_index"] = len(fl_s) - 1
+							active_panel["top_visible_row"] = max(0, len(fl_s) - vis_r)
+					elif event.key == pygame.K_UP:
+						mods_u = pygame.key.get_mods() & (pygame.KMOD_SHIFT | pygame.KMOD_LSHIFT | pygame.KMOD_RSHIFT)
+						fl_s = active_panel.get("file_list", [])
+						old_i = active_panel.get("highlight_index", 0)
+						TUIController.process_scrolling_movement(active_panel, "UP", (24, 80))
+						new_i = active_panel.get("highlight_index", 0)
+						if mods_u and fl_s:
+							anc = active_panel.setdefault("_sel_anchor", old_i)
+							lo_r, hi_r = min(anc, new_i), max(anc, new_i)
+							for idx_r, it_r in enumerate(fl_s):
+								if it_r.get("name") not in ("..", "SYSTEM"):
+									it_r["selected"] = (lo_r <= idx_r <= hi_r)
+						else:
+							active_panel.pop("_sel_anchor", None)
+					elif event.key == pygame.K_DOWN:
+						mods_d = pygame.key.get_mods() & (pygame.KMOD_SHIFT | pygame.KMOD_LSHIFT | pygame.KMOD_RSHIFT)
+						fl_s = active_panel.get("file_list", [])
+						old_i = active_panel.get("highlight_index", 0)
+						TUIController.process_scrolling_movement(active_panel, "DOWN", (24, 80))
+						new_i = active_panel.get("highlight_index", 0)
+						if mods_d and fl_s:
+							anc = active_panel.setdefault("_sel_anchor", old_i)
+							lo_r, hi_r = min(anc, new_i), max(anc, new_i)
+							for idx_r, it_r in enumerate(fl_s):
+								if it_r.get("name") not in ("..", "SYSTEM"):
+									it_r["selected"] = (lo_r <= idx_r <= hi_r)
+						else:
+							active_panel.pop("_sel_anchor", None)
 					elif event.key == pygame.K_PAGEUP:
 						for _ in range(16):
 							TUIController.process_scrolling_movement(active_panel, "UP", (24, 80))
@@ -4963,7 +5063,12 @@ class TUIDropDownMenu:
 			popup_key = stdscr.getch()
 			if popup_key == getattr(curses, "KEY_MOUSE", 409):
 				try:
-					_, mx, my, _, _ = curses.getmouse()
+					_, mx, my, _, bstate = curses.getmouse()
+					import time
+					now_m = time.monotonic()
+					if (now_m - global_tui_state.get("_last_settings_click_ts", 0.0)) < 0.25:
+						continue
+					global_tui_state["_last_settings_click_ts"] = now_m
 					row_map = {
 						start_y + 4: 0,
 						start_y + 6: 1,
@@ -5365,20 +5470,28 @@ class TUIRenderer:
 			# =========================================================================
 
 
+			is_sel = bool(item.get("selected"))
 			if is_active and file_idx == idx_highlight:
-				stdscr.attron(curses.color_pair(3))
+				row_attr = curses.color_pair(3) | (curses.A_BOLD if is_sel else 0)
+				stdscr.attron(row_attr)
 				stdscr.addstr(display_y, start_col + 1, " " * (width - 2))
 				stdscr.addstr(display_y, start_col + 2, f"{clean_name:<{max_name_len}}")
 				stdscr.addstr(display_y, start_col + int(width * 0.65), f"{t_label:<4}")
 				stdscr.addstr(display_y, start_col + (width - 10), f"{item['size_display']:>8}")
-				stdscr.attroff(curses.color_pair(3))
+				stdscr.attroff(row_attr)
+				stdscr.attron(theme)
+			elif is_sel:
+				stdscr.attron(curses.color_pair(5) | curses.A_BOLD)
+				stdscr.addstr(display_y, start_col + 2, f"{clean_name:<{max_name_len}}")
+				stdscr.addstr(display_y, start_col + int(width * 0.65), f"{t_label:<4}")
+				stdscr.addstr(display_y, start_col + (width - 10), f"{item['size_display']:>8}")
+				stdscr.attroff(curses.color_pair(5) | curses.A_BOLD)
 				stdscr.attron(theme)
 			else:
 				stdscr.addstr(display_y, start_col + 2, f"{clean_name:<{max_name_len}}")
 				stdscr.addstr(display_y, start_col + int(width * 0.65), f"{t_label:<4}")
 				stdscr.addstr(display_y, start_col + (width - 10), f"{item['size_display']:>8}")
-
-		stdscr.attron(theme)
+				stdscr.attron(theme)
 		# FIXED: Safe inline dictionary verification prevents state variable blocking on initial system boots
 		# FIXED: Direct object reference lookup bypasses frame refresh dictionary overwrites completely
 		is_vfs = state_dict.get("is_in_container", False)
@@ -5390,12 +5503,11 @@ class TUIRenderer:
 		else:
 			free_sectors = state_dict.get("free_sectors_count", 0)
 			
-		free_msg = f" {free_sectors} BLOCKS FREE " if is_vfs else f" {state_dict.get('free_space_msg', '0B FREE')} "
-
-
+		sel_cnt = sum(1 for f in files if f.get("selected") and f.get("name") not in ("..", "SYSTEM"))
+		sel_prefix = f" [{sel_cnt} SEL]" if sel_cnt > 0 else ""
+		free_msg = f"{sel_prefix} {free_sectors} BLOCKS FREE " if is_vfs else f"{sel_prefix} {state_dict.get('free_space_msg', '0B FREE')}"
 		if len(free_msg) < width - 4:
 			stdscr.addstr(panel_bottom_row, start_col + width - len(free_msg) - 2, free_msg)
-		stdscr.attroff(theme)
 		
 	@staticmethod
 	def draw_footer_hotkeys(stdscr, max_rows, max_cols):
@@ -10419,6 +10531,18 @@ def main_orchestration_loop(stdscr):
 		curses.flushinp()
 	except Exception:
 		pass
+	if os.name == "nt":
+		try:
+			import ctypes
+			k32 = ctypes.windll.kernel32
+			h_in = k32.GetStdHandle(-10) # STD_INPUT_HANDLE
+			mode = ctypes.c_uint32()
+			if k32.GetConsoleMode(h_in, ctypes.byref(mode)):
+				# Clear ENABLE_QUICK_EDIT_MODE (0x0040), set ENABLE_MOUSE_INPUT (0x0010) & ENABLE_EXTENDED_FLAGS (0x0080)
+				new_mode = (mode.value & ~0x0040) | 0x0010 | 0x0080
+				k32.SetConsoleMode(h_in, new_mode)
+		except Exception:
+			pass
 
 	initial_path = os.getcwd()
 	app_state = {
@@ -10962,17 +11086,70 @@ def main_orchestration_loop(stdscr):
 			m_item_idx = app_state.get("active_menu_item_idx", 0)
 			TUIDropDownMenu.draw_menu_card(stdscr, m_header_idx, m_item_idx, panel_dict, app_state)
 
+		key_stroke = -1
 		if app_state.pop("_auto_exec_menu", False):
 			key_stroke = 10
 		else:
 			if app_state["menu_mode"] == "MENU":
-				# Commit the menu pixels over the panels layer and pause the 100ms stutter loop
 				stdscr.refresh()
 				stdscr.timeout(-1)
 			else:
-				# Maintain highly responsive backgrounds when just browsing lists
 				stdscr.timeout(100)
+		win_shift_click = None
+		if os.name == "nt" and app_state.get("menu_mode") == "PANELS":
+			try:
+				import ctypes
+				from ctypes import wintypes
+				u32 = ctypes.windll.user32
+				u32.GetAsyncKeyState.restype = ctypes.c_short
+				if u32.GetAsyncKeyState(0x10) < 0: # Physical Shift key held
+					k32 = ctypes.windll.kernel32
+					h_in = k32.GetStdHandle(-10)
+					class _COORD(ctypes.Structure):
+						_fields_ = [("X", wintypes.SHORT), ("Y", wintypes.SHORT)]
+					class _MOUSE_EVENT_RECORD(ctypes.Structure):
+						_fields_ = [
+							("dwMousePosition", _COORD),
+							("dwButtonState", wintypes.DWORD),
+							("dwControlKeyState", wintypes.DWORD),
+							("dwEventFlags", wintypes.DWORD),
+						]
+					class _EVENT_UNION(ctypes.Union):
+						_fields_ = [("MouseEvent", _MOUSE_EVENT_RECORD), ("_pad", wintypes.DWORD * 4)]
+					class _INPUT_RECORD(ctypes.Structure):
+						_fields_ = [("EventType", wintypes.WORD), ("Event", _EVENT_UNION)]
+					rec = _INPUT_RECORD()
+					n_read = wintypes.DWORD(0)
+					if k32.PeekConsoleInputW(h_in, ctypes.byref(rec), 1, ctypes.byref(n_read)) and n_read.value == 1:
+						if rec.EventType == 0x0002: # MOUSE_EVENT
+							me = rec.Event.MouseEvent
+							if (me.dwButtonState & 0x0001) and me.dwEventFlags == 0: # Left button press
+								k32.ReadConsoleInputW(h_in, ctypes.byref(rec), 1, ctypes.byref(n_read))
+								win_shift_click = (int(me.dwMousePosition.X), int(me.dwMousePosition.Y))
+			except Exception:
+				pass
 
+		if win_shift_click is not None:
+			mx, my = win_shift_click
+			max_r, max_c = stdscr.getmaxyx()
+			mid_c = max_c // 2
+			if 4 <= my < max_r - 4:
+				clicked_side = "left" if mx < mid_c else "right"
+				app_state["active_side"] = clicked_side
+				p_dict = app_state[clicked_side]
+				files_len = len(p_dict.get("file_list", []))
+				start_y = 5 if (p_dict["current_path"].startswith("VFS://") and p_dict.get("disk_label_msg")) else 4
+				clicked_idx = p_dict.get("top_visible_row", 0) + (my - start_y)
+				if 0 <= clicked_idx < files_len:
+					anc = p_dict.setdefault("_sel_anchor", p_dict.get("highlight_index", 0))
+					lo_i, hi_i = min(anc, clicked_idx), max(anc, clicked_idx)
+					for r_sel, it_r in enumerate(p_dict["file_list"]):
+						if it_r.get("name") not in ("..", "SYSTEM"):
+							it_r["selected"] = (lo_i <= r_sel <= hi_i)
+					p_dict["highlight_index"] = clicked_idx
+			continue
+
+		if key_stroke == -1:
 			try:
 				key_stroke = stdscr.getch()
 			except KeyboardInterrupt:
@@ -11089,6 +11266,37 @@ def main_orchestration_loop(stdscr):
 							clicked_item = p_dict["file_list"][clicked_idx]
 							is_double = bool(bstate & getattr(curses, "BUTTON1_DOUBLE_CLICKED", 0x0008))
 							already_selected = was_same_side and (p_dict.get("highlight_index") == clicked_idx)
+							is_ctrl_c = bool(bstate & getattr(curses, "BUTTON_CTRL", 0x02000000))
+							is_shift_c = bool(bstate & getattr(curses, "BUTTON_SHIFT", 0x04000000))
+							if os.name == "nt":
+								try:
+									import ctypes
+									u32 = ctypes.windll.user32
+									u32.GetAsyncKeyState.restype = ctypes.c_short
+									is_ctrl_c = is_ctrl_c or (u32.GetAsyncKeyState(0x11) < 0)
+									is_shift_c = is_shift_c or (u32.GetAsyncKeyState(0x10) < 0)
+								except Exception:
+									pass
+
+							if is_ctrl_c:
+								p_dict["highlight_index"] = clicked_idx
+								p_dict["_sel_anchor"] = clicked_idx
+								if clicked_item.get("name") not in ("..", "SYSTEM"):
+									clicked_item["selected"] = not bool(clicked_item.get("selected"))
+								continue
+							elif is_shift_c:
+								anc = p_dict.setdefault("_sel_anchor", p_dict.get("highlight_index", 0))
+								lo_i, hi_i = min(anc, clicked_idx), max(anc, clicked_idx)
+								for r_sel, it_r in enumerate(p_dict["file_list"]):
+									if it_r.get("name") not in ("..", "SYSTEM"):
+										it_r["selected"] = (lo_i <= r_sel <= hi_i)
+								p_dict["highlight_index"] = clicked_idx
+								continue
+
+							# Plain click clears any prior multi-selection and sets new anchor
+							for f_clr in p_dict["file_list"]:
+								f_clr.pop("selected", None)
+							p_dict["_sel_anchor"] = clicked_idx
 							p_dict["highlight_index"] = clicked_idx
 							if clicked_item.get("name") == "..":
 								if is_double:
@@ -12064,10 +12272,128 @@ def main_orchestration_loop(stdscr):
 		# --- FIXED STEP 2: STABLE DUAL SIDEPANELS BROWSING KEYMAPS ---
 		if key_stroke == 9: # TAB Key swaps active focus tracks
 			app_state["active_side"] = "right" if active_side == "left" else "left"
-		elif key_stroke == curses.KEY_UP:
+		elif key_stroke in (curses.KEY_UP, getattr(curses, "KEY_SR", 337), getattr(curses, "KEY_A2", -1), 547, 566):
+			is_shift = key_stroke in (getattr(curses, "KEY_SR", 337), 547, 566)
+			if hasattr(curses, "PDC_get_key_modifiers") and (curses.PDC_get_key_modifiers() & 0x01):
+				is_shift = True
+			if not is_shift and os.name == "nt":
+				try:
+					import ctypes
+					u32 = ctypes.windll.user32
+					is_shift = bool((u32.GetAsyncKeyState(0x10) & 0x8000) or (u32.GetKeyState(0x10) & 0x8000))
+				except Exception:
+					pass
+			fl_s = panel.get("file_list", [])
+			old_i = panel.get("highlight_index", 0)
 			TUIController.process_scrolling_movement(panel, "UP", stdscr.getmaxyx())
-		elif key_stroke == curses.KEY_DOWN:
+			new_i = panel.get("highlight_index", 0)
+			if is_shift and fl_s:
+				anc = panel.setdefault("_sel_anchor", old_i)
+				lo_r, hi_r = min(anc, new_i), max(anc, new_i)
+				for idx_r, it_r in enumerate(fl_s):
+					if it_r.get("name") not in ("..", "SYSTEM"):
+						it_r["selected"] = (lo_r <= idx_r <= hi_r)
+			else:
+				panel.pop("_sel_anchor", None)
+		elif key_stroke in (curses.KEY_DOWN, getattr(curses, "KEY_SF", 336), getattr(curses, "KEY_C2", -1), 548, 525):
+			is_shift = key_stroke in (getattr(curses, "KEY_SF", 336), 548, 525)
+			if hasattr(curses, "PDC_get_key_modifiers") and (curses.PDC_get_key_modifiers() & 0x01):
+				is_shift = True
+			if not is_shift and os.name == "nt":
+				try:
+					import ctypes
+					u32 = ctypes.windll.user32
+					is_shift = bool((u32.GetAsyncKeyState(0x10) & 0x8000) or (u32.GetKeyState(0x10) & 0x8000))
+				except Exception:
+					pass
+			fl_s = panel.get("file_list", [])
+			old_i = panel.get("highlight_index", 0)
 			TUIController.process_scrolling_movement(panel, "DOWN", stdscr.getmaxyx())
+			new_i = panel.get("highlight_index", 0)
+			if is_shift and fl_s:
+				anc = panel.setdefault("_sel_anchor", old_i)
+				lo_r, hi_r = min(anc, new_i), max(anc, new_i)
+				for idx_r, it_r in enumerate(fl_s):
+					if it_r.get("name") not in ("..", "SYSTEM"):
+						it_r["selected"] = (lo_r <= idx_r <= hi_r)
+			else:
+				panel.pop("_sel_anchor", None)
+		elif key_stroke in (32, curses.KEY_IC, 0): # INSERT / Ctrl+Space toggles; plain SPACE selects single & clears others
+			fl_s = panel.get("file_list", [])
+			hi_s = panel.get("highlight_index", 0)
+			is_ctrl_sp = (key_stroke in (curses.KEY_IC, 0))
+			if not is_ctrl_sp and os.name == "nt":
+				try:
+					import ctypes
+					u32 = ctypes.windll.user32
+					u32.GetAsyncKeyState.restype = ctypes.c_short
+					is_ctrl_sp = (u32.GetAsyncKeyState(0x11) < 0)
+				except Exception:
+					pass
+			if not is_ctrl_sp:
+				for f_clr in fl_s:
+					f_clr.pop("selected", None)
+			if 0 <= hi_s < len(fl_s) and fl_s[hi_s].get("name") not in ("..", "SYSTEM"):
+				fl_s[hi_s]["selected"] = True if not is_ctrl_sp else (not bool(fl_s[hi_s].get("selected")))
+				panel["_sel_anchor"] = hi_s
+			TUIController.process_scrolling_movement(panel, "DOWN", stdscr.getmaxyx())
+		elif key_stroke in (curses.KEY_HOME, getattr(curses, "KEY_SHOME", 391), 543):
+			is_shift = key_stroke in (getattr(curses, "KEY_SHOME", 391), 543)
+			if hasattr(curses, "PDC_get_key_modifiers") and (curses.PDC_get_key_modifiers() & 0x01):
+				is_shift = True
+			if not is_shift and os.name == "nt":
+				try:
+					import ctypes
+					u32 = ctypes.windll.user32
+					is_shift = bool((u32.GetAsyncKeyState(0x10) & 0x8000) or (u32.GetKeyState(0x10) & 0x8000))
+				except Exception:
+					pass
+			fl_s = panel.get("file_list", [])
+			if is_shift and fl_s:
+				anc = panel.setdefault("_sel_anchor", panel.get("highlight_index", 0))
+				lo_r, hi_r = min(anc, 0), max(anc, 0)
+				for idx_r, it_r in enumerate(fl_s):
+					if it_r.get("name") not in ("..", "SYSTEM"):
+						it_r["selected"] = (lo_r <= idx_r <= hi_r)
+			else:
+				panel.pop("_sel_anchor", None)
+				for f_clr in fl_s:
+					f_clr.pop("selected", None)
+			panel["highlight_index"] = 0
+			panel["top_visible_row"] = 0
+		elif key_stroke in (curses.KEY_END, getattr(curses, "KEY_SEND", 386), 538):
+			is_shift = key_stroke in (getattr(curses, "KEY_SEND", 386), 538)
+			if hasattr(curses, "PDC_get_key_modifiers") and (curses.PDC_get_key_modifiers() & 0x01):
+				is_shift = True
+			if not is_shift and os.name == "nt":
+				try:
+					import ctypes
+					u32 = ctypes.windll.user32
+					is_shift = bool((u32.GetAsyncKeyState(0x10) & 0x8000) or (u32.GetKeyState(0x10) & 0x8000))
+				except Exception:
+					pass
+			fl_s = panel.get("file_list", [])
+			if is_shift and fl_s:
+				anc = panel.setdefault("_sel_anchor", panel.get("highlight_index", 0))
+				end_i = len(fl_s) - 1
+				lo_r, hi_r = min(anc, end_i), max(anc, end_i)
+				for idx_r, it_r in enumerate(fl_s):
+					if it_r.get("name") not in ("..", "SYSTEM"):
+						it_r["selected"] = (lo_r <= idx_r <= hi_r)
+			else:
+				panel.pop("_sel_anchor", None)
+				for f_clr in fl_s:
+					f_clr.pop("selected", None)
+			if fl_s:
+				panel["highlight_index"] = len(fl_s) - 1
+				vis_h = max(1, stdscr.getmaxyx()[0] - 9)
+				panel["top_visible_row"] = max(0, len(fl_s) - vis_h)
+		elif key_stroke == curses.KEY_PPAGE:
+			for _ in range(16):
+				TUIController.process_scrolling_movement(panel, "UP", stdscr.getmaxyx())
+		elif key_stroke == curses.KEY_NPAGE:
+			for _ in range(16):
+				TUIController.process_scrolling_movement(panel, "DOWN", stdscr.getmaxyx())
 		elif key_stroke == 10 or key_stroke == 13 or key_stroke == 343: # Enter pressed on directory panels rows
 			# FIXED: All old duplicated code sections are swept out to run off our pristine, unified driver center core!
 			active_side_key = app_state["active_side"]
@@ -12342,6 +12668,8 @@ class FileCopyEngine:
 					last_status = f"WRITE ERROR '{host_out_name}': {w_err}"
 					break
 
+		for f_clr in src_panel.get("file_list", []):
+			f_clr.pop("selected", None)
 		FileCopyEngine._refresh_panel_view(dst_panel)
 		app_state["command_buffer"] = last_status if len(selected_items) == 1 else f"Copied {copied_count}/{len(selected_items)} file(s). {last_status}"
 		return copied_count > 0
@@ -12411,7 +12739,7 @@ class FileDeleteEngine:
 
 	@staticmethod
 	def execute_delete(app_state, confirm_fn=None):
-		"""Deletes/scratches the highlighted entry.
+		"""Deletes/scratches the selected or highlighted entries.
 		confirm_fn(message_text) should return True for Yes, False for No.
 		"""
 		side = app_state.get("active_side", "left")
@@ -12423,16 +12751,18 @@ class FileDeleteEngine:
 			app_state["command_buffer"] = "ALERT: Nothing selected to delete."
 			return False
 
-		item = files[h_idx]
-		name = item.get("name", "")
-		if name == "..":
-			app_state["command_buffer"] = "ALERT: Cannot delete parent directory marker '..'."
-			return False
+		selected_items = [f for f in files if f.get("selected") and f.get("name") not in ("..", "SYSTEM")]
+		is_batch = len(selected_items) > 0
+		if not selected_items:
+			cand = files[h_idx]
+			if cand.get("name") == ".." or cand.get("type_display") == "SYSTEM":
+				app_state["command_buffer"] = "ALERT: Cannot delete parent directory marker '..'."
+				return False
+			selected_items = [cand]
 
 		cfg = ConfigurationManager.load_application_settings()
 		skip_file_prompt = bool(cfg.get("disable_file_delete_warning", False))
 		is_vfs = bool(panel.get("is_in_container") and panel.get("vfs_handler"))
-		is_dir = bool(item.get("is_directory"))
 
 		if is_vfs:
 			handler = panel["vfs_handler"]
@@ -12446,73 +12776,124 @@ class FileDeleteEngine:
 				app_state["command_buffer"] = f"ALERT: Scratch not supported for {getattr(handler, 'format_type', 'UNKNOWN')}."
 				return False
 
-			if is_dir:
-				non_empty = FileDeleteEngine._inspect_vfs_dir_non_empty(handler, item)
-				msg = (
-					f"Warning, directory '{name}' is not empty. Deleting will lose all files inside. Are you sure?"
-					if non_empty else f"Delete directory '{name}'?"
+			if is_batch:
+				has_non_empty = any(
+					it.get("is_directory") and FileDeleteEngine.inspect_vfs_dir_non_empty(handler, it)
+					for it in selected_items
 				)
-				if confirm_fn and not confirm_fn(msg):
-					app_state["command_buffer"] = "Delete cancelled."
+				prompt_m = (
+					f"Warning: {len(selected_items)} selected items include non-empty directories. Delete all?"
+					if has_non_empty else f"Scratch {len(selected_items)} selected items from disk image?"
+				)
+				if confirm_fn and not confirm_fn(prompt_m):
+					app_state["command_buffer"] = "Batch delete cancelled."
 					return False
-				if non_empty:
-					FileDeleteEngine._purge_vfs_directory_contents(handler, item)
-			else:
-				if not skip_file_prompt and confirm_fn:
-					if not confirm_fn(f"Scratch '{name}' from disk image?"):
-						app_state["command_buffer"] = "Delete cancelled."
-						return False
 
-			# Uses this exact row's vfs_meta (dir_track/dir_sector/dir_offset)
-			ok = handler.delete_virtual_file_by_meta(item.get("vfs_meta"))
-			if not ok:
-				app_state["command_buffer"] = f"ERROR: Could not scratch '{name}'."
-				return False
+			deleted_cnt = 0
+			for item in selected_items:
+				name = item.get("name", "")
+				is_dir = bool(item.get("is_directory"))
+				if is_dir:
+					non_empty = FileDeleteEngine.inspect_vfs_dir_non_empty(handler, item)
+					if not is_batch:
+						msg = (
+							f"Warning, directory '{name}' is not empty. Deleting will lose all files inside. Are you sure?"
+							if non_empty else f"Delete directory '{name}'?"
+						)
+						if confirm_fn and not confirm_fn(msg):
+							app_state["command_buffer"] = "Delete cancelled."
+							return False
+					if non_empty:
+						FileDeleteEngine.purge_vfs_directory_contents(handler, item)
+				elif not is_batch:
+					if not skip_file_prompt and confirm_fn:
+						if not confirm_fn(f"Scratch '{name}' from disk image?"):
+							app_state["command_buffer"] = "Delete cancelled."
+							return False
+
+				if handler.delete_virtual_file_by_meta(item.get("vfs_meta")):
+					deleted_cnt += 1
+				elif not is_batch:
+					app_state["command_buffer"] = f"ERROR: Could not scratch '{name}'."
+					return False
 
 			FileCopyEngine._refresh_panel_view(panel)
 			panel["highlight_index"] = min(h_idx, max(0, len(panel["file_list"]) - 1))
-			app_state["command_buffer"] = f"Scratched '{name}'."
-			return True
+			app_state["command_buffer"] = (
+				f"Scratched '{selected_items[0].get('name', '')}'."
+				if not is_batch else f"Scratched {deleted_cnt}/{len(selected_items)} selected item(s)."
+			)
+			return deleted_cnt > 0
 
 		# Host OS file / directory delete
-		full_path = os.path.join(panel.get("current_path", ""), name)
-		if not os.path.exists(full_path):
-			app_state["command_buffer"] = f"ERROR: '{name}' not found."
-			return False
-
-		if os.path.isdir(full_path):
-			try:
-				non_empty = len(os.listdir(full_path)) > 0
-			except OSError:
-				non_empty = True
-
-			msg = (
-				f"Warning, directory '{name}' is not empty. Deleting will lose all files inside. Are you sure?"
-				if non_empty else f"Delete directory '{name}'?"
+		if is_batch:
+			has_non_empty = False
+			for it in selected_items:
+				fp = os.path.join(panel.get("current_path", ""), it.get("name", ""))
+				if os.path.isdir(fp):
+					try:
+						if len(os.listdir(fp)) > 0:
+							has_non_empty = True
+					except OSError:
+						has_non_empty = True
+			prompt_m = (
+				f"Warning: {len(selected_items)} selected items include non-empty folders. Delete all?"
+				if has_non_empty else f"Delete {len(selected_items)} selected items?"
 			)
-			if confirm_fn and not confirm_fn(msg):
-				app_state["command_buffer"] = "Delete cancelled."
+			if confirm_fn and not confirm_fn(prompt_m):
+				app_state["command_buffer"] = "Batch delete cancelled."
 				return False
-			try:
-				shutil.rmtree(full_path) if non_empty else os.rmdir(full_path)
-			except Exception as err:
-				app_state["command_buffer"] = f"DELETE ERROR: {err}"
-				return False
-		else:
-			if not skip_file_prompt and confirm_fn:
-				if not confirm_fn(f"Delete '{name}'?"):
-					app_state["command_buffer"] = "Delete cancelled."
+
+		deleted_cnt = 0
+		for item in selected_items:
+			name = item.get("name", "")
+			full_path = os.path.join(panel.get("current_path", ""), name)
+			if not os.path.exists(full_path):
+				if not is_batch:
+					app_state["command_buffer"] = f"ERROR: '{name}' not found."
 					return False
-			try:
-				os.remove(full_path)
-			except Exception as err:
-				app_state["command_buffer"] = f"DELETE ERROR: {err}"
-				return False
+				continue
+
+			if os.path.isdir(full_path):
+				try:
+					non_empty = len(os.listdir(full_path)) > 0
+				except OSError:
+					non_empty = True
+				if not is_batch:
+					msg = (
+						f"Warning, directory '{name}' is not empty. Deleting will lose all files inside. Are you sure?"
+						if non_empty else f"Delete directory '{name}'?"
+					)
+					if confirm_fn and not confirm_fn(msg):
+						app_state["command_buffer"] = "Delete cancelled."
+						return False
+				try:
+					shutil.rmtree(full_path) if non_empty else os.rmdir(full_path)
+					deleted_cnt += 1
+				except Exception as err:
+					if not is_batch:
+						app_state["command_buffer"] = f"DELETE ERROR: {err}"
+						return False
+			else:
+				if not is_batch and not skip_file_prompt and confirm_fn:
+					if not confirm_fn(f"Delete '{name}'?"):
+						app_state["command_buffer"] = "Delete cancelled."
+						return False
+				try:
+					os.remove(full_path)
+					deleted_cnt += 1
+				except Exception as err:
+					if not is_batch:
+						app_state["command_buffer"] = f"DELETE ERROR: {err}"
+						return False
 
 		FileCopyEngine._refresh_panel_view(panel)
 		panel["highlight_index"] = min(h_idx, max(0, len(panel["file_list"]) - 1))
-		app_state["command_buffer"] = f"Deleted '{name}'."
-		return True
+		app_state["command_buffer"] = (
+			f"Deleted '{selected_items[0].get('name', '')}'."
+			if not is_batch else f"Deleted {deleted_cnt}/{len(selected_items)} selected item(s)."
+		)
+		return deleted_cnt > 0
 
 # ----------------------------------------------------------------------------
 # MODULE: src/07_app_runtime/03_image_creator.py

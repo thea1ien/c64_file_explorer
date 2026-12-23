@@ -1,6 +1,6 @@
 class ConfigurationManager:
 	"""Handles robust JSON configuration file operations with version matrix matching."""
-	VERSION = "2.0.8" # Added multiple file selection (using Ctrl, Shift, Space and mouse clicks. TUI mode has an issue with shift key.
+	VERSION = "2.0.9" # Added partition import/export support, plus disk image to disk image copying
 	FILE_NAME = "c64_file_explorer_config.json"
 	DEFAULT_CONFIG = {
 		"version": VERSION,

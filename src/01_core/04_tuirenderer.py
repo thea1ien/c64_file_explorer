@@ -68,11 +68,11 @@ class TUIRenderer:
 			if header_string:
 				# Pad out the label tightly to align 'Blks' perfectly over the size column
 				# Subtracting the extra border padding guarantees crisp column alignment [1.1].
-				target_padding_width = (width - 12)
-				header_string = f"{header_string:<{target_padding_width}}Blks"
-			
-			# SINGLE PRINT PASS: Bypasses overlapping string collisions permanently!
-			stdscr.addstr(4, start_col + 2, header_string)
+				import re
+				clean_hdr = re.sub(r'\x1b\[[0-9;]*m', '', str(header_string))
+				max_lbl_w = max(1, width - 8)
+				stdscr.addstr(4, start_col + 2, clean_hdr[:max_lbl_w])
+				stdscr.addstr(4, start_col + width - 6, "Blks")
 			# =========================================================================
 			stdscr.attroff(curses.color_pair(5) if is_active else curses.color_pair(1))
 			stdscr.attron(theme)

@@ -2109,6 +2109,52 @@ class PygameVisualEngine:
 									dst_p["disk_label_msg"] = getattr(dh, "disk_label_msg", "")
 								global_tui_state["command_buffer"] = msg
 								continue
+							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Import " in items[i_idx] and "Partition" in items[i_idx]:
+								src_side = "left" if m_idx == 0 else "right"
+								pt_side = "right" if src_side == "left" else "left"
+								global_tui_state["menu_mode"] = "PANELS"
+								_, _, imp_ok, imp_lbl = DiskCopyEngine.get_partition_xfer_menu_state(global_tui_state, src_side)
+								if not imp_ok:
+									global_tui_state["command_buffer"] = f"ALERT: {imp_lbl.strip()}"
+									continue
+								s_p = global_tui_state[src_side]
+								s_it = s_p["file_list"][s_p["highlight_index"]]
+								def_nm = os.path.splitext(s_it.get("name", "IMPORT"))[0].upper()[:16]
+								p_buf = list(def_nm)
+								px_i, py_i, pw_i, ph_i = char_w * 11, char_h * 9, char_w * 58, char_h * 10
+								chosen_nm = None
+								while True:
+									pygame.draw.rect(screen, (0, 0, 170), (px_i, py_i, pw_i, ph_i))
+									pygame.draw.rect(screen, (255, 255, 255), (px_i, py_i, pw_i, ph_i), 2)
+									screen.blit(font_obj.render(" IMPORT DISK IMAGE AS NEW PARTITION", True, (255, 255, 85)), (px_i + char_w * 2, py_i + char_h))
+									screen.blit(font_obj.render(f" Source : {s_it.get('name', '')[:38]}", True, (255, 255, 255)), (px_i + char_w * 2, py_i + char_h * 3))
+									pygame.draw.rect(screen, (255, 255, 255), (px_i + char_w * 2, py_i + char_h * 5, pw_i - char_w * 4, char_h))
+									screen.blit(font_obj.render(f" Partition Name: [ {''.join(p_buf):<16} ] ", True, (0, 0, 0)), (px_i + char_w * 2, py_i + char_h * 5))
+									screen.blit(font_obj.render(" [ENTER] Import | [ESC] Cancel ", True, (170, 255, 255)), (px_i + char_w * 13, py_i + char_h * 8))
+									pygame.display.flip()
+									aborted_i = False
+									for ev_i in pygame.event.get():
+										if ev_i.type == pygame.KEYDOWN:
+											if ev_i.key == pygame.K_ESCAPE:
+												aborted_i = True
+											elif ev_i.key == pygame.K_BACKSPACE and p_buf:
+												p_buf.pop()
+											elif ev_i.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+												chosen_nm = "".join(p_buf).strip()
+											elif ev_i.unicode and ev_i.unicode.isprintable() and len(p_buf) < 16 and ev_i.unicode not in '\\/:*?"<>|':
+												p_buf.append(ev_i.unicode.upper())
+									if aborted_i or chosen_nm is not None:
+										pygame.event.clear()
+										break
+								if not chosen_nm:
+									global_tui_state["command_buffer"] = "Partition import cancelled."
+									continue
+								_, msg = DiskCopyEngine.import_image_to_partition(
+									global_tui_state, pt_side, new_part_name=chosen_nm,
+									progress_cb=lambda m: pg_show_copy_progress(1, 1, m)
+								)
+								global_tui_state["command_buffer"] = msg
+								continue
 
 							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and any(k in items[i_idx] for k in ("Create New Partition", "Delete Partition", "Partition Cleanup")):
 								sel_txt = items[i_idx]
@@ -2135,6 +2181,42 @@ class PygameVisualEngine:
 										FileCopyEngine._refresh_panel_view(t_panel)
 										global_tui_state["command_buffer"] = msg
 									continue
+								elif "Export partition to Disk image" in sel_txt:
+									global_tui_state["menu_mode"] = "PANELS"
+									fl_e = t_panel.get("file_list", [])
+									hi_e = t_panel.get("highlight_index", 0)
+									exp_fmt = None
+									if fl_e and hi_e < len(fl_e) and fl_e[hi_e].get("type_display") == "41":
+										px_e, py_e, pw_e, ph_e = char_w * 14, char_h * 10, char_w * 52, char_h * 7
+										pygame.draw.rect(screen, (0, 0, 170), (px_e, py_e, pw_e, ph_e))
+										pygame.draw.rect(screen, (255, 255, 255), (px_e, py_e, pw_e, ph_e), 2)
+										screen.blit(font_obj.render(" EXPORT 1541 PARTITION FORMAT", True, (255, 255, 85)), (px_e + char_w * 2, py_e + char_h))
+										screen.blit(font_obj.render(" [D] Standard .D64	 |	[G] GCR .G64  |	 [ESC] ", True, (255, 255, 255)), (px_e + char_w * 2, py_e + char_h * 3))
+										pygame.display.flip()
+										while True:
+											for ev_e in pygame.event.get():
+												if ev_e.type == pygame.KEYDOWN:
+													if ev_e.key == pygame.K_ESCAPE:
+														exp_fmt = "CANCEL"
+													elif ev_e.key == pygame.K_d:
+														exp_fmt = "D64"
+													elif ev_e.key == pygame.K_g:
+														exp_fmt = "G64"
+											if exp_fmt is not None:
+												break
+									if exp_fmt == "CANCEL":
+										global_tui_state["command_buffer"] = "Partition export cancelled."
+										continue
+									def _pg_overwrite(fn):
+										return "REPLACE" if pg_confirm_delete(f"Overwrite existing '{fn}' in destination panel?") else "SKIP"
+									_, msg = DiskCopyEngine.export_partition_to_image(
+										global_tui_state, target_side, export_ext=exp_fmt,
+										confirm_overwrite_fn=_pg_overwrite,
+										progress_cb=lambda m: pg_show_copy_progress(1, 1, m)
+									)
+									global_tui_state["command_buffer"] = msg
+									continue
+
 								elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Rescan Directory" in items[i_idx]:
 									target_side = "left" if m_idx == 0 else "right"
 									t_p = global_tui_state[target_side]

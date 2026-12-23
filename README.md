@@ -1,4 +1,4 @@
-C64_File_Explorer - A Python program to perform various functions on C64 disk images and files! (v2.0.8)
+C64_File_Explorer - A Python program to perform various functions on C64 disk images and files! (v2.0.9)
 
 Users may now download and run a standalone executable instead of installing Python.
 Check out the releases page on the right side of the main repo page for executables for Windows x64, Linux x64, macOS Intel and macOS Silicon
@@ -96,15 +96,17 @@ Currently working functions:
 	There also is a graphical (pygame) visual mode, which is intended to have all of the same features as the 
 	text/curses standard display. It's primary purpose is to have this be able to handle displaying PETSCII text files 
 	without needing to install the C64 Mono Pro.ttf font
-
+	
+	Add it so Home and End keys to quickly move to the top or bottom of lists
+	
+	 Import/Export CMD partitions (1541,1571, 1581, and Native) to/from .d64/.g64, .d71, .d81 and .dnp images
+	(NOTE: CMD 1541 partitions only support tracks 1-35 with standard sector data. Some .d64/.g64 can contain extended track 36-40 data
+	that will be skipped if encountered. Additionally, most .G64 contain custom data that a 1541 partition cannot support)
+ 
  This is still a work in progress. Some other features I have planned to include: 
  A BASIC program display option plus import/export between a tokenized BASIC program to a print/viewable format
  An ML disassembler viewer
- Add it so Home and End keys to quickly move to the top or bottom of lists
  Support for other archive formats including ARC, LBR, WRA, SDA and SFX.
- Import/Export CMD partitions (1541,1571, 1581, and Native) to/from .d64/.g64, .d71, .d81 and .dnp images
- (NOTE: CMD 1541 partitions only support tracks 1-35 with standard sector data. Some .d64/.g64 can contain extended track 36-40 data
- that will be skipped if encountered. Additionally, most .G64 contain custom data that a 1541 partition cannot support)
  There might be more to come as I progress further along!
 
  Screenshots:

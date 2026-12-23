@@ -2112,6 +2112,50 @@ def main_orchestration_loop(stdscr):
 						app_state["menu_mode"] = "PANELS"
 						tui_rename_disk_wizard(stdscr, app_state, target_side)
 						continue
+					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Import " in items[i_idx] and "Partition" in items[i_idx]:
+						src_side = "left" if m_idx == 0 else "right"
+						pt_side = "right" if src_side == "left" else "left"
+						app_state["menu_mode"] = "PANELS"
+						_, _, imp_ok, imp_lbl = DiskCopyEngine.get_partition_xfer_menu_state(app_state, src_side)
+						if not imp_ok:
+							app_state["command_buffer"] = f"ALERT: {imp_lbl.strip()}"
+							continue
+						s_p = app_state[src_side]
+						s_it = s_p["file_list"][s_p["highlight_index"]]
+						def_nm = os.path.splitext(s_it.get("name", "IMPORT"))[0].upper()[:16]
+						p_buf = list(def_nm)
+						my_i, mx_i = stdscr.getmaxyx()
+						bx_i, by_i = max(0, (mx_i - 58) // 2), max(0, (my_i - 9) // 2)
+						chosen_nm = None
+						while True:
+							stdscr.attron(curses.color_pair(4))
+							for r_i in range(9):
+								stdscr.addstr(by_i + r_i, bx_i, ("+" + "-" * 56 + "+") if r_i in (0, 8) else ("|" + " " * 56 + "|"))
+							stdscr.addstr(by_i + 1, bx_i + 3, "IMPORT DISK IMAGE AS NEW PARTITION", curses.A_BOLD)
+							stdscr.addstr(by_i + 3, bx_i + 3, f" Source : {s_it.get('name', '')[:38]}")
+							stdscr.addstr(by_i + 5, bx_i + 3, f" Partition Name: [ {''.join(p_buf):<16} ] ", curses.color_pair(3))
+							stdscr.addstr(by_i + 7, bx_i + 12, " [ENTER] Import | [ESC] Cancel ", curses.A_REVERSE)
+							stdscr.attroff(curses.color_pair(4))
+							stdscr.refresh()
+							ki = stdscr.getch()
+							if ki == 27:
+								break
+							elif ki in (8, 127, 263, curses.KEY_BACKSPACE) and p_buf:
+								p_buf.pop()
+							elif 32 <= ki <= 126 and len(p_buf) < 16 and chr(ki) not in '\\/:*?"<>|':
+								p_buf.append(chr(ki).upper())
+							elif ki in (10, 13):
+								chosen_nm = "".join(p_buf).strip()
+								break
+						if not chosen_nm:
+							app_state["command_buffer"] = "Partition import cancelled."
+							continue
+						_, msg = DiskCopyEngine.import_image_to_partition(
+							app_state, pt_side, new_part_name=chosen_nm,
+							progress_cb=lambda m: tui_show_copy_progress(stdscr, 1, 1, m)
+						)
+						app_state["command_buffer"] = msg
+						continue
 
 					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items):
 						sel_txt = items[i_idx]
@@ -2141,6 +2185,42 @@ def main_orchestration_loop(stdscr):
 								_, msg = CMDPartitionManager.cleanup_partitions(t_handler)
 								FileCopyEngine._refresh_panel_view(t_panel)
 								app_state["command_buffer"] = msg
+							continue
+						elif "Export partition to Disk image" in sel_txt:
+							app_state["menu_mode"] = "PANELS"
+							fl_e = t_panel.get("file_list", [])
+							hi_e = t_panel.get("highlight_index", 0)
+							exp_fmt = None
+							if fl_e and hi_e < len(fl_e) and fl_e[hi_e].get("type_display") == "41":
+								my_e, mx_e = stdscr.getmaxyx()
+								bx_e, by_e = max(0, (mx_e - 52) // 2), max(0, (my_e - 7) // 2)
+								stdscr.attron(curses.color_pair(4))
+								for r_e in range(7):
+									stdscr.addstr(by_e + r_e, bx_e, ("+" + "-" * 50 + "+") if r_e in (0, 6) else ("|" + " " * 50 + "|"))
+								stdscr.addstr(by_e + 1, bx_e + 3, "EXPORT 1541 PARTITION FORMAT", curses.A_BOLD)
+								stdscr.addstr(by_e + 3, bx_e + 3, " [D] Standard .D64	|	[G] GCR .G64   |   [ESC] ")
+								stdscr.attroff(curses.color_pair(4))
+								stdscr.refresh()
+								while True:
+									ke = stdscr.getch()
+									if ke == 27:
+										exp_fmt = "CANCEL"
+										break
+									elif ke in (ord('d'), ord('D')):
+										exp_fmt = "D64"
+										break
+									elif ke in (ord('g'), ord('G')):
+										exp_fmt = "G64"
+										break
+							if exp_fmt == "CANCEL":
+								app_state["command_buffer"] = "Partition export cancelled."
+								continue
+							_, msg = DiskCopyEngine.export_partition_to_image(
+								app_state, target_side, export_ext=exp_fmt,
+								confirm_overwrite_fn=lambda fn: tui_prompt_overwrite(stdscr, fn),
+								progress_cb=lambda m: tui_show_copy_progress(stdscr, 1, 1, m)
+							)
+							app_state["command_buffer"] = msg
 							continue
 
 					# =========================================================================

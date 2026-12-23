@@ -62,6 +62,11 @@ class TUIDropDownMenu:
 				menu_items.append(" Create Image ")
 			if CMDPartitionManager.is_cmd_pt_view(true_panel):
 				menu_items.extend([" Create New Partition ", " Delete Partition ", " Partition Cleanup "])
+			show_exp, show_imp, _, imp_lbl = DiskCopyEngine.get_partition_xfer_menu_state(global_tui_state, "left" if menu_idx == 0 else "right")
+			if show_exp:
+				menu_items.append(" Export partition to Disk image ")
+			if show_imp:
+				menu_items.append(imp_lbl)
 			if SubdirCreatorEngine.get_panel_mkdir_mode(true_panel) is not None:
 				menu_items.append(" Make Subdir ")
 			dc_show, _, dc_lbl, _ = DiskCopyEngine.get_disk_copy_menu_state(global_tui_state, "left" if menu_idx == 0 else "right")

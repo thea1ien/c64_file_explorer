@@ -1968,7 +1968,7 @@ class BAMManager:
 
 class ConfigurationManager:
 	"""Handles robust JSON configuration file operations with version matrix matching."""
-	VERSION = "2.0.8" # Added multiple file selection (using Ctrl, Shift, Space and mouse clicks. TUI mode has an issue with shift key.
+	VERSION = "2.0.9" # Added partition import/export support, plus disk image to disk image copying
 	FILE_NAME = "c64_file_explorer_config.json"
 	DEFAULT_CONFIG = {
 		"version": VERSION,
@@ -4370,6 +4370,52 @@ class PygameVisualEngine:
 									dst_p["disk_label_msg"] = getattr(dh, "disk_label_msg", "")
 								global_tui_state["command_buffer"] = msg
 								continue
+							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Import " in items[i_idx] and "Partition" in items[i_idx]:
+								src_side = "left" if m_idx == 0 else "right"
+								pt_side = "right" if src_side == "left" else "left"
+								global_tui_state["menu_mode"] = "PANELS"
+								_, _, imp_ok, imp_lbl = DiskCopyEngine.get_partition_xfer_menu_state(global_tui_state, src_side)
+								if not imp_ok:
+									global_tui_state["command_buffer"] = f"ALERT: {imp_lbl.strip()}"
+									continue
+								s_p = global_tui_state[src_side]
+								s_it = s_p["file_list"][s_p["highlight_index"]]
+								def_nm = os.path.splitext(s_it.get("name", "IMPORT"))[0].upper()[:16]
+								p_buf = list(def_nm)
+								px_i, py_i, pw_i, ph_i = char_w * 11, char_h * 9, char_w * 58, char_h * 10
+								chosen_nm = None
+								while True:
+									pygame.draw.rect(screen, (0, 0, 170), (px_i, py_i, pw_i, ph_i))
+									pygame.draw.rect(screen, (255, 255, 255), (px_i, py_i, pw_i, ph_i), 2)
+									screen.blit(font_obj.render(" IMPORT DISK IMAGE AS NEW PARTITION", True, (255, 255, 85)), (px_i + char_w * 2, py_i + char_h))
+									screen.blit(font_obj.render(f" Source : {s_it.get('name', '')[:38]}", True, (255, 255, 255)), (px_i + char_w * 2, py_i + char_h * 3))
+									pygame.draw.rect(screen, (255, 255, 255), (px_i + char_w * 2, py_i + char_h * 5, pw_i - char_w * 4, char_h))
+									screen.blit(font_obj.render(f" Partition Name: [ {''.join(p_buf):<16} ] ", True, (0, 0, 0)), (px_i + char_w * 2, py_i + char_h * 5))
+									screen.blit(font_obj.render(" [ENTER] Import | [ESC] Cancel ", True, (170, 255, 255)), (px_i + char_w * 13, py_i + char_h * 8))
+									pygame.display.flip()
+									aborted_i = False
+									for ev_i in pygame.event.get():
+										if ev_i.type == pygame.KEYDOWN:
+											if ev_i.key == pygame.K_ESCAPE:
+												aborted_i = True
+											elif ev_i.key == pygame.K_BACKSPACE and p_buf:
+												p_buf.pop()
+											elif ev_i.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+												chosen_nm = "".join(p_buf).strip()
+											elif ev_i.unicode and ev_i.unicode.isprintable() and len(p_buf) < 16 and ev_i.unicode not in '\\/:*?"<>|':
+												p_buf.append(ev_i.unicode.upper())
+									if aborted_i or chosen_nm is not None:
+										pygame.event.clear()
+										break
+								if not chosen_nm:
+									global_tui_state["command_buffer"] = "Partition import cancelled."
+									continue
+								_, msg = DiskCopyEngine.import_image_to_partition(
+									global_tui_state, pt_side, new_part_name=chosen_nm,
+									progress_cb=lambda m: pg_show_copy_progress(1, 1, m)
+								)
+								global_tui_state["command_buffer"] = msg
+								continue
 
 							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and any(k in items[i_idx] for k in ("Create New Partition", "Delete Partition", "Partition Cleanup")):
 								sel_txt = items[i_idx]
@@ -4396,6 +4442,42 @@ class PygameVisualEngine:
 										FileCopyEngine._refresh_panel_view(t_panel)
 										global_tui_state["command_buffer"] = msg
 									continue
+								elif "Export partition to Disk image" in sel_txt:
+									global_tui_state["menu_mode"] = "PANELS"
+									fl_e = t_panel.get("file_list", [])
+									hi_e = t_panel.get("highlight_index", 0)
+									exp_fmt = None
+									if fl_e and hi_e < len(fl_e) and fl_e[hi_e].get("type_display") == "41":
+										px_e, py_e, pw_e, ph_e = char_w * 14, char_h * 10, char_w * 52, char_h * 7
+										pygame.draw.rect(screen, (0, 0, 170), (px_e, py_e, pw_e, ph_e))
+										pygame.draw.rect(screen, (255, 255, 255), (px_e, py_e, pw_e, ph_e), 2)
+										screen.blit(font_obj.render(" EXPORT 1541 PARTITION FORMAT", True, (255, 255, 85)), (px_e + char_w * 2, py_e + char_h))
+										screen.blit(font_obj.render(" [D] Standard .D64	 |	[G] GCR .G64  |	 [ESC] ", True, (255, 255, 255)), (px_e + char_w * 2, py_e + char_h * 3))
+										pygame.display.flip()
+										while True:
+											for ev_e in pygame.event.get():
+												if ev_e.type == pygame.KEYDOWN:
+													if ev_e.key == pygame.K_ESCAPE:
+														exp_fmt = "CANCEL"
+													elif ev_e.key == pygame.K_d:
+														exp_fmt = "D64"
+													elif ev_e.key == pygame.K_g:
+														exp_fmt = "G64"
+											if exp_fmt is not None:
+												break
+									if exp_fmt == "CANCEL":
+										global_tui_state["command_buffer"] = "Partition export cancelled."
+										continue
+									def _pg_overwrite(fn):
+										return "REPLACE" if pg_confirm_delete(f"Overwrite existing '{fn}' in destination panel?") else "SKIP"
+									_, msg = DiskCopyEngine.export_partition_to_image(
+										global_tui_state, target_side, export_ext=exp_fmt,
+										confirm_overwrite_fn=_pg_overwrite,
+										progress_cb=lambda m: pg_show_copy_progress(1, 1, m)
+									)
+									global_tui_state["command_buffer"] = msg
+									continue
+
 								elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Rescan Directory" in items[i_idx]:
 									target_side = "left" if m_idx == 0 else "right"
 									t_p = global_tui_state[target_side]
@@ -4918,6 +5000,11 @@ class TUIDropDownMenu:
 				menu_items.append(" Create Image ")
 			if CMDPartitionManager.is_cmd_pt_view(true_panel):
 				menu_items.extend([" Create New Partition ", " Delete Partition ", " Partition Cleanup "])
+			show_exp, show_imp, _, imp_lbl = DiskCopyEngine.get_partition_xfer_menu_state(global_tui_state, "left" if menu_idx == 0 else "right")
+			if show_exp:
+				menu_items.append(" Export partition to Disk image ")
+			if show_imp:
+				menu_items.append(imp_lbl)
 			if SubdirCreatorEngine.get_panel_mkdir_mode(true_panel) is not None:
 				menu_items.append(" Make Subdir ")
 			dc_show, _, dc_lbl, _ = DiskCopyEngine.get_disk_copy_menu_state(global_tui_state, "left" if menu_idx == 0 else "right")
@@ -5422,11 +5509,11 @@ class TUIRenderer:
 			if header_string:
 				# Pad out the label tightly to align 'Blks' perfectly over the size column
 				# Subtracting the extra border padding guarantees crisp column alignment [1.1].
-				target_padding_width = (width - 12)
-				header_string = f"{header_string:<{target_padding_width}}Blks"
-			
-			# SINGLE PRINT PASS: Bypasses overlapping string collisions permanently!
-			stdscr.addstr(4, start_col + 2, header_string)
+				import re
+				clean_hdr = re.sub(r'\x1b\[[0-9;]*m', '', str(header_string))
+				max_lbl_w = max(1, width - 8)
+				stdscr.addstr(4, start_col + 2, clean_hdr[:max_lbl_w])
+				stdscr.addstr(4, start_col + width - 6, "Blks")
 			# =========================================================================
 			stdscr.attroff(curses.color_pair(5) if is_active else curses.color_pair(1))
 			stdscr.attron(theme)
@@ -11887,6 +11974,50 @@ def main_orchestration_loop(stdscr):
 						app_state["menu_mode"] = "PANELS"
 						tui_rename_disk_wizard(stdscr, app_state, target_side)
 						continue
+					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Import " in items[i_idx] and "Partition" in items[i_idx]:
+						src_side = "left" if m_idx == 0 else "right"
+						pt_side = "right" if src_side == "left" else "left"
+						app_state["menu_mode"] = "PANELS"
+						_, _, imp_ok, imp_lbl = DiskCopyEngine.get_partition_xfer_menu_state(app_state, src_side)
+						if not imp_ok:
+							app_state["command_buffer"] = f"ALERT: {imp_lbl.strip()}"
+							continue
+						s_p = app_state[src_side]
+						s_it = s_p["file_list"][s_p["highlight_index"]]
+						def_nm = os.path.splitext(s_it.get("name", "IMPORT"))[0].upper()[:16]
+						p_buf = list(def_nm)
+						my_i, mx_i = stdscr.getmaxyx()
+						bx_i, by_i = max(0, (mx_i - 58) // 2), max(0, (my_i - 9) // 2)
+						chosen_nm = None
+						while True:
+							stdscr.attron(curses.color_pair(4))
+							for r_i in range(9):
+								stdscr.addstr(by_i + r_i, bx_i, ("+" + "-" * 56 + "+") if r_i in (0, 8) else ("|" + " " * 56 + "|"))
+							stdscr.addstr(by_i + 1, bx_i + 3, "IMPORT DISK IMAGE AS NEW PARTITION", curses.A_BOLD)
+							stdscr.addstr(by_i + 3, bx_i + 3, f" Source : {s_it.get('name', '')[:38]}")
+							stdscr.addstr(by_i + 5, bx_i + 3, f" Partition Name: [ {''.join(p_buf):<16} ] ", curses.color_pair(3))
+							stdscr.addstr(by_i + 7, bx_i + 12, " [ENTER] Import | [ESC] Cancel ", curses.A_REVERSE)
+							stdscr.attroff(curses.color_pair(4))
+							stdscr.refresh()
+							ki = stdscr.getch()
+							if ki == 27:
+								break
+							elif ki in (8, 127, 263, curses.KEY_BACKSPACE) and p_buf:
+								p_buf.pop()
+							elif 32 <= ki <= 126 and len(p_buf) < 16 and chr(ki) not in '\\/:*?"<>|':
+								p_buf.append(chr(ki).upper())
+							elif ki in (10, 13):
+								chosen_nm = "".join(p_buf).strip()
+								break
+						if not chosen_nm:
+							app_state["command_buffer"] = "Partition import cancelled."
+							continue
+						_, msg = DiskCopyEngine.import_image_to_partition(
+							app_state, pt_side, new_part_name=chosen_nm,
+							progress_cb=lambda m: tui_show_copy_progress(stdscr, 1, 1, m)
+						)
+						app_state["command_buffer"] = msg
+						continue
 
 					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items):
 						sel_txt = items[i_idx]
@@ -11916,6 +12047,42 @@ def main_orchestration_loop(stdscr):
 								_, msg = CMDPartitionManager.cleanup_partitions(t_handler)
 								FileCopyEngine._refresh_panel_view(t_panel)
 								app_state["command_buffer"] = msg
+							continue
+						elif "Export partition to Disk image" in sel_txt:
+							app_state["menu_mode"] = "PANELS"
+							fl_e = t_panel.get("file_list", [])
+							hi_e = t_panel.get("highlight_index", 0)
+							exp_fmt = None
+							if fl_e and hi_e < len(fl_e) and fl_e[hi_e].get("type_display") == "41":
+								my_e, mx_e = stdscr.getmaxyx()
+								bx_e, by_e = max(0, (mx_e - 52) // 2), max(0, (my_e - 7) // 2)
+								stdscr.attron(curses.color_pair(4))
+								for r_e in range(7):
+									stdscr.addstr(by_e + r_e, bx_e, ("+" + "-" * 50 + "+") if r_e in (0, 6) else ("|" + " " * 50 + "|"))
+								stdscr.addstr(by_e + 1, bx_e + 3, "EXPORT 1541 PARTITION FORMAT", curses.A_BOLD)
+								stdscr.addstr(by_e + 3, bx_e + 3, " [D] Standard .D64	|	[G] GCR .G64   |   [ESC] ")
+								stdscr.attroff(curses.color_pair(4))
+								stdscr.refresh()
+								while True:
+									ke = stdscr.getch()
+									if ke == 27:
+										exp_fmt = "CANCEL"
+										break
+									elif ke in (ord('d'), ord('D')):
+										exp_fmt = "D64"
+										break
+									elif ke in (ord('g'), ord('G')):
+										exp_fmt = "G64"
+										break
+							if exp_fmt == "CANCEL":
+								app_state["command_buffer"] = "Partition export cancelled."
+								continue
+							_, msg = DiskCopyEngine.export_partition_to_image(
+								app_state, target_side, export_ext=exp_fmt,
+								confirm_overwrite_fn=lambda fn: tui_prompt_overwrite(stdscr, fn),
+								progress_cb=lambda m: tui_show_copy_progress(stdscr, 1, 1, m)
+							)
+							app_state["command_buffer"] = msg
 							continue
 
 					# =========================================================================
@@ -14714,7 +14881,8 @@ class DiskCopyEngine:
 		src_fmt = getattr(src_h, "format_type", "") if src_h else ""
 		dst_fmt = getattr(dst_h, "format_type", "") if dst_h else ""
 
-		if src_fmt not in ("D64", "G64") or dst_fmt not in ("D64", "G64"):
+		valid_pair = (src_fmt in ("D64", "G64") and dst_fmt in ("D64", "G64")) or (src_fmt == dst_fmt and src_fmt in ("D71", "D81", "DNP"))
+		if not valid_pair:
 			return False, False, "", False
 
 		src_label = "Left Panel" if src_side == "left" else "Right Panel"
@@ -14928,8 +15096,9 @@ class DiskCopyEngine:
 
 		src_fmt = getattr(src_h, "format_type", "")
 		dst_fmt = getattr(dst_h, "format_type", "")
-		if src_fmt not in ("D64", "G64") or dst_fmt not in ("D64", "G64"):
-			return False, "ERROR: Both panels must have a mounted D64 or G64 image."
+		valid_pair = (src_fmt in ("D64", "G64") and dst_fmt in ("D64", "G64")) or (src_fmt == dst_fmt and src_fmt in ("D71", "D81", "DNP"))
+		if not valid_pair:
+			return False, "ERROR: Both panels must have compatible mounted disk images."
 
 		is_cmd_part = bool(getattr(dst_h, "parent_dhd_handler", None))
 
@@ -14943,6 +15112,18 @@ class DiskCopyEngine:
 				if off_p + 4 <= len(raw_g) and int.from_bytes(raw_g[off_p : off_p + 4], "little") > 0:
 					src_tracks = 40
 					break
+
+		if src_fmt in ("D71", "D81", "DNP") and dst_fmt == src_fmt:
+			ok_t, out_b, msg_t = cls.transfer_sector_image(
+				bytes(src_h.payload), src_fmt, dst_fmt,
+				target_bytes_len=(len(dst_h.payload) if src_fmt == "DNP" else None),
+				is_cmd_part=is_cmd_part,
+				progress_cb=progress_cb
+			)
+			if not ok_t:
+				return False, msg_t
+			cls._commit_and_reload_target(dst_h, dst_panel, out_b)
+			return True, f"SUCCESS: {msg_t} to {dst_side.upper()} panel."
 
 		# CASE 1: G64 -> G64 (Direct raw GCR bitstream clone)
 		if src_fmt == "G64" and dst_fmt == "G64":
@@ -15012,6 +15193,321 @@ class DiskCopyEngine:
 		elif error_count > 0:
 			note = f" ({error_count} sector error(s) logged in D64)"
 		return True, f"SUCCESS: Copied G64 -> D64 ({target_tracks} tracks){note}."
+
+	@classmethod
+	def transfer_sector_image(cls, src_bytes, src_ext, dst_ext, target_bytes_len=None, is_cmd_part=False, progress_cb=None):
+		"""Generic sector-to-sector image converter/copier across D64, G64, D71, D81, and DNP."""
+		s_fmt = str(src_ext or "").upper().lstrip(".")
+		d_fmt = str(dst_ext or "").upper().lstrip(".")
+
+		if s_fmt in ("D64", "G64") and d_fmt in ("D64", "G64"):
+			class _MemH:
+				def __init__(self, fmt, raw_b):
+					self.format_type = fmt
+					self.payload = bytearray(raw_b)
+					self._inner = VFSDriverRegistry.instantiate_handler(f"MEM.{fmt}", bytes(raw_b))
+				def read_virtual_sector(self, t, s):
+					return self._inner.read_virtual_sector(t, s) if self._inner else b"\x00" * 256
+
+			tmp_src = _MemH(s_fmt, src_bytes)
+			src_tracks = 35
+			if s_fmt == "D64" and len(src_bytes) >= 196608:
+				src_tracks = 40
+			elif s_fmt == "G64":
+				for t_chk in range(36, 41):
+					off_p = 0x0C + ((t_chk - 1) * 2 * 4)
+					if off_p + 4 <= len(src_bytes) and int.from_bytes(src_bytes[off_p : off_p + 4], "little") > 0:
+						src_tracks = 40
+						break
+
+			if s_fmt == "G64" and d_fmt == "G64":
+				if progress_cb:
+					progress_cb("Cloning G64 bitstream image...")
+				return True, bytes(src_bytes), f"Cloned G64 ({src_tracks} tracks)"
+			elif s_fmt == "D64" and d_fmt == "D64":
+				if progress_cb:
+					progress_cb("Copying D64 sector image...")
+				tgt_trks = 35 if is_cmd_part else src_tracks
+				base_b = 196608 if tgt_trks == 40 else 174848
+				out_b = bytearray(bytes(src_bytes[:base_b]).ljust(base_b, b"\x00"))
+				err_len = len(src_bytes) - (196608 if src_tracks == 40 else 174848)
+				if not is_cmd_part and err_len in (683, 768):
+					err_sl = src_bytes[-err_len:]
+					if any(b != 0x01 for b in err_sl):
+						out_b.extend(err_sl[: (768 if tgt_trks == 40 else 683)])
+				return True, bytes(out_b), f"Copied D64 ({tgt_trks} tracks)"
+			elif s_fmt == "D64" and d_fmt == "G64":
+				s_map = {}
+				for trk in range(1, src_tracks + 1):
+					if progress_cb:
+						progress_cb(f"Encoding Track {trk}/{src_tracks} to G64...")
+					sc = ImageGeometryRegistry.get_sectors_in_track("D64", trk)
+					for sec in range(sc):
+						off = ImageCreatorEngine._d64_sector_offset(trk, sec)
+						s_map[(trk, sec)] = bytes(src_bytes[off : off + 256])
+				g64_out = ZipCodeEngine.build_g64_from_sector_map(s_map, max_tracks=src_tracks)
+				return True, bytes(g64_out), f"Converted D64 ({src_tracks} tracks) -> G64"
+			else:
+				tgt_trks = 35 if is_cmd_part else src_tracks
+				base_b = 196608 if tgt_trks == 40 else 174848
+				out_b = bytearray(base_b)
+				err_tbl = bytearray()
+				err_cnt = 0
+				for trk in range(1, tgt_trks + 1):
+					if progress_cb:
+						progress_cb(f"Decoding G64 Track {trk}/{tgt_trks} -> D64...")
+					sc = ImageGeometryRegistry.get_sectors_in_track("D64", trk)
+					for sec in range(sc):
+						sec256, ec = cls._extract_g64_sector_with_error(tmp_src, trk, sec)
+						off = ImageCreatorEngine._d64_sector_offset(trk, sec)
+						out_b[off : off + 256] = sec256
+						err_tbl.append(ec)
+						if ec != 0x01:
+							err_cnt += 1
+				if err_cnt > 0 and not is_cmd_part:
+					out_b.extend(err_tbl)
+				note = " (Tracks 36-40 skipped: 35-trk partition)" if (is_cmd_part and src_tracks > 35) else (f" ({err_cnt} sector errors logged)" if err_cnt > 0 else "")
+				return True, bytes(out_b), f"Converted G64 -> D64 ({tgt_trks} tracks){note}"
+
+		if s_fmt == "D71" and d_fmt == "D71":
+			if progress_cb:
+				progress_cb("Copying 70-track D71 sector image...")
+			out_b = bytearray(bytes(src_bytes[:349696]).ljust(349696, b"\x00"))
+			if not is_cmd_part and len(src_bytes) >= 349696 + 1366:
+				err_sl = src_bytes[349696 : 349696 + 1366]
+				if any(b != 0x01 for b in err_sl):
+					out_b.extend(err_sl)
+			return True, bytes(out_b), "Copied D71 (70 tracks)"
+
+		if s_fmt == "D81" and d_fmt == "D81":
+			if progress_cb:
+				progress_cb("Copying 80-track D81 sector image...")
+			out_b = bytearray(bytes(src_bytes[:819200]).ljust(819200, b"\x00"))
+			if not is_cmd_part and len(src_bytes) >= 819200 + 3200:
+				err_sl = src_bytes[819200 : 819200 + 3200]
+				if any(b != 0x01 for b in err_sl):
+					out_b.extend(err_sl)
+			return True, bytes(out_b), "Copied D81 (80 tracks)"
+
+		if s_fmt == "DNP" and d_fmt == "DNP":
+			if progress_cb:
+				progress_cb("Copying CMD Native (DNP) sector image...")
+			if target_bytes_len is not None:
+				if len(src_bytes) > target_bytes_len:
+					return False, b"", f"ERROR: Source DNP ({len(src_bytes)//512} blks) exceeds target partition ({target_bytes_len//512} blks)."
+				out_b = bytearray(target_bytes_len)
+				out_b[:len(src_bytes)] = src_bytes
+				tgt_trks = max(2, min(255, target_bytes_len // 65536))
+				if len(out_b) >= 512 + 9:
+					old_max_t = max(2, min(255, len(src_bytes) // 65536))
+					out_b[256 + 8] = tgt_trks
+					for extra_t in range(old_max_t + 1, tgt_trks + 1):
+						bam_off = 256 + 32 + ((extra_t - 1) * 32)
+						if bam_off + 32 <= 256 + (32 * 256):
+							out_b[bam_off : bam_off + 32] = b"\xFF" * 32
+				return True, bytes(out_b), f"Imported DNP into {tgt_trks}-track NAT partition"
+			return True, bytes(src_bytes), f"Copied DNP ({max(2, len(src_bytes)//65536)} tracks)"
+
+		return False, b"", f"ERROR: Incompatible formats ({s_fmt} -> {d_fmt})."
+
+	@classmethod
+	def export_partition_to_image(cls, app_state, pt_side, export_ext=None, confirm_overwrite_fn=None, progress_cb=None):
+		"""Exports the highlighted CMD partition to the opposite panel as a standalone disk image."""
+		dst_side = "right" if pt_side == "left" else "left"
+		p_panel = app_state[pt_side]
+		d_panel = app_state[dst_side]
+		h = p_panel.get("vfs_handler")
+		if not h or getattr(h, "format_type", "") not in ("D2M", "D4M", "DHD"):
+			return False, "ERROR: Active panel is not a CMD partition table."
+
+		fl = p_panel.get("file_list", [])
+		hi = p_panel.get("highlight_index", 0)
+		if not fl or hi >= len(fl):
+			return False, "ALERT: Highlight a valid partition to export."
+		sel = fl[hi]
+		part_id = int(sel.get("sector", -1))
+		p_info = getattr(h, "partitions_registry", {}).get(part_id)
+		if not p_info:
+			return False, "ERROR: Invalid partition table entry."
+
+		t_str = p_info.get("type_string", "")
+		nat_ext = {"41": "D64", "71": "D71", "81": "D81", "C81": "D81", "NAT": "DNP"}.get(t_str)
+		if not nat_ext:
+			return False, f"ALERT: Cannot export '{t_str}' system/foreign partition."
+
+		tgt_ext = (export_ext or nat_ext).upper().lstrip(".")
+		b_start = int(p_info["byte_start"])
+		b_len = {"41": 174848, "71": 349696, "81": 819200, "C81": 819200}.get(t_str, int(p_info["byte_length"]))
+		raw_part = bytes(h.payload[b_start : b_start + b_len]).ljust(b_len, b"\x00")
+
+		ok, out_bytes, info_msg = cls.transfer_sector_image(raw_part, nat_ext, tgt_ext, progress_cb=progress_cb)
+		if not ok:
+			return False, info_msg
+
+		base_clean = "".join(c if (c.isalnum() or c in ("-", "_", " ")) else "_" for c in p_info.get("name", "PART")).strip() or "PART"
+		out_fname = f"{base_clean}.{tgt_ext.lower()}"
+
+		if d_panel.get("is_in_container") and d_panel.get("vfs_handler"):
+			dh = d_panel["vfs_handler"]
+			if getattr(dh, "read_only", False) or d_panel.get("read_only_container", False):
+				return False, "ERROR: Destination container is read-only."
+			cbm_nm, _ = FileCopyEngine.sanitize_for_cbm_vfs(out_fname, False, "PRG")
+			if any(it.get("name", "").upper() == cbm_nm.upper() for it in d_panel.get("file_list", [])):
+				if confirm_overwrite_fn and confirm_overwrite_fn(cbm_nm) != "REPLACE":
+					return False, "Partition export skipped."
+				for it in d_panel.get("file_list", []):
+					if it.get("name", "").upper() == cbm_nm.upper() and hasattr(dh, "delete_virtual_file_by_meta"):
+						dh.delete_virtual_file_by_meta(it.get("vfs_meta"))
+						break
+			w_ok, w_msg = dh.write_file(cbm_nm, out_bytes, "PRG")
+			FileCopyEngine._refresh_panel_view(d_panel)
+			return w_ok, f"SUCCESS: Exported '{p_info['name']}' -> '{cbm_nm}' ({info_msg})." if w_ok else w_msg
+
+		out_path = os.path.join(d_panel.get("current_path", os.getcwd()), out_fname)
+		if os.path.exists(out_path) and confirm_overwrite_fn:
+			if confirm_overwrite_fn(out_fname) != "REPLACE":
+				return False, "Partition export skipped."
+		try:
+			with open(out_path, "wb") as f_out:
+				f_out.write(out_bytes)
+			FileCopyEngine._refresh_panel_view(d_panel)
+			return True, f"SUCCESS: Exported '{p_info['name']}' -> '{out_fname}' ({info_msg})."
+		except Exception as err:
+			return False, f"EXPORT ERROR: {err}"
+
+	@staticmethod
+	def get_partition_xfer_menu_state(app_state, side_key):
+		"""Returns (show_export:bool, show_import:bool, imp_ok:bool, imp_label:str)."""
+		if not app_state:
+			return False, False, False, ""
+		this_side = "left" if side_key == "left" else "right"
+		other_side = "right" if side_key == "left" else "left"
+		this_p = app_state.get(this_side, {})
+		other_p = app_state.get(other_side, {})
+
+		# 1. Export Partition: available on THIS panel when a valid user partition is highlighted
+		show_export = False
+		this_h = this_p.get("vfs_handler")
+		if this_p.get("is_in_container") and this_h and getattr(this_h, "format_type", "") in ("D2M", "D4M", "DHD"):
+			fl = this_p.get("file_list", [])
+			hi = this_p.get("highlight_index", 0)
+			if fl and hi < len(fl):
+				sel = fl[hi]
+				if sel.get("name") != ".." and sel.get("type_display", "") in ("41", "71", "81", "C81", "NAT"):
+					show_export = True
+
+		# 2. Import Disk Image as New Partition: available on THIS panel when OTHER panel is a D2M/D4M/DHD partition table
+		show_import = False
+		imp_ok = False
+		imp_label = ""
+		other_h = other_p.get("vfs_handler")
+		if other_p.get("is_in_container") and other_h and getattr(other_h, "format_type", "") in ("D2M", "D4M", "DHD"):
+			show_import = True
+			pt_ro = bool(other_p.get("read_only_container", False) or getattr(other_h, "read_only", False))
+			s_fl = this_p.get("file_list", [])
+			s_hi = this_p.get("highlight_index", 0)
+			s_sel = s_fl[s_hi] if (s_fl and s_hi < len(s_fl)) else None
+			if pt_ro:
+				imp_label = " Import Disk image unavail - Read only "
+			elif not s_sel or s_sel.get("is_directory") or s_sel.get("name") == "..":
+				imp_label = " Import Disk image unavail - Select image "
+			else:
+				s_name = s_sel.get("name", "")
+				s_ext = os.path.splitext(s_name)[1].upper().lstrip(".")
+				if s_ext in ("D64", "G64", "D71", "D81", "DNP"):
+					imp_ok = True
+					imp_label = f" Import '{s_name[:14]}' as Partition "
+				else:
+					imp_label = " Import Disk image unavail - Need D64/G64/D71/D81/DNP "
+
+		return show_export, show_import, imp_ok, imp_label
+
+	@classmethod
+	def import_image_to_partition(cls, app_state, pt_side, new_part_name=None, progress_cb=None):
+		"""Creates a new matching CMD partition on pt_side and imports the opposite panel's disk image into it."""
+		src_side = "right" if pt_side == "left" else "left"
+		p_panel = app_state[pt_side]
+		s_panel = app_state[src_side]
+		h = p_panel.get("vfs_handler")
+		if not h or getattr(h, "format_type", "") not in ("D2M", "D4M", "DHD"):
+			return False, "ERROR: Target panel is not a CMD partition table."
+		if getattr(h, "read_only", False) or p_panel.get("read_only_container", False):
+			return False, "ERROR: Partition container is read-only."
+
+		s_fl = s_panel.get("file_list", [])
+		s_hi = s_panel.get("highlight_index", 0)
+		if not s_fl or s_hi >= len(s_fl):
+			return False, "ALERT: Highlight a source disk image on the opposite panel."
+		s_item = s_fl[s_hi]
+		s_name = s_item.get("name", "")
+		s_ext = os.path.splitext(s_name)[1].upper().lstrip(".")
+		if s_ext not in ("D64", "G64", "D71", "D81", "DNP"):
+			return False, "ERROR: Source must be .D64, .G64, .D71, .D81, or .DNP."
+
+		try:
+			if s_panel.get("is_in_container") and s_panel.get("vfs_handler") and "vfs_meta" in s_item:
+				src_bytes = s_panel["vfs_handler"].extract_file_bytes(s_item["vfs_meta"])
+			else:
+				with open(os.path.join(s_panel.get("current_path", ""), s_name), "rb") as f_in:
+					src_bytes = f_in.read()
+		except Exception as err:
+			return False, f"READ ERROR: {err}"
+
+		type_short = {"D64": "41", "G64": "41", "D71": "71", "D81": "81", "DNP": "NAT"}[s_ext]
+		dst_ext = "D64" if s_ext in ("D64", "G64") else s_ext
+		if type_short == "41":
+			req_cbm = 684
+		elif type_short == "71":
+			req_cbm = 1368
+		elif type_short == "81":
+			req_cbm = 3200
+		else:
+			trks = max(2, min(255, (len(src_bytes) + 65535) // 65536))
+			req_cbm = trks * 256
+
+		tot_free, max_gap = CMDPartitionManager.get_free_space_summary(h)
+		if req_cbm > max_gap:
+			return False, f"ERROR: Needs {req_cbm} contiguous CBM blocks (max gap is {max_gap})."
+
+		clean_p_name = str(new_part_name or os.path.splitext(s_name)[0]).strip().upper()[:16]
+		if not clean_p_name:
+			return False, "ERROR: Partition name cannot be empty."
+
+		ok, conv_bytes, info_msg = cls.transfer_sector_image(
+			src_bytes, s_ext, dst_ext,
+			target_bytes_len=(req_cbm * 256 if type_short == "NAT" else None),
+			is_cmd_part=True,
+			progress_cb=progress_cb
+		)
+		if not ok:
+			return False, info_msg
+
+		c_ok, c_msg = CMDPartitionManager.create_partition(h, type_short, clean_p_name, req_cbm)
+		if not c_ok:
+			return False, c_msg
+
+		# Locate the newly created partition by name and write converted sector bytes into its LBA span
+		target_p = None
+		for p_node in getattr(h, "partitions_registry", {}).values():
+			if p_node.get("name") == clean_p_name and p_node.get("type_string") == type_short:
+				target_p = p_node
+		if not target_p:
+			return False, "ERROR: Created partition could not be located."
+
+		b_start = int(target_p["byte_start"])
+		b_len = int(target_p["byte_length"])
+		if isinstance(h.payload, bytes):
+			h.payload = bytearray(h.payload)
+		if b_start + b_len > len(h.payload):
+			h.payload.extend(b"\x00" * (b_start + b_len - len(h.payload)))
+		h.payload[b_start : b_start + b_len] = conv_bytes[:b_len].ljust(b_len, b"\x00")
+		h.is_dirty = True
+		if hasattr(h, "flush_dhd_to_disk"):
+			h.flush_dhd_to_disk()
+		if hasattr(h, "mount"):
+			h.mount()
+		FileCopyEngine._refresh_panel_view(p_panel)
+		return True, f"SUCCESS: Imported '{s_name}' as {type_short} partition '{clean_p_name}' ({info_msg})."
 
 # ----------------------------------------------------------------------------
 # MODULE: src/07_app_runtime/09_disk_validator_engine.py

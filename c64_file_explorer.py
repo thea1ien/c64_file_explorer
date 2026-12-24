@@ -1968,7 +1968,7 @@ class BAMManager:
 
 class ConfigurationManager:
 	"""Handles robust JSON configuration file operations with version matrix matching."""
-	VERSION = "2.0.9" # Added partition import/export support, plus disk image to disk image copying
+	VERSION = "2.1.0" # Added support to mount .arc, .sda and .sfx archives
 	FILE_NAME = "c64_file_explorer_config.json"
 	DEFAULT_CONFIG = {
 		"version": VERSION,

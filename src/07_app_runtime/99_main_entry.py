@@ -22,6 +22,21 @@ VFSDriverRegistry.register_format(".d4m", D4MFileSystemPlugin)
 VFSDriverRegistry.register_format(".lnx", LNXFileSystemPlugin)
 
 
+VFSDriverRegistry.register_format(".arc", ARCFileSystemPlugin)
+
+
+VFSDriverRegistry.register_format(".sda", ARCFileSystemPlugin)
+
+
+VFSDriverRegistry.register_format(".sfx", ARCFileSystemPlugin)
+
+
+VFSDriverRegistry.register_format(".lha", ARCFileSystemPlugin)
+
+
+VFSDriverRegistry.register_format(".lzh", ARCFileSystemPlugin)
+
+
 VFSDriverRegistry.register_format(".d81", D81FileSystemPlugin)
 
 

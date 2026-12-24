@@ -1,4 +1,4 @@
-C64_File_Explorer - A Python program to perform various functions on C64 disk images and files! (v2.0.9)
+C64_File_Explorer - A Python program to perform various functions on C64 disk images and files! (v2.1.0)
 
 Users may now download and run a standalone executable instead of installing Python.
 Check out the releases page on the right side of the main repo page for executables for Windows x64, Linux x64, macOS Intel and macOS Silicon
@@ -88,7 +88,7 @@ Currently working functions:
 	
 	A HEX display viewer - Allows you to examine a file at the binary level as both hex and text display. 
 	
-	Currently it also supports .LNX (lynx) archive files, as well as standard zip-code (4pack) and 6-pack archives.
+	Currently it also supports .LNX (lynx) archive files, ARC, SDA and SFX as well as standard zip-code (4pack) and 6-pack archives.
 	
 	A 1541 (D64 and G64) disk image to 1541 disk image copier (mostly used to copy a whole disk image from a zipcode
 	archive to a created .d64 or .g64 disk image.
@@ -97,7 +97,7 @@ Currently working functions:
 	text/curses standard display. It's primary purpose is to have this be able to handle displaying PETSCII text files 
 	without needing to install the C64 Mono Pro.ttf font
 	
-	Add it so Home and End keys to quickly move to the top or bottom of lists
+	Users can use Home and End keys to quickly move to the top or bottom of lists. File selection also is available via Space Bar, CTRL, and SHIFT keys (currently for multiple file copying)
 	
 	 Import/Export CMD partitions (1541,1571, 1581, and Native) to/from .d64/.g64, .d71, .d81 and .dnp images
 	(NOTE: CMD 1541 partitions only support tracks 1-35 with standard sector data. Some .d64/.g64 can contain extended track 36-40 data
@@ -106,7 +106,8 @@ Currently working functions:
  This is still a work in progress. Some other features I have planned to include: 
  A BASIC program display option plus import/export between a tokenized BASIC program to a print/viewable format
  An ML disassembler viewer
- Support for other archive formats including ARC, LBR, WRA, SDA and SFX.
+ Support for other archive formats including LBR, and WRA.
+ Integration with Vice emulator (run a PRG file, mount a disk image, or mount + autorun)
  There might be more to come as I progress further along!
 
  Screenshots:

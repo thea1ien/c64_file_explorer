@@ -37,6 +37,12 @@ VFSDriverRegistry.register_format(".lha", ARCFileSystemPlugin)
 VFSDriverRegistry.register_format(".lzh", ARCFileSystemPlugin)
 
 
+VFSDriverRegistry.register_format(".wra", WRAFileSystemPlugin)
+
+
+VFSDriverRegistry.register_format(".wr3", WRAFileSystemPlugin)
+
+
 VFSDriverRegistry.register_format(".d81", D81FileSystemPlugin)
 
 

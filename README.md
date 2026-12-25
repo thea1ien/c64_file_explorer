@@ -1,4 +1,4 @@
-C64_File_Explorer - A Python program to perform various functions on C64 disk images and files! (v2.1.0)
+C64_File_Explorer - A Python program to perform various functions on C64 disk images and files! (v2.1.1)
 
 Users may now download and run a standalone executable instead of installing Python.
 Check out the releases page on the right side of the main repo page for executables for Windows x64, Linux x64, macOS Intel and macOS Silicon
@@ -88,7 +88,8 @@ Currently working functions:
 	
 	A HEX display viewer - Allows you to examine a file at the binary level as both hex and text display. 
 	
-	Currently it also supports .LNX (lynx) archive files, ARC, SDA and SFX as well as standard zip-code (4pack) and 6-pack archives.
+	Currently it also supports .LNX (lynx) archive files, ARC, ,WRA and WR3, SDA and SFX as well as standard zip-code (4pack) 
+	and 6-pack archives.
 	
 	A 1541 (D64 and G64) disk image to 1541 disk image copier (mostly used to copy a whole disk image from a zipcode
 	archive to a created .d64 or .g64 disk image.
@@ -106,7 +107,7 @@ Currently working functions:
  This is still a work in progress. Some other features I have planned to include: 
  A BASIC program display option plus import/export between a tokenized BASIC program to a print/viewable format
  An ML disassembler viewer
- Support for other archive formats including LBR, and WRA.
+ Support for other archive formats including LBR, and pkzip zip files.
  Integration with Vice emulator (run a PRG file, mount a disk image, or mount + autorun)
  There might be more to come as I progress further along!
 

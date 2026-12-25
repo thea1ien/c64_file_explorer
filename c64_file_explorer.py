@@ -1968,7 +1968,7 @@ class BAMManager:
 
 class ConfigurationManager:
 	"""Handles robust JSON configuration file operations with version matrix matching."""
-	VERSION = "2.1.0" # Added support to mount .arc, .sda and .sfx archives
+	VERSION = "2.1.1" # Added support to mount .wra and .wr3 wraptor archives
 	FILE_NAME = "c64_file_explorer_config.json"
 	DEFAULT_CONFIG = {
 		"version": VERSION,

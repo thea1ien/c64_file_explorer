@@ -1,6 +1,6 @@
 class ConfigurationManager:
 	"""Handles robust JSON configuration file operations with version matrix matching."""
-	VERSION = "2.3.1" # Fixed G64 sectors that were wrongly read as empty, safer writing to G64 images, and warnings about unreadable sectors
+	VERSION = "2.3.2" # Fixed importing a .g64 image into a CMD 1541 partition, which failed in 2.3.1
 	FILE_NAME = "c64_file_explorer_config.json"
 	DEFAULT_CONFIG = {
 		"version": VERSION,

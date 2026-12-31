@@ -2717,7 +2717,7 @@ class BasicProgram:
 
 class ConfigurationManager:
 	"""Handles robust JSON configuration file operations with version matrix matching."""
-	VERSION = "2.3.1" # Fixed G64 sectors that were wrongly read as empty, safer writing to G64 images, and warnings about unreadable sectors
+	VERSION = "2.3.2" # Fixed importing a .g64 image into a CMD 1541 partition, which failed in 2.3.1
 	FILE_NAME = "c64_file_explorer_config.json"
 	DEFAULT_CONFIG = {
 		"version": VERSION,
@@ -22127,15 +22127,6 @@ class DiskCopyEngine:
 		d_fmt = str(dst_ext or "").upper().lstrip(".")
 
 		if s_fmt in ("D64", "G64") and d_fmt in ("D64", "G64"):
-			class _MemH:
-				def __init__(self, fmt, raw_b):
-					self.format_type = fmt
-					self.payload = bytearray(raw_b)
-					self._inner = VFSDriverRegistry.instantiate_handler(f"MEM.{fmt}", bytes(raw_b))
-				def read_virtual_sector(self, t, s):
-					return self._inner.read_virtual_sector(t, s) if self._inner else b"\x00" * 256
-
-			tmp_src = _MemH(s_fmt, src_bytes)
 			src_tracks = 35
 			if s_fmt == "D64" and len(src_bytes) >= 196608:
 				src_tracks = 40
@@ -22174,6 +22165,7 @@ class DiskCopyEngine:
 				g64_out = ZipCodeEngine.build_g64_from_sector_map(s_map, max_tracks=src_tracks)
 				return True, bytes(g64_out), f"Converted D64 ({src_tracks} tracks) -> G64"
 			else:
+				tmp_src = G64FileSystemPlugin(bytes(src_bytes), "")
 				tgt_trks = 35 if is_cmd_part else src_tracks
 				base_b = 196608 if tgt_trks == 40 else 174848
 				out_b = bytearray(base_b)

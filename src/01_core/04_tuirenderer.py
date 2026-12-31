@@ -157,7 +157,7 @@ class TUIRenderer:
 		free_msg = f"{sel_prefix} {getattr(handler, 'free_label', '') or f'{free_sectors} BLOCKS FREE'} " if is_vfs else f"{sel_prefix} {state_dict.get('free_space_msg', '0B FREE')}"
 		if len(free_msg) < width - 4:
 			stdscr.addstr(panel_bottom_row, start_col + width - len(free_msg) - 2, free_msg)
-		def_lbl = f" {CMDPartitionManager.get_default_label(handler)} " if is_vfs and handler else ""
+		def_lbl = f" {CMDPartitionManager.get_default_label(handler, width - 6 - len(free_msg))} " if is_vfs and handler else ""
 		if def_lbl.strip() and len(def_lbl) + len(free_msg) <= width - 4:
 			stdscr.addstr(panel_bottom_row, start_col + 2, def_lbl)
 		

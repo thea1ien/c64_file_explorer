@@ -2905,6 +2905,7 @@ class EditorMouse:
 	(text cells or pixels). The clicks are looked up there, so both always agree.
 	"""
 	EDITOR_MODES = ("EDITOR", "BAM_EDITOR")
+	DOUBLE_CLICK = 0.5 # Most seconds between the two clicks
 	_normal_interval = None
 
 	# --- Scroll bars. A bar is (start, length, arrow size, first shown, number shown, total), counting from 0 ---
@@ -2936,6 +2937,29 @@ class EditorMouse:
 			"left": left, "top": top, "cell_w": cell_w, "cell_h": cell_h, "cols": cols, "rows": rows,
 			"bar_x": bar_x, "bar_y": bar_y, "bar_w": bar_w, "bar_h": bar_h, "slack": slack,
 		}
+
+	@staticmethod
+	def bam_options(ctx, lines, cell_w=1, cell_h=1):
+		"""Notes where the options are drawn. Lines holds (x, y, text), with the options separated by bars."""
+		keys = {"Toggle": " ", "Reverse": "r", "Write": "w", "Exit": "\x1b"}
+		ctx["mouse_options"] = options = []
+		for left, top, text in lines:
+			for part in re.finditer(r"[^│|]+", text):
+				label = part.group().strip()
+				key = next((keys[word] for word in keys if word in label), None)
+				if key:
+					start = left + (part.start() + part.group().index(label)) * cell_w
+					options.append((start, start + len(label) * cell_w, top, top + cell_h, key))
+
+	@staticmethod
+	def _is_second_click(ctx, place):
+		"""Tells if the same place was clicked just before. A third click then counts as a first one again."""
+		import time
+		now = time.monotonic()
+		last_place, last_time = ctx.get("mouse_last_click") or (None, 0)
+		second = place is not None and place == last_place and now - last_time <= EditorMouse.DOUBLE_CLICK
+		ctx["mouse_last_click"] = None if second else (place, now)
+		return second
 
 	@staticmethod
 	def bam_bars(ctx):
@@ -2975,7 +2999,14 @@ class EditorMouse:
 
 	@staticmethod
 	def bam_event(ctx, kind, x, y):
-		"""Handles "press", "move", "release", "wheel_up" or "wheel_down" in the BAM editor."""
+		"""Handles "press", "move", "release", "wheel_up" or "wheel_down" in the BAM editor.
+		Returns the key to act on when an option was clicked, or a sector was double-clicked."""
+		if kind == "press":
+			for x1, x2, y1, y2, key in ctx.get("mouse_options", ()):
+				if x1 <= x < x2 and y1 <= y < y2:
+					ctx["mouse_drag"] = None
+					# A double click on an option counts once, or Reverse would undo itself
+					return None if EditorMouse._is_second_click(ctx, key) else key
 		grid = ctx.get("mouse_grid")
 		if not grid:
 			return
@@ -3002,7 +3033,10 @@ class EditorMouse:
 			sector = ctx.get("top_visible_sector", 0) + (y - grid["top"]) // grid["cell_h"]
 			if track <= ctx.get("max_track", 35) and sector < ctx.get("sector_map", {}).get(track, 0):
 				ctx["cursor_track"], ctx["cursor_sector"] = track, sector
+				return " " if EditorMouse._is_second_click(ctx, (track, sector)) else None
+			ctx["mouse_last_click"] = None
 			return
+		ctx["mouse_last_click"] = None
 		if grid["bar_x"] - grid["slack"] <= x < grid["bar_x"] + grid["bar_w"] + grid["slack"] and grid["top"] <= y < bottom:
 			vertical, pos = True, y
 		elif grid["left"] <= x < right and grid["bar_y"] <= y < grid["bar_y"] + grid["bar_h"]:
@@ -4077,13 +4111,14 @@ class PygameVisualEngine:
 			import textwrap
 			lines = textwrap.wrap(str(prompt_text), width=62) or [""]
 			px, py, pw, ph = char_w * 6, char_h * 9, char_w * 68, char_h * (6 + len(lines))
-			title = " WARNING / CONFIRM " if str(prompt_text).lower().startswith("warning") else " CONFIRM DELETE "
+			title = " WARNING / CONFIRM " if str(prompt_text).lower().startswith("warning") else " CONFIRM WRITE " if str(prompt_text).startswith("Write BAM") else " CONFIRM DELETE "
 			pygame.draw.rect(screen, (136, 0, 0), (px, py, pw, ph))
 			pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
 			screen.blit(font_obj.render(title, True, (255, 255, 85)), (px + char_w * 2, py + char_h))
 			for idx_l, l_txt in enumerate(lines):
 				screen.blit(font_obj.render(l_txt[:64], True, (255, 255, 255)), (px + char_w * 2, py + char_h * (3 + idx_l)))
-			screen.blit(font_obj.render(" [Y] Yes      [N / ESC] No ", True, (255, 255, 85)), (px + char_w * 2, py + char_h * (4 + len(lines))))
+			answers = " [Y] Yes      [N / ESC] No "
+			screen.blit(font_obj.render(answers, True, (255, 255, 85)), (px + char_w * 2, py + char_h * (4 + len(lines))))
 			pygame.display.flip()
 			while True:
 				for ev in pygame.event.get():
@@ -4092,9 +4127,11 @@ class PygameVisualEngine:
 					if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
 						mx_c, my_c = ev.pos
 						if py + char_h * (4 + len(lines)) <= my_c < py + char_h * (5 + len(lines)):
-							if mx_c < px + (pw // 2):
+							col_c = (mx_c - px - char_w * 2) // letter_w
+							if answers.index("[Y]") <= col_c < answers.index("Yes") + 3:
 								return True
-							return False
+							if answers.index("[N") <= col_c < len(answers):
+								return False
 					if ev.type == pygame.KEYDOWN:
 						if ev.key == pygame.K_y: return True
 						if ev.key in (pygame.K_n, pygame.K_ESCAPE): return False
@@ -4114,7 +4151,7 @@ class PygameVisualEngine:
 					if ev.type == pygame.QUIT:
 						return "CANCEL"
 					if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1 and py + char_h * 5 <= ev.pos[1] < py + char_h * 6:
-						col = (ev.pos[0] - px) // char_w - 2
+						col = (ev.pos[0] - px - char_w * 2) // letter_w
 						if 0 <= col < len(options):
 							return "REPLACE" if col < options.index("[S]") else "SKIP" if col < options.index("[ESC") else "CANCEL"
 					if ev.type == pygame.KEYDOWN:
@@ -4139,6 +4176,7 @@ class PygameVisualEngine:
 			dnp_tracks = min(255, max(2, free_b // 65536))
 			size_field = TextField("20MB", 8, str.upper, lambda char: char.isdigit() or char in "KMGB")
 			res_field = TextField("384", 5, allowed=str.isdigit)
+			dev_field = TextField("12", 2, allowed=str.isdigit)
 			dhd_dynamic = True
 			err_msg = ""
 			px, py, pw, ph = char_w * 6, char_h * 6, char_w * 68, char_h * 18
@@ -4167,6 +4205,7 @@ class PygameVisualEngine:
 					rows.append((5, f" Sys Start  : [ {res_field.show(5)}] (128-blk step, 384=def) ", res_field))
 					mode_lbl = "Dynamic (Expanding)" if dhd_dynamic else "Full Size (Pre-allocated)"
 					rows.append((6, f" Image Mode : < {mode_lbl} > ", None))
+					rows.append((7, f" Device No. : [ {dev_field.show(2)}] (8-29, used by a real CMD HD) ", dev_field))
 
 				valid_fields = [0] if not can_fit else [r[0] for r in rows]
 				if active_field not in valid_fields:
@@ -4273,12 +4312,16 @@ class PygameVisualEngine:
 									err_msg = sz_err
 									continue
 								res_v = (int(res_field.text or "384") // 128) * 128
+								dev_val = CMDPartitionManager.parse_device_number(dev_field.text)
+								if dev_val is None:
+									err_msg = "ERROR: The device number must be 8 to 29."
+									continue
 								img_bytes = None
 
 							raw_fn += ext_dot
 							if panel.get("is_in_container") and panel.get("vfs_handler"):
 								if img_bytes is None:
-									img_bytes = ImageCreatorEngine.build_cmd_container_bytes("DHD", lbl, blocks_val, res_v)
+									img_bytes = ImageCreatorEngine.build_cmd_container_bytes("DHD", lbl, blocks_val, res_v, device=dev_val)
 								cbm_nm, _ = FileCopyEngine.sanitize_for_cbm_vfs(raw_fn, False, "PRG")
 								ok, msg = panel["vfs_handler"].write_file(cbm_nm, img_bytes, "PRG")
 								global_tui_state["command_buffer"] = msg
@@ -4291,6 +4334,7 @@ class PygameVisualEngine:
 									total_b = ImageCreatorEngine.write_dhd_to_file(
 										out_path, lbl, blocks_val, res_v,
 										dynamic=dhd_dynamic,
+										device=dev_val,
 										progress_cb=lambda msg: pg_show_copy_progress(1, 1, msg)
 									)
 									global_tui_state["command_buffer"] = f"SUCCESS: Created '{raw_fn}' ({total_b} bytes on disk)."
@@ -4390,6 +4434,43 @@ class PygameVisualEngine:
 							sel = max(0, sel - vis)
 						elif ev.key == pygame.K_PAGEDOWN:
 							sel = min(len(ids) - 1, sel + vis)
+				clock.tick(30)
+
+		def pg_choose_device_number(current):
+			"""Asks for the device number a CMD HD starts with. Returns it, or None if cancelled."""
+			form, field, message = FieldForm(), TextField(str(current), 2, allowed=str.isdigit), ""
+			px, py, pw, ph = char_w * 6, char_h * 8, char_w * 68, char_h * 13
+			while True:
+				form.start(px, px + pw)
+				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
+				pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
+				screen.blit(font_obj.render(" SET DEVICE NUMBER", True, (255, 255, 85)), (px + char_w * 2, py + char_h))
+				screen.blit(font_obj.render("-" * 64, True, (170, 255, 238)), (px + char_w * 2, py + char_h * 2))
+				pygame.draw.rect(screen, (255, 255, 255), (px + char_w * 2, py + char_h * 4, pw - char_w * 4, char_h))
+				form.put_pygame(screen, font_obj, 0, px + char_w * 2, py + char_h * 4, f" Device Number : [ {field.show(2)}] (8-29) ", (0, 0, 0), letter_w, char_h, field, True)
+				for row, txt in enumerate(CMDPartitionManager.DEVICE_NOTES):
+					screen.blit(font_obj.render(f" {txt}", True, (255, 255, 255)), (px + char_w * 2, py + char_h * (6 + row)))
+				screen.blit(font_obj.render(f" {message}", True, (255, 119, 119)), (px + char_w * 2, py + char_h * 9))
+				footer = " [ENTER] Save | [ESC] Cancel "
+				screen.blit(font_obj.render(footer, True, (170, 255, 255)), (px + char_w * 2, py + char_h * 11))
+				form.footer(px + char_w * 2, py + char_h * 11, footer)
+				pygame.display.flip()
+				for ev in pygame.event.get():
+					if ev.type == pygame.QUIT:
+						return None
+					ev, _ = form.read_pygame(ev, letter_w, char_h)
+					if ev.type != pygame.KEYDOWN:
+						continue
+					message = ""
+					if ev.key == pygame.K_ESCAPE:
+						return None
+					if ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+						number = CMDPartitionManager.parse_device_number(field.text)
+						if number is not None:
+							return number
+						message = "ERROR: Enter a number from 8 to 29."
+					else:
+						field.pygame_key(ev)
 				clock.tick(30)
 
 		def pg_cmd_partition_wizard(target_side):
@@ -5439,7 +5520,7 @@ class PygameVisualEngine:
 					free_lbl_l = f"{sel_tag_l}{CPMFileSystem.free_text(left_state)}"
 				else:
 					free_lbl_l = f"{sel_tag_l}{left_state.get('free_space_msg', 'SCANNING HOST...')}"
-				def_lbl_l = CMDPartitionManager.get_default_label(left_state.get("vfs_handler")) if left_state.get("is_in_container") else ""
+				def_lbl_l = CMDPartitionManager.get_default_label(left_state.get("vfs_handler"), 34 - len(free_lbl_l)) if left_state.get("is_in_container") else ""
 				if def_lbl_l and len(free_lbl_l) + len(def_lbl_l) + 1 <= 35:
 					free_lbl_l = f"{free_lbl_l}{def_lbl_l:>{35 - len(free_lbl_l)}}"
 				screen.blit(font_obj.render(f" {free_lbl_l:<35}", True, PygameVisualEngine.C64_PALETTE.get(3)), (left_x, 24 * char_h))
@@ -5490,7 +5571,7 @@ class PygameVisualEngine:
 					free_lbl_r = f"{sel_tag_r}{CPMFileSystem.free_text(right_state)}"
 				else:
 					free_lbl_r = f"{sel_tag_r}{right_state.get('free_space_msg', 'SCANNING HOST...')}"
-				def_lbl_r = CMDPartitionManager.get_default_label(right_state.get("vfs_handler")) if right_state.get("is_in_container") else ""
+				def_lbl_r = CMDPartitionManager.get_default_label(right_state.get("vfs_handler"), 34 - len(free_lbl_r)) if right_state.get("is_in_container") else ""
 				if def_lbl_r and len(free_lbl_r) + len(def_lbl_r) + 1 <= 35:
 					free_lbl_r = f"{free_lbl_r}{def_lbl_r:>{35 - len(free_lbl_r)}}"
 				screen.blit(font_obj.render(f" {free_lbl_r:<35}", True, PygameVisualEngine.C64_PALETTE.get(3)), (right_x, 24 * char_h))
@@ -5736,8 +5817,13 @@ class PygameVisualEngine:
 							arrow_pts = [(base, 24.2 * char_h), (base, 24.8 * char_h), (tip, 24.5 * char_h)]
 						pygame.draw.polygon(screen, PygameVisualEngine.C64_PALETTE[1], arrow_pts)
 
-				screen.blit(font_obj.render(" [-] = Free | [*] = Used | ARROWS/MOUSE = Move | SPACE = Toggle", True, PygameVisualEngine.C64_PALETTE[1]), (3 * char_w, 25 * char_h))
-				screen.blit(font_obj.render(" [R] = Reverse BAM | [W] = Write to Disk | [Q/ESC] = Exit", True, PygameVisualEngine.C64_PALETTE[1]), (3 * char_w, 26 * char_h))
+				bam_lines = (
+					(3 * char_w, 25 * char_h, " [-] = Free | [*] = Used | ARROWS/MOUSE = Move | SPACE/DOUBLE-CLICK = Toggle"),
+					(3 * char_w, 26 * char_h, " [R] = Reverse BAM | [W] = Write to Disk | [Q/ESC] = Exit"),
+				)
+				for bx_l, by_l, text_l in bam_lines:
+					screen.blit(font_obj.render(text_l, True, PygameVisualEngine.C64_PALETTE[1]), (bx_l, by_l))
+				EditorMouse.bam_options(b_ctx, bam_lines, letter_w, char_h)
 				screen.blit(font_obj.render(f" STATUS: {b_ctx.get('status_msg', 'Active.')}"[:74], True, PygameVisualEngine.C64_PALETTE[7]), (3 * char_w, 28 * char_h))
 
 			elif global_tui_state.get("menu_mode") == "PYGAME_GCR":
@@ -5918,7 +6004,10 @@ class PygameVisualEngine:
 
 						# 0. The editors have their own mouse areas
 						if cur_mm == "PYGAME_BAM":
-							EditorMouse.bam_event(global_tui_state.get("bam_editor_state", {}), "press", mx_px, my_px)
+							option = EditorMouse.bam_event(global_tui_state.get("bam_editor_state", {}), "press", mx_px, my_px)
+							if option:
+								option_key = {" ": pygame.K_SPACE, "r": pygame.K_r, "w": pygame.K_w, "\x1b": pygame.K_ESCAPE}[option]
+								pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=option_key, unicode=option))
 							continue
 						if cur_mm == "PYGAME_VIEWER":
 							for row_l, col_l, text_l in global_tui_state.get("viewer_runtime_context", {}).get("click_rows", []):
@@ -6730,7 +6819,7 @@ class PygameVisualEngine:
 								global_tui_state["command_buffer"] = msg
 								continue
 
-							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and any(k in items[i_idx] for k in ("Create New Partition", "Set Default Partition", "Delete Partition", "Partition Cleanup", "Export partition to Disk image")):
+							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and any(k in items[i_idx] for k in ("Create New Partition", "Set Default Partition", "Delete Partition", "Partition Cleanup", "Set Device Number", "Export partition to Disk image")):
 								sel_txt = items[i_idx]
 								target_side = "left" if m_idx == 0 else "right"
 								t_panel = global_tui_state[target_side]
@@ -6738,6 +6827,14 @@ class PygameVisualEngine:
 								global_tui_state["menu_mode"] = "PANELS"
 								if "Create New Partition" in sel_txt:
 									pg_cmd_partition_wizard(target_side)
+								elif "Set Device Number" in sel_txt:
+									number = pg_choose_device_number(CMDPartitionManager.get_device_number(t_handler))
+									if number is None:
+										global_tui_state["command_buffer"] = "The device number was not changed."
+										continue
+									_, msg = CMDPartitionManager.set_device_number(t_handler, number)
+									FileCopyEngine._refresh_panel_view(t_panel)
+									global_tui_state["command_buffer"] = msg
 								elif "Set Default Partition" in sel_txt:
 									if not CMDPartitionManager.get_default_choices(t_handler):
 										global_tui_state["command_buffer"] = "ALERT: There is no partition to set as the default yet."
@@ -7461,7 +7558,10 @@ class TUIBAMEditorRenderer:
 			thumb, size = EditorMouse.thumb(horizontal)
 			stdscr.addstr(bar_y, 10, "◄" + "".join("█" if thumb <= x < thumb + size else "░" for x in range(11, 49)) + "►")
 
-		stdscr.addstr(max_y - 2, 4, "CONTROLS: ARROWS/MOUSE = Move | SPACE = Toggle | R = Reverse | W = Write | Q/ESC = Exit"[: max(0, max_x - 5)], curses.A_DIM)
+		options = "[SPACE] Toggle │ [R] Reverse │ [W] Write │ [Q/ESC] Exit │ [ARROWS] Move"[: max(0, max_x - 5)]
+		stdscr.addstr(max_y - 2, 4, options, curses.A_DIM)
+		stdscr.addstr(max_y - 1, 4, "Click a sector to go to it, double-click it to toggle it used/unused"[: max(0, max_x - 5)], curses.A_DIM)
+		EditorMouse.bam_options(ctx, [(4, max_y - 2, options)])
 		stdscr.refresh()
 
 
@@ -7707,6 +7807,9 @@ class TUIDropDownMenu:
 				menu_items.append(" Recover CMD Image ")
 			if CMDPartitionManager.is_cmd_pt_view(true_panel):
 				menu_items.extend([" Create New Partition ", " Set Default Partition ", " Delete Partition ", " Partition Cleanup "])
+				device = CMDPartitionManager.get_device_number(true_panel.get("vfs_handler"))
+				if device is not None:
+					menu_items.append(f" Set Device Number (now {device}) ")
 			show_exp, show_imp, _, imp_lbl = DiskCopyEngine.get_partition_xfer_menu_state(global_tui_state, "left" if menu_idx == 0 else "right")
 			if show_exp:
 				menu_items.append(" Export partition to Disk image ")
@@ -8345,7 +8448,7 @@ class TUIRenderer:
 		free_msg = f"{sel_prefix} {getattr(handler, 'free_label', '') or f'{free_sectors} BLOCKS FREE'} " if is_vfs else f"{sel_prefix} {state_dict.get('free_space_msg', '0B FREE')}"
 		if len(free_msg) < width - 4:
 			stdscr.addstr(panel_bottom_row, start_col + width - len(free_msg) - 2, free_msg)
-		def_lbl = f" {CMDPartitionManager.get_default_label(handler)} " if is_vfs and handler else ""
+		def_lbl = f" {CMDPartitionManager.get_default_label(handler, width - 6 - len(free_msg))} " if is_vfs and handler else ""
 		if def_lbl.strip() and len(def_lbl) + len(free_msg) <= width - 4:
 			stdscr.addstr(panel_bottom_row, start_col + 2, def_lbl)
 		
@@ -15154,6 +15257,7 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 	dnp_tracks = max_dnp_init
 	size_field = TextField("20MB", 8, str.upper, lambda char: char.isdigit() or char in "KMGB")
 	res_field = TextField("384", 5, allowed=str.isdigit)
+	dev_field = TextField("12", 2, allowed=str.isdigit)
 	dhd_dynamic = True
 	err_msg = ""
 
@@ -15186,6 +15290,7 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 			rows.append((5, f" Sys Start  : [ {res_field.show(5)}] (128-blk step, 384=def) ", res_field))
 			mode_lbl = "Dynamic (Expanding)" if dhd_dynamic else "Full Size (Pre-allocated)"
 			rows.append((6, f" Image Mode : < {mode_lbl} > ", None))
+			rows.append((7, f" Device No. : [ {dev_field.show(2)}] (8-29, used by a real CMD HD) ", dev_field))
 
 		valid_fields = [0] if not can_fit else [r[0] for r in rows]
 		if active_field not in valid_fields:
@@ -15302,12 +15407,16 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 					err_msg = sz_err
 					continue
 				res_val = (int(res_field.text or "384") // 128) * 128
+				dev_val = CMDPartitionManager.parse_device_number(dev_field.text)
+				if dev_val is None:
+					err_msg = "ERROR: The device number must be 8 to 29."
+					continue
 				img_bytes = None
 
 			raw_fn += ext_dot
 			if panel.get("is_in_container") and panel.get("vfs_handler"):
 				if img_bytes is None:
-					img_bytes = ImageCreatorEngine.build_cmd_container_bytes("DHD", lbl, blocks_val, res_val)
+					img_bytes = ImageCreatorEngine.build_cmd_container_bytes("DHD", lbl, blocks_val, res_val, device=dev_val)
 				cbm_nm, _ = FileCopyEngine.sanitize_for_cbm_vfs(raw_fn, False, "PRG")
 				ok, msg = panel["vfs_handler"].write_file(cbm_nm, img_bytes, "PRG")
 				app_state["command_buffer"] = msg
@@ -15320,6 +15429,7 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 					total_b = ImageCreatorEngine.write_dhd_to_file(
 						out_path, lbl, blocks_val, res_val,
 						dynamic=dhd_dynamic,
+						device=dev_val,
 						progress_cb=lambda msg: tui_show_copy_progress(stdscr, 1, 1, msg)
 					)
 					app_state["command_buffer"] = f"SUCCESS: Created '{raw_fn}' ({total_b} bytes on disk)."
@@ -15421,6 +15531,48 @@ def tui_choose_disk_id(stdscr, choices):
 			sel = max(0, sel - 1)
 		elif k == curses.KEY_DOWN:
 			sel = min(len(choices) - 1, sel + 1)
+
+def tui_choose_device_number(stdscr, current):
+	"""Asks for the device number a CMD HD starts with. Returns it, or None if cancelled."""
+	form, field, message = FieldForm(), TextField(str(current), 2, allowed=str.isdigit), ""
+	max_y, max_x = stdscr.getmaxyx()
+	box_w, box_h = 72, 13
+	sx = max(0, (max_x - box_w) // 2)
+	sy = max(0, (max_y - box_h) // 2)
+	while True:
+		form.start(sx, sx + box_w)
+		stdscr.attron(curses.color_pair(4))
+		for r in range(1, box_h - 1):
+			stdscr.addstr(sy + r, sx, "│" + " " * (box_w - 2) + "│")
+		stdscr.addstr(sy, sx, "┌" + "─" * (box_w - 2) + "┐")
+		stdscr.addstr(sy + box_h - 1, sx, "└" + "─" * (box_w - 2) + "┘")
+		stdscr.addstr(sy + 1, sx + 3, "SET DEVICE NUMBER", curses.color_pair(4) | curses.A_BOLD)
+		stdscr.addstr(sy + 2, sx + 2, "─" * (box_w - 4))
+		line = f" Device Number : [ {field.show(2)}] (8-29) "
+		form.put_text(stdscr, 0, sx + 3, sy + 4, f"{line:<{box_w - 6}}", curses.color_pair(3), field, True)
+		for row, txt in enumerate(CMDPartitionManager.DEVICE_NOTES):
+			stdscr.addstr(sy + 6 + row, sx + 3, txt, curses.color_pair(4))
+		if message:
+			stdscr.addstr(sy + 9, sx + 3, message, curses.color_pair(2) | curses.A_BOLD)
+		footer = " [ENTER] Save | [ESC] Cancel "
+		stdscr.addstr(sy + 11, sx + (box_w - len(footer)) // 2, footer, curses.A_REVERSE)
+		form.footer(sx + (box_w - len(footer)) // 2, sy + 11, footer)
+		stdscr.attroff(curses.color_pair(4))
+		stdscr.refresh()
+
+		k, _ = form.read_text(stdscr)
+		if k < 0:
+			continue
+		message = ""
+		if k == 27:
+			return None
+		if k in (10, 13):
+			number = CMDPartitionManager.parse_device_number(field.text)
+			if number is not None:
+				return number
+			message = "ERROR: Enter a number from 8 to 29."
+		else:
+			field.text_key(k)
 
 def tui_cmd_partition_wizard(stdscr, app_state, target_side):
 	panel = app_state[target_side]
@@ -16875,10 +17027,11 @@ def main_orchestration_loop(stdscr):
 				continue
 			kinds = EditorMouse.text_kinds(bstate)
 			if app_state["menu_mode"] == "BAM_EDITOR":
+				option = None
 				for kind in kinds:
-					EditorMouse.bam_event(app_state.get("bam_editor_state", {}), kind, mx, my)
-				continue
-			option = EditorMouse.sector_press(app_state.get("editor_state", {}), mx, my) if "press" in kinds else None
+					option = EditorMouse.bam_event(app_state.get("bam_editor_state", {}), kind, mx, my) or option
+			else:
+				option = EditorMouse.sector_press(app_state.get("editor_state", {}), mx, my) if "press" in kinds else None
 			if option is None:
 				continue
 			key_stroke = ord(option) # Goes on as if the key was pressed
@@ -17299,16 +17452,22 @@ def main_orchestration_loop(stdscr):
 					stdscr.attron(curses.A_BOLD)
 					stdscr.addstr(prompt_y - 2, prompt_x, "+" + "-" * 50 + "+")
 					stdscr.addstr(prompt_y - 1, prompt_x, "| WRITE CHANGES TO DISK IMAGE CANVASES?            |")
-					stdscr.addstr(prompt_y,		prompt_x, "| Are you sure you want to write BAM updates? (Y/N)|")
-					stdscr.addstr(prompt_y + 1, prompt_x, "+" + "-" * 50 + "+")
+					stdscr.addstr(prompt_y,		prompt_x, "| Are you sure you want to write BAM updates?      |")
+					answers = "  [Y] Yes  │  [N] No  "
+					stdscr.addstr(prompt_y + 1, prompt_x, f"|{answers:^50}|")
+					stdscr.addstr(prompt_y + 2, prompt_x, "+" + "-" * 50 + "+")
 					stdscr.attroff(curses.A_BOLD)
 					stdscr.refresh()
 					
 					conf_key = ""
 					while conf_key not in ('y', 'Y', 'n', 'N', chr(27)):
 						try:
-							c_stroke = stdscr.getch()
-							conf_key = chr(c_stroke) if 32 <= c_stroke <= 126 else ""
+							c_stroke = EditorMouse.text_getch(stdscr)
+							if c_stroke == getattr(curses, "KEY_MOUSE", 409):
+								x, y = EditorMouse.text_click() or (-1, -1)
+								answers_x = prompt_x + 1 + (50 - len(answers)) // 2
+								c_stroke = EditorMouse.text_label_key(answers, x - answers_x) if y == prompt_y + 1 else -1
+							conf_key = chr(c_stroke) if 32 <= c_stroke <= 126 or c_stroke == 27 else ""
 						except Exception:
 							continue
 							
@@ -17679,6 +17838,16 @@ def main_orchestration_loop(stdscr):
 						if "Create New Partition" in sel_txt:
 							app_state["menu_mode"] = "PANELS"
 							tui_cmd_partition_wizard(stdscr, app_state, target_side)
+							continue
+						elif "Set Device Number" in sel_txt:
+							app_state["menu_mode"] = "PANELS"
+							number = tui_choose_device_number(stdscr, CMDPartitionManager.get_device_number(t_handler))
+							if number is None:
+								app_state["command_buffer"] = "The device number was not changed."
+								continue
+							_, msg = CMDPartitionManager.set_device_number(t_handler, number)
+							FileCopyEngine._refresh_panel_view(t_panel)
+							app_state["command_buffer"] = msg
 							continue
 						elif "Set Default Partition" in sel_txt:
 							app_state["menu_mode"] = "PANELS"
@@ -19388,7 +19557,7 @@ class ImageCreatorEngine:
 		return bytes(buf)
 
 	@staticmethod
-	def build_cmd_container_bytes(ext, disk_label, total_blocks=40960, sys_start_lba=384):
+	def build_cmd_container_bytes(ext, disk_label, total_blocks=40960, sys_start_lba=384, device=12):
 		fmt = ext.upper()
 		if fmt in ("D2M", "D4M"):
 			buf = bytearray(1658880 if fmt == "D2M" else 3317760)
@@ -19459,7 +19628,7 @@ class ImageCreatorEngine:
 		buf[cfg + 0x1A8] = 0x00
 		buf[cfg + 0x1A9] = blocks & 0xFF
 
-		buf[cfg + 0x1E0 : cfg + 0x1F0] = bytes([0x00, 0x0C, 0x01, 0x01, 0x0C, 0x80, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+		buf[cfg + 0x1E0 : cfg + 0x1F0] = bytes([0x00, device, 0x01, 0x01, device, 0x80, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
 		buf[cfg + 0x1F0 : cfg + 0x1F8] = b"CMD HD  "
 		buf[cfg + 0x1F8 : cfg + 0x200] = bytes([0x8D, 0x03, 0x88, 0x8E, 0x02, 0x88, 0xEA, 0x60])
 
@@ -19531,7 +19700,7 @@ class ImageCreatorEngine:
 		return max(150, (clamped_b + 511) // 512)
 
 	@staticmethod
-	def build_dhd_system_prefix(disk_label, total_blocks=40960, sys_start_lba=384, dynamic=True):
+	def build_dhd_system_prefix(disk_label, total_blocks=40960, sys_start_lba=384, dynamic=True, device=12):
 		"""Builds the SYSTEM prefix and stamps logical platter size into Zone 2 registers."""
 		start_lba = max(0, (int(sys_start_lba) // 128) * 128)
 		blocks = max(150, min(16777213, int(total_blocks)))
@@ -19564,7 +19733,7 @@ class ImageCreatorEngine:
 		buf[cfg + 0x1A8] = 0x00
 		buf[cfg + 0x1A9] = blocks & 0xFF
 
-		buf[cfg + 0x1E0 : cfg + 0x1F0] = bytes([0x00, 0x0C, 0x01, 0x01, 0x0C, 0x80, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+		buf[cfg + 0x1E0 : cfg + 0x1F0] = bytes([0x00, device, 0x01, 0x01, device, 0x80, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
 		buf[cfg + 0x1F0 : cfg + 0x1F8] = b"CMD HD  "
 		buf[cfg + 0x1F8 : cfg + 0x200] = bytes([0x8D, 0x03, 0x88, 0x8E, 0x02, 0x88, 0xEA, 0x60])
 
@@ -19586,8 +19755,8 @@ class ImageCreatorEngine:
 		return bytes(buf), blocks * 512
 
 	@staticmethod
-	def write_dhd_to_file(out_path, disk_label, total_blocks=40960, sys_start_lba=384, dynamic=True, progress_cb=None):
-		prefix, total_bytes = ImageCreatorEngine.build_dhd_system_prefix(disk_label, total_blocks, sys_start_lba, dynamic=dynamic)
+	def write_dhd_to_file(out_path, disk_label, total_blocks=40960, sys_start_lba=384, dynamic=True, progress_cb=None, device=12):
+		prefix, total_bytes = ImageCreatorEngine.build_dhd_system_prefix(disk_label, total_blocks, sys_start_lba, dynamic=dynamic, device=device)
 		with open(out_path, "wb") as f_out:
 			f_out.write(prefix)
 			if not dynamic and total_bytes > len(prefix):
@@ -19693,12 +19862,55 @@ class CMDPartitionManager:
 		handler.payload[dev + 0xE3] = number
 
 	@staticmethod
-	def get_default_label(handler):
-		"""Short text for the bottom of a partition table panel; empty for any other view."""
+	def get_default_label(handler, room=99):
+		"""Text for the bottom of a partition table panel, at most this long; empty for any other view."""
 		if getattr(handler, "format_type", "") not in ("D2M", "D4M", "DHD") or not hasattr(handler, "default_partition_id"):
 			return ""
 		part = handler.partitions_registry.get(handler.default_partition_id)
-		return f">DEFAULT: {part['number']}" if part else ">DEFAULT: NONE"
+		number = part["number"] if part else "NONE"
+		device = CMDPartitionManager.get_device_number(handler)
+		labels = [f"DEV: {device} >DEFAULT: {number}", f"DEV:{device} >DEF:{number}", f"DEV:{device} >{number}"] if device is not None else []
+		return next((label for label in labels + [f">DEFAULT: {number}"] if len(label) <= room), "")
+
+	# ------------------------------------------------------------------ the device number of a CMD HD
+
+	DEVICE_NOTES = (
+		"The number a real CMD HD has when it is switched on.",
+		"The SWAP buttons on the drive only change it until the next reset.",
+		"VICE ignores this: there it is the number you attach the image to.",
+	)
+
+	@staticmethod
+	def parse_device_number(text):
+		"""Returns the number that was typed, or None if it is outside of what CMD's HD-TOOLS allows."""
+		return int(text) if text.isdigit() and 8 <= int(text) <= 29 else None
+
+	@staticmethod
+	def get_device_number(handler):
+		"""Returns the device number a CMD HD starts with, or None for all else. (An FD drive has switches for it.)
+		It is stored at $E1. A number with the high bit set at $E4 goes before it: a drive that stays swapped to 8 or 9."""
+		if getattr(handler, "format_type", "") != "DHD" or not hasattr(handler, "device_block_offset"):
+			return None
+		block = bytes(handler.payload[handler.device_block_offset : handler.device_block_offset + 256])
+		if block[0xF0:0xF8] != b"CMD HD  ":
+			return None
+		return block[0xE4] & 0x1F if block[0xE4] & 0x80 else block[0xE1]
+
+	@staticmethod
+	def set_device_number(handler, number):
+		"""Changes the device number a CMD HD starts with, and flushes to disk."""
+		if CMDPartitionManager.get_device_number(handler) is None or not 8 <= number <= 29:
+			return False, "ERROR: The device number cannot be changed here."
+		if isinstance(handler.payload, bytes):
+			handler.payload = bytearray(handler.payload)
+		for at in (0xE1, 0xE4):
+			handler.payload[handler.device_block_offset + at] = number
+		handler.is_dirty = True
+		saved = handler.flush_dhd_to_disk()
+		handler.mount()
+		if not saved:
+			return False, "ERROR: Could not save the new device number."
+		return True, f"SUCCESS: The drive will start as device {number}."
 
 	@staticmethod
 	def get_default_choices(handler, exclude_id=None):

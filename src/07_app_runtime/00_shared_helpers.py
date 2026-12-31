@@ -146,6 +146,7 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 	dnp_tracks = max_dnp_init
 	size_field = TextField("20MB", 8, str.upper, lambda char: char.isdigit() or char in "KMGB")
 	res_field = TextField("384", 5, allowed=str.isdigit)
+	dev_field = TextField("12", 2, allowed=str.isdigit)
 	dhd_dynamic = True
 	err_msg = ""
 
@@ -178,6 +179,7 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 			rows.append((5, f" Sys Start  : [ {res_field.show(5)}] (128-blk step, 384=def) ", res_field))
 			mode_lbl = "Dynamic (Expanding)" if dhd_dynamic else "Full Size (Pre-allocated)"
 			rows.append((6, f" Image Mode : < {mode_lbl} > ", None))
+			rows.append((7, f" Device No. : [ {dev_field.show(2)}] (8-29, used by a real CMD HD) ", dev_field))
 
 		valid_fields = [0] if not can_fit else [r[0] for r in rows]
 		if active_field not in valid_fields:
@@ -294,12 +296,16 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 					err_msg = sz_err
 					continue
 				res_val = (int(res_field.text or "384") // 128) * 128
+				dev_val = CMDPartitionManager.parse_device_number(dev_field.text)
+				if dev_val is None:
+					err_msg = "ERROR: The device number must be 8 to 29."
+					continue
 				img_bytes = None
 
 			raw_fn += ext_dot
 			if panel.get("is_in_container") and panel.get("vfs_handler"):
 				if img_bytes is None:
-					img_bytes = ImageCreatorEngine.build_cmd_container_bytes("DHD", lbl, blocks_val, res_val)
+					img_bytes = ImageCreatorEngine.build_cmd_container_bytes("DHD", lbl, blocks_val, res_val, device=dev_val)
 				cbm_nm, _ = FileCopyEngine.sanitize_for_cbm_vfs(raw_fn, False, "PRG")
 				ok, msg = panel["vfs_handler"].write_file(cbm_nm, img_bytes, "PRG")
 				app_state["command_buffer"] = msg
@@ -312,6 +318,7 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 					total_b = ImageCreatorEngine.write_dhd_to_file(
 						out_path, lbl, blocks_val, res_val,
 						dynamic=dhd_dynamic,
+						device=dev_val,
 						progress_cb=lambda msg: tui_show_copy_progress(stdscr, 1, 1, msg)
 					)
 					app_state["command_buffer"] = f"SUCCESS: Created '{raw_fn}' ({total_b} bytes on disk)."
@@ -413,6 +420,48 @@ def tui_choose_disk_id(stdscr, choices):
 			sel = max(0, sel - 1)
 		elif k == curses.KEY_DOWN:
 			sel = min(len(choices) - 1, sel + 1)
+
+def tui_choose_device_number(stdscr, current):
+	"""Asks for the device number a CMD HD starts with. Returns it, or None if cancelled."""
+	form, field, message = FieldForm(), TextField(str(current), 2, allowed=str.isdigit), ""
+	max_y, max_x = stdscr.getmaxyx()
+	box_w, box_h = 72, 13
+	sx = max(0, (max_x - box_w) // 2)
+	sy = max(0, (max_y - box_h) // 2)
+	while True:
+		form.start(sx, sx + box_w)
+		stdscr.attron(curses.color_pair(4))
+		for r in range(1, box_h - 1):
+			stdscr.addstr(sy + r, sx, "│" + " " * (box_w - 2) + "│")
+		stdscr.addstr(sy, sx, "┌" + "─" * (box_w - 2) + "┐")
+		stdscr.addstr(sy + box_h - 1, sx, "└" + "─" * (box_w - 2) + "┘")
+		stdscr.addstr(sy + 1, sx + 3, "SET DEVICE NUMBER", curses.color_pair(4) | curses.A_BOLD)
+		stdscr.addstr(sy + 2, sx + 2, "─" * (box_w - 4))
+		line = f" Device Number : [ {field.show(2)}] (8-29) "
+		form.put_text(stdscr, 0, sx + 3, sy + 4, f"{line:<{box_w - 6}}", curses.color_pair(3), field, True)
+		for row, txt in enumerate(CMDPartitionManager.DEVICE_NOTES):
+			stdscr.addstr(sy + 6 + row, sx + 3, txt, curses.color_pair(4))
+		if message:
+			stdscr.addstr(sy + 9, sx + 3, message, curses.color_pair(2) | curses.A_BOLD)
+		footer = " [ENTER] Save | [ESC] Cancel "
+		stdscr.addstr(sy + 11, sx + (box_w - len(footer)) // 2, footer, curses.A_REVERSE)
+		form.footer(sx + (box_w - len(footer)) // 2, sy + 11, footer)
+		stdscr.attroff(curses.color_pair(4))
+		stdscr.refresh()
+
+		k, _ = form.read_text(stdscr)
+		if k < 0:
+			continue
+		message = ""
+		if k == 27:
+			return None
+		if k in (10, 13):
+			number = CMDPartitionManager.parse_device_number(field.text)
+			if number is not None:
+				return number
+			message = "ERROR: Enter a number from 8 to 29."
+		else:
+			field.text_key(k)
 
 def tui_cmd_partition_wizard(stdscr, app_state, target_side):
 	panel = app_state[target_side]
@@ -1867,10 +1916,11 @@ def main_orchestration_loop(stdscr):
 				continue
 			kinds = EditorMouse.text_kinds(bstate)
 			if app_state["menu_mode"] == "BAM_EDITOR":
+				option = None
 				for kind in kinds:
-					EditorMouse.bam_event(app_state.get("bam_editor_state", {}), kind, mx, my)
-				continue
-			option = EditorMouse.sector_press(app_state.get("editor_state", {}), mx, my) if "press" in kinds else None
+					option = EditorMouse.bam_event(app_state.get("bam_editor_state", {}), kind, mx, my) or option
+			else:
+				option = EditorMouse.sector_press(app_state.get("editor_state", {}), mx, my) if "press" in kinds else None
 			if option is None:
 				continue
 			key_stroke = ord(option) # Goes on as if the key was pressed
@@ -2291,16 +2341,22 @@ def main_orchestration_loop(stdscr):
 					stdscr.attron(curses.A_BOLD)
 					stdscr.addstr(prompt_y - 2, prompt_x, "+" + "-" * 50 + "+")
 					stdscr.addstr(prompt_y - 1, prompt_x, "| WRITE CHANGES TO DISK IMAGE CANVASES?            |")
-					stdscr.addstr(prompt_y,		prompt_x, "| Are you sure you want to write BAM updates? (Y/N)|")
-					stdscr.addstr(prompt_y + 1, prompt_x, "+" + "-" * 50 + "+")
+					stdscr.addstr(prompt_y,		prompt_x, "| Are you sure you want to write BAM updates?      |")
+					answers = "  [Y] Yes  │  [N] No  "
+					stdscr.addstr(prompt_y + 1, prompt_x, f"|{answers:^50}|")
+					stdscr.addstr(prompt_y + 2, prompt_x, "+" + "-" * 50 + "+")
 					stdscr.attroff(curses.A_BOLD)
 					stdscr.refresh()
 					
 					conf_key = ""
 					while conf_key not in ('y', 'Y', 'n', 'N', chr(27)):
 						try:
-							c_stroke = stdscr.getch()
-							conf_key = chr(c_stroke) if 32 <= c_stroke <= 126 else ""
+							c_stroke = EditorMouse.text_getch(stdscr)
+							if c_stroke == getattr(curses, "KEY_MOUSE", 409):
+								x, y = EditorMouse.text_click() or (-1, -1)
+								answers_x = prompt_x + 1 + (50 - len(answers)) // 2
+								c_stroke = EditorMouse.text_label_key(answers, x - answers_x) if y == prompt_y + 1 else -1
+							conf_key = chr(c_stroke) if 32 <= c_stroke <= 126 or c_stroke == 27 else ""
 						except Exception:
 							continue
 							
@@ -2671,6 +2727,16 @@ def main_orchestration_loop(stdscr):
 						if "Create New Partition" in sel_txt:
 							app_state["menu_mode"] = "PANELS"
 							tui_cmd_partition_wizard(stdscr, app_state, target_side)
+							continue
+						elif "Set Device Number" in sel_txt:
+							app_state["menu_mode"] = "PANELS"
+							number = tui_choose_device_number(stdscr, CMDPartitionManager.get_device_number(t_handler))
+							if number is None:
+								app_state["command_buffer"] = "The device number was not changed."
+								continue
+							_, msg = CMDPartitionManager.set_device_number(t_handler, number)
+							FileCopyEngine._refresh_panel_view(t_panel)
+							app_state["command_buffer"] = msg
 							continue
 						elif "Set Default Partition" in sel_txt:
 							app_state["menu_mode"] = "PANELS"

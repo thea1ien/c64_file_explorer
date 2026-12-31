@@ -88,13 +88,14 @@ class PygameVisualEngine:
 			import textwrap
 			lines = textwrap.wrap(str(prompt_text), width=62) or [""]
 			px, py, pw, ph = char_w * 6, char_h * 9, char_w * 68, char_h * (6 + len(lines))
-			title = " WARNING / CONFIRM " if str(prompt_text).lower().startswith("warning") else " CONFIRM DELETE "
+			title = " WARNING / CONFIRM " if str(prompt_text).lower().startswith("warning") else " CONFIRM WRITE " if str(prompt_text).startswith("Write BAM") else " CONFIRM DELETE "
 			pygame.draw.rect(screen, (136, 0, 0), (px, py, pw, ph))
 			pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
 			screen.blit(font_obj.render(title, True, (255, 255, 85)), (px + char_w * 2, py + char_h))
 			for idx_l, l_txt in enumerate(lines):
 				screen.blit(font_obj.render(l_txt[:64], True, (255, 255, 255)), (px + char_w * 2, py + char_h * (3 + idx_l)))
-			screen.blit(font_obj.render(" [Y] Yes      [N / ESC] No ", True, (255, 255, 85)), (px + char_w * 2, py + char_h * (4 + len(lines))))
+			answers = " [Y] Yes      [N / ESC] No "
+			screen.blit(font_obj.render(answers, True, (255, 255, 85)), (px + char_w * 2, py + char_h * (4 + len(lines))))
 			pygame.display.flip()
 			while True:
 				for ev in pygame.event.get():
@@ -103,9 +104,11 @@ class PygameVisualEngine:
 					if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
 						mx_c, my_c = ev.pos
 						if py + char_h * (4 + len(lines)) <= my_c < py + char_h * (5 + len(lines)):
-							if mx_c < px + (pw // 2):
+							col_c = (mx_c - px - char_w * 2) // letter_w
+							if answers.index("[Y]") <= col_c < answers.index("Yes") + 3:
 								return True
-							return False
+							if answers.index("[N") <= col_c < len(answers):
+								return False
 					if ev.type == pygame.KEYDOWN:
 						if ev.key == pygame.K_y: return True
 						if ev.key in (pygame.K_n, pygame.K_ESCAPE): return False
@@ -125,7 +128,7 @@ class PygameVisualEngine:
 					if ev.type == pygame.QUIT:
 						return "CANCEL"
 					if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1 and py + char_h * 5 <= ev.pos[1] < py + char_h * 6:
-						col = (ev.pos[0] - px) // char_w - 2
+						col = (ev.pos[0] - px - char_w * 2) // letter_w
 						if 0 <= col < len(options):
 							return "REPLACE" if col < options.index("[S]") else "SKIP" if col < options.index("[ESC") else "CANCEL"
 					if ev.type == pygame.KEYDOWN:
@@ -150,6 +153,7 @@ class PygameVisualEngine:
 			dnp_tracks = min(255, max(2, free_b // 65536))
 			size_field = TextField("20MB", 8, str.upper, lambda char: char.isdigit() or char in "KMGB")
 			res_field = TextField("384", 5, allowed=str.isdigit)
+			dev_field = TextField("12", 2, allowed=str.isdigit)
 			dhd_dynamic = True
 			err_msg = ""
 			px, py, pw, ph = char_w * 6, char_h * 6, char_w * 68, char_h * 18
@@ -178,6 +182,7 @@ class PygameVisualEngine:
 					rows.append((5, f" Sys Start  : [ {res_field.show(5)}] (128-blk step, 384=def) ", res_field))
 					mode_lbl = "Dynamic (Expanding)" if dhd_dynamic else "Full Size (Pre-allocated)"
 					rows.append((6, f" Image Mode : < {mode_lbl} > ", None))
+					rows.append((7, f" Device No. : [ {dev_field.show(2)}] (8-29, used by a real CMD HD) ", dev_field))
 
 				valid_fields = [0] if not can_fit else [r[0] for r in rows]
 				if active_field not in valid_fields:
@@ -284,12 +289,16 @@ class PygameVisualEngine:
 									err_msg = sz_err
 									continue
 								res_v = (int(res_field.text or "384") // 128) * 128
+								dev_val = CMDPartitionManager.parse_device_number(dev_field.text)
+								if dev_val is None:
+									err_msg = "ERROR: The device number must be 8 to 29."
+									continue
 								img_bytes = None
 
 							raw_fn += ext_dot
 							if panel.get("is_in_container") and panel.get("vfs_handler"):
 								if img_bytes is None:
-									img_bytes = ImageCreatorEngine.build_cmd_container_bytes("DHD", lbl, blocks_val, res_v)
+									img_bytes = ImageCreatorEngine.build_cmd_container_bytes("DHD", lbl, blocks_val, res_v, device=dev_val)
 								cbm_nm, _ = FileCopyEngine.sanitize_for_cbm_vfs(raw_fn, False, "PRG")
 								ok, msg = panel["vfs_handler"].write_file(cbm_nm, img_bytes, "PRG")
 								global_tui_state["command_buffer"] = msg
@@ -302,6 +311,7 @@ class PygameVisualEngine:
 									total_b = ImageCreatorEngine.write_dhd_to_file(
 										out_path, lbl, blocks_val, res_v,
 										dynamic=dhd_dynamic,
+										device=dev_val,
 										progress_cb=lambda msg: pg_show_copy_progress(1, 1, msg)
 									)
 									global_tui_state["command_buffer"] = f"SUCCESS: Created '{raw_fn}' ({total_b} bytes on disk)."
@@ -401,6 +411,43 @@ class PygameVisualEngine:
 							sel = max(0, sel - vis)
 						elif ev.key == pygame.K_PAGEDOWN:
 							sel = min(len(ids) - 1, sel + vis)
+				clock.tick(30)
+
+		def pg_choose_device_number(current):
+			"""Asks for the device number a CMD HD starts with. Returns it, or None if cancelled."""
+			form, field, message = FieldForm(), TextField(str(current), 2, allowed=str.isdigit), ""
+			px, py, pw, ph = char_w * 6, char_h * 8, char_w * 68, char_h * 13
+			while True:
+				form.start(px, px + pw)
+				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
+				pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
+				screen.blit(font_obj.render(" SET DEVICE NUMBER", True, (255, 255, 85)), (px + char_w * 2, py + char_h))
+				screen.blit(font_obj.render("-" * 64, True, (170, 255, 238)), (px + char_w * 2, py + char_h * 2))
+				pygame.draw.rect(screen, (255, 255, 255), (px + char_w * 2, py + char_h * 4, pw - char_w * 4, char_h))
+				form.put_pygame(screen, font_obj, 0, px + char_w * 2, py + char_h * 4, f" Device Number : [ {field.show(2)}] (8-29) ", (0, 0, 0), letter_w, char_h, field, True)
+				for row, txt in enumerate(CMDPartitionManager.DEVICE_NOTES):
+					screen.blit(font_obj.render(f" {txt}", True, (255, 255, 255)), (px + char_w * 2, py + char_h * (6 + row)))
+				screen.blit(font_obj.render(f" {message}", True, (255, 119, 119)), (px + char_w * 2, py + char_h * 9))
+				footer = " [ENTER] Save | [ESC] Cancel "
+				screen.blit(font_obj.render(footer, True, (170, 255, 255)), (px + char_w * 2, py + char_h * 11))
+				form.footer(px + char_w * 2, py + char_h * 11, footer)
+				pygame.display.flip()
+				for ev in pygame.event.get():
+					if ev.type == pygame.QUIT:
+						return None
+					ev, _ = form.read_pygame(ev, letter_w, char_h)
+					if ev.type != pygame.KEYDOWN:
+						continue
+					message = ""
+					if ev.key == pygame.K_ESCAPE:
+						return None
+					if ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+						number = CMDPartitionManager.parse_device_number(field.text)
+						if number is not None:
+							return number
+						message = "ERROR: Enter a number from 8 to 29."
+					else:
+						field.pygame_key(ev)
 				clock.tick(30)
 
 		def pg_cmd_partition_wizard(target_side):
@@ -1450,7 +1497,7 @@ class PygameVisualEngine:
 					free_lbl_l = f"{sel_tag_l}{CPMFileSystem.free_text(left_state)}"
 				else:
 					free_lbl_l = f"{sel_tag_l}{left_state.get('free_space_msg', 'SCANNING HOST...')}"
-				def_lbl_l = CMDPartitionManager.get_default_label(left_state.get("vfs_handler")) if left_state.get("is_in_container") else ""
+				def_lbl_l = CMDPartitionManager.get_default_label(left_state.get("vfs_handler"), 34 - len(free_lbl_l)) if left_state.get("is_in_container") else ""
 				if def_lbl_l and len(free_lbl_l) + len(def_lbl_l) + 1 <= 35:
 					free_lbl_l = f"{free_lbl_l}{def_lbl_l:>{35 - len(free_lbl_l)}}"
 				screen.blit(font_obj.render(f" {free_lbl_l:<35}", True, PygameVisualEngine.C64_PALETTE.get(3)), (left_x, 24 * char_h))
@@ -1501,7 +1548,7 @@ class PygameVisualEngine:
 					free_lbl_r = f"{sel_tag_r}{CPMFileSystem.free_text(right_state)}"
 				else:
 					free_lbl_r = f"{sel_tag_r}{right_state.get('free_space_msg', 'SCANNING HOST...')}"
-				def_lbl_r = CMDPartitionManager.get_default_label(right_state.get("vfs_handler")) if right_state.get("is_in_container") else ""
+				def_lbl_r = CMDPartitionManager.get_default_label(right_state.get("vfs_handler"), 34 - len(free_lbl_r)) if right_state.get("is_in_container") else ""
 				if def_lbl_r and len(free_lbl_r) + len(def_lbl_r) + 1 <= 35:
 					free_lbl_r = f"{free_lbl_r}{def_lbl_r:>{35 - len(free_lbl_r)}}"
 				screen.blit(font_obj.render(f" {free_lbl_r:<35}", True, PygameVisualEngine.C64_PALETTE.get(3)), (right_x, 24 * char_h))
@@ -1747,8 +1794,13 @@ class PygameVisualEngine:
 							arrow_pts = [(base, 24.2 * char_h), (base, 24.8 * char_h), (tip, 24.5 * char_h)]
 						pygame.draw.polygon(screen, PygameVisualEngine.C64_PALETTE[1], arrow_pts)
 
-				screen.blit(font_obj.render(" [-] = Free | [*] = Used | ARROWS/MOUSE = Move | SPACE = Toggle", True, PygameVisualEngine.C64_PALETTE[1]), (3 * char_w, 25 * char_h))
-				screen.blit(font_obj.render(" [R] = Reverse BAM | [W] = Write to Disk | [Q/ESC] = Exit", True, PygameVisualEngine.C64_PALETTE[1]), (3 * char_w, 26 * char_h))
+				bam_lines = (
+					(3 * char_w, 25 * char_h, " [-] = Free | [*] = Used | ARROWS/MOUSE = Move | SPACE/DOUBLE-CLICK = Toggle"),
+					(3 * char_w, 26 * char_h, " [R] = Reverse BAM | [W] = Write to Disk | [Q/ESC] = Exit"),
+				)
+				for bx_l, by_l, text_l in bam_lines:
+					screen.blit(font_obj.render(text_l, True, PygameVisualEngine.C64_PALETTE[1]), (bx_l, by_l))
+				EditorMouse.bam_options(b_ctx, bam_lines, letter_w, char_h)
 				screen.blit(font_obj.render(f" STATUS: {b_ctx.get('status_msg', 'Active.')}"[:74], True, PygameVisualEngine.C64_PALETTE[7]), (3 * char_w, 28 * char_h))
 
 			elif global_tui_state.get("menu_mode") == "PYGAME_GCR":
@@ -1929,7 +1981,10 @@ class PygameVisualEngine:
 
 						# 0. The editors have their own mouse areas
 						if cur_mm == "PYGAME_BAM":
-							EditorMouse.bam_event(global_tui_state.get("bam_editor_state", {}), "press", mx_px, my_px)
+							option = EditorMouse.bam_event(global_tui_state.get("bam_editor_state", {}), "press", mx_px, my_px)
+							if option:
+								option_key = {" ": pygame.K_SPACE, "r": pygame.K_r, "w": pygame.K_w, "\x1b": pygame.K_ESCAPE}[option]
+								pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=option_key, unicode=option))
 							continue
 						if cur_mm == "PYGAME_VIEWER":
 							for row_l, col_l, text_l in global_tui_state.get("viewer_runtime_context", {}).get("click_rows", []):
@@ -2741,7 +2796,7 @@ class PygameVisualEngine:
 								global_tui_state["command_buffer"] = msg
 								continue
 
-							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and any(k in items[i_idx] for k in ("Create New Partition", "Set Default Partition", "Delete Partition", "Partition Cleanup", "Export partition to Disk image")):
+							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and any(k in items[i_idx] for k in ("Create New Partition", "Set Default Partition", "Delete Partition", "Partition Cleanup", "Set Device Number", "Export partition to Disk image")):
 								sel_txt = items[i_idx]
 								target_side = "left" if m_idx == 0 else "right"
 								t_panel = global_tui_state[target_side]
@@ -2749,6 +2804,14 @@ class PygameVisualEngine:
 								global_tui_state["menu_mode"] = "PANELS"
 								if "Create New Partition" in sel_txt:
 									pg_cmd_partition_wizard(target_side)
+								elif "Set Device Number" in sel_txt:
+									number = pg_choose_device_number(CMDPartitionManager.get_device_number(t_handler))
+									if number is None:
+										global_tui_state["command_buffer"] = "The device number was not changed."
+										continue
+									_, msg = CMDPartitionManager.set_device_number(t_handler, number)
+									FileCopyEngine._refresh_panel_view(t_panel)
+									global_tui_state["command_buffer"] = msg
 								elif "Set Default Partition" in sel_txt:
 									if not CMDPartitionManager.get_default_choices(t_handler):
 										global_tui_state["command_buffer"] = "ALERT: There is no partition to set as the default yet."

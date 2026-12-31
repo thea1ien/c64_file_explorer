@@ -1,4 +1,4 @@
-C64_File_Explorer - A Python program to perform various functions on C64 disk images and files! (v2.2.0)
+C64_File_Explorer - A Python program to perform various functions on C64 disk images and files! (v2.2.1)
 
 Users may now download and run a standalone executable instead of installing Python.
 Check out the releases page on the right side of the main repo page for executables for Windows x64, Linux x64, macOS Intel and macOS Silicon
@@ -65,11 +65,19 @@ Currently working functions:
 	address range if the file was loaded into the load address, and the file's Track & sector loading chain
 	(if on a CBM disk image).
 	
+	CMD HD device number - A real CMD HD stores the device number it starts with on the drive itself. The bottom of the panel
+	shows it when a .dhd is open (DEV), next to the default partition. "Set Device Number" in the Left and Right menus changes it
+	(8 to 29, like CMD's HD-TOOLS), and you can choose it when you create a .dhd (12 is CMD's default). It matters when the image
+	is written to a real drive. VICE ignores it, and uses the number you attach the image to. If you change the drive's settings
+	with HD-TOOLS inside of VICE, check the number afterwards, as VICE shows its own number to HD-TOOLS. FD drives don't store a
+	number.
+	
 	And the BAM editor below will show you the BAM for the partition you are currently in. A BAM (Block 
 	Allocation Map editor) - Allows you to examine the BAM on any of the disk image formats (except for DHD 
 	which does not have a BAM). You can navigate the BAM, to see sectors that are allocated or not and change 
 	them if you wish. The scroll bars show where you are, and can be clicked or dragged with the mouse. Clicking
-	a sector puts the cursor there, and the mouse wheel scrolls through the sectors. The BAM display even supports DNP images. I'm not aware of another utility that does this)
+	a sector puts the cursor there, double-clicking it toggles it between used and unused, and the mouse wheel scrolls
+	through the sectors. The options at the bottom (Toggle, Reverse, Write, Exit) can be clicked too. The BAM display even supports DNP images. I'm not aware of another utility that does this)
 	I've also added a new option to reverse/inverse the current BAM. Any easy way to either mark a completely empty
 	BAM to being almost full, or if you accidently confused the USED and FREE sectors.
 	

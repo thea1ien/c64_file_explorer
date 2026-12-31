@@ -5,6 +5,7 @@ class EditorMouse:
 	(text cells or pixels). The clicks are looked up there, so both always agree.
 	"""
 	EDITOR_MODES = ("EDITOR", "BAM_EDITOR")
+	DOUBLE_CLICK = 0.5 # Most seconds between the two clicks
 	_normal_interval = None
 
 	# --- Scroll bars. A bar is (start, length, arrow size, first shown, number shown, total), counting from 0 ---
@@ -36,6 +37,29 @@ class EditorMouse:
 			"left": left, "top": top, "cell_w": cell_w, "cell_h": cell_h, "cols": cols, "rows": rows,
 			"bar_x": bar_x, "bar_y": bar_y, "bar_w": bar_w, "bar_h": bar_h, "slack": slack,
 		}
+
+	@staticmethod
+	def bam_options(ctx, lines, cell_w=1, cell_h=1):
+		"""Notes where the options are drawn. Lines holds (x, y, text), with the options separated by bars."""
+		keys = {"Toggle": " ", "Reverse": "r", "Write": "w", "Exit": "\x1b"}
+		ctx["mouse_options"] = options = []
+		for left, top, text in lines:
+			for part in re.finditer(r"[^│|]+", text):
+				label = part.group().strip()
+				key = next((keys[word] for word in keys if word in label), None)
+				if key:
+					start = left + (part.start() + part.group().index(label)) * cell_w
+					options.append((start, start + len(label) * cell_w, top, top + cell_h, key))
+
+	@staticmethod
+	def _is_second_click(ctx, place):
+		"""Tells if the same place was clicked just before. A third click then counts as a first one again."""
+		import time
+		now = time.monotonic()
+		last_place, last_time = ctx.get("mouse_last_click") or (None, 0)
+		second = place is not None and place == last_place and now - last_time <= EditorMouse.DOUBLE_CLICK
+		ctx["mouse_last_click"] = None if second else (place, now)
+		return second
 
 	@staticmethod
 	def bam_bars(ctx):
@@ -75,7 +99,14 @@ class EditorMouse:
 
 	@staticmethod
 	def bam_event(ctx, kind, x, y):
-		"""Handles "press", "move", "release", "wheel_up" or "wheel_down" in the BAM editor."""
+		"""Handles "press", "move", "release", "wheel_up" or "wheel_down" in the BAM editor.
+		Returns the key to act on when an option was clicked, or a sector was double-clicked."""
+		if kind == "press":
+			for x1, x2, y1, y2, key in ctx.get("mouse_options", ()):
+				if x1 <= x < x2 and y1 <= y < y2:
+					ctx["mouse_drag"] = None
+					# A double click on an option counts once, or Reverse would undo itself
+					return None if EditorMouse._is_second_click(ctx, key) else key
 		grid = ctx.get("mouse_grid")
 		if not grid:
 			return
@@ -102,7 +133,10 @@ class EditorMouse:
 			sector = ctx.get("top_visible_sector", 0) + (y - grid["top"]) // grid["cell_h"]
 			if track <= ctx.get("max_track", 35) and sector < ctx.get("sector_map", {}).get(track, 0):
 				ctx["cursor_track"], ctx["cursor_sector"] = track, sector
+				return " " if EditorMouse._is_second_click(ctx, (track, sector)) else None
+			ctx["mouse_last_click"] = None
 			return
+		ctx["mouse_last_click"] = None
 		if grid["bar_x"] - grid["slack"] <= x < grid["bar_x"] + grid["bar_w"] + grid["slack"] and grid["top"] <= y < bottom:
 			vertical, pos = True, y
 		elif grid["left"] <= x < right and grid["bar_y"] <= y < grid["bar_y"] + grid["bar_h"]:

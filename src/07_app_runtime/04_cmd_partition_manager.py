@@ -84,12 +84,55 @@ class CMDPartitionManager:
 		handler.payload[dev + 0xE3] = number
 
 	@staticmethod
-	def get_default_label(handler):
-		"""Short text for the bottom of a partition table panel; empty for any other view."""
+	def get_default_label(handler, room=99):
+		"""Text for the bottom of a partition table panel, at most this long; empty for any other view."""
 		if getattr(handler, "format_type", "") not in ("D2M", "D4M", "DHD") or not hasattr(handler, "default_partition_id"):
 			return ""
 		part = handler.partitions_registry.get(handler.default_partition_id)
-		return f">DEFAULT: {part['number']}" if part else ">DEFAULT: NONE"
+		number = part["number"] if part else "NONE"
+		device = CMDPartitionManager.get_device_number(handler)
+		labels = [f"DEV: {device} >DEFAULT: {number}", f"DEV:{device} >DEF:{number}", f"DEV:{device} >{number}"] if device is not None else []
+		return next((label for label in labels + [f">DEFAULT: {number}"] if len(label) <= room), "")
+
+	# ------------------------------------------------------------------ the device number of a CMD HD
+
+	DEVICE_NOTES = (
+		"The number a real CMD HD has when it is switched on.",
+		"The SWAP buttons on the drive only change it until the next reset.",
+		"VICE ignores this: there it is the number you attach the image to.",
+	)
+
+	@staticmethod
+	def parse_device_number(text):
+		"""Returns the number that was typed, or None if it is outside of what CMD's HD-TOOLS allows."""
+		return int(text) if text.isdigit() and 8 <= int(text) <= 29 else None
+
+	@staticmethod
+	def get_device_number(handler):
+		"""Returns the device number a CMD HD starts with, or None for all else. (An FD drive has switches for it.)
+		It is stored at $E1. A number with the high bit set at $E4 goes before it: a drive that stays swapped to 8 or 9."""
+		if getattr(handler, "format_type", "") != "DHD" or not hasattr(handler, "device_block_offset"):
+			return None
+		block = bytes(handler.payload[handler.device_block_offset : handler.device_block_offset + 256])
+		if block[0xF0:0xF8] != b"CMD HD  ":
+			return None
+		return block[0xE4] & 0x1F if block[0xE4] & 0x80 else block[0xE1]
+
+	@staticmethod
+	def set_device_number(handler, number):
+		"""Changes the device number a CMD HD starts with, and flushes to disk."""
+		if CMDPartitionManager.get_device_number(handler) is None or not 8 <= number <= 29:
+			return False, "ERROR: The device number cannot be changed here."
+		if isinstance(handler.payload, bytes):
+			handler.payload = bytearray(handler.payload)
+		for at in (0xE1, 0xE4):
+			handler.payload[handler.device_block_offset + at] = number
+		handler.is_dirty = True
+		saved = handler.flush_dhd_to_disk()
+		handler.mount()
+		if not saved:
+			return False, "ERROR: Could not save the new device number."
+		return True, f"SUCCESS: The drive will start as device {number}."
 
 	@staticmethod
 	def get_default_choices(handler, exclude_id=None):

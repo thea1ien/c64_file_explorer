@@ -95,7 +95,10 @@ class TUIBAMEditorRenderer:
 			thumb, size = EditorMouse.thumb(horizontal)
 			stdscr.addstr(bar_y, 10, "◄" + "".join("█" if thumb <= x < thumb + size else "░" for x in range(11, 49)) + "►")
 
-		stdscr.addstr(max_y - 2, 4, "CONTROLS: ARROWS/MOUSE = Move | SPACE = Toggle | R = Reverse | W = Write | Q/ESC = Exit"[: max(0, max_x - 5)], curses.A_DIM)
+		options = "[SPACE] Toggle │ [R] Reverse │ [W] Write │ [Q/ESC] Exit │ [ARROWS] Move"[: max(0, max_x - 5)]
+		stdscr.addstr(max_y - 2, 4, options, curses.A_DIM)
+		stdscr.addstr(max_y - 1, 4, "Click a sector to go to it, double-click it to toggle it used/unused"[: max(0, max_x - 5)], curses.A_DIM)
+		EditorMouse.bam_options(ctx, [(4, max_y - 2, options)])
 		stdscr.refresh()
 
 

@@ -308,7 +308,7 @@ class ImageCreatorEngine:
 		return bytes(buf)
 
 	@staticmethod
-	def build_cmd_container_bytes(ext, disk_label, total_blocks=40960, sys_start_lba=384):
+	def build_cmd_container_bytes(ext, disk_label, total_blocks=40960, sys_start_lba=384, device=12):
 		fmt = ext.upper()
 		if fmt in ("D2M", "D4M"):
 			buf = bytearray(1658880 if fmt == "D2M" else 3317760)
@@ -379,7 +379,7 @@ class ImageCreatorEngine:
 		buf[cfg + 0x1A8] = 0x00
 		buf[cfg + 0x1A9] = blocks & 0xFF
 
-		buf[cfg + 0x1E0 : cfg + 0x1F0] = bytes([0x00, 0x0C, 0x01, 0x01, 0x0C, 0x80, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+		buf[cfg + 0x1E0 : cfg + 0x1F0] = bytes([0x00, device, 0x01, 0x01, device, 0x80, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
 		buf[cfg + 0x1F0 : cfg + 0x1F8] = b"CMD HD  "
 		buf[cfg + 0x1F8 : cfg + 0x200] = bytes([0x8D, 0x03, 0x88, 0x8E, 0x02, 0x88, 0xEA, 0x60])
 
@@ -451,7 +451,7 @@ class ImageCreatorEngine:
 		return max(150, (clamped_b + 511) // 512)
 
 	@staticmethod
-	def build_dhd_system_prefix(disk_label, total_blocks=40960, sys_start_lba=384, dynamic=True):
+	def build_dhd_system_prefix(disk_label, total_blocks=40960, sys_start_lba=384, dynamic=True, device=12):
 		"""Builds the SYSTEM prefix and stamps logical platter size into Zone 2 registers."""
 		start_lba = max(0, (int(sys_start_lba) // 128) * 128)
 		blocks = max(150, min(16777213, int(total_blocks)))
@@ -484,7 +484,7 @@ class ImageCreatorEngine:
 		buf[cfg + 0x1A8] = 0x00
 		buf[cfg + 0x1A9] = blocks & 0xFF
 
-		buf[cfg + 0x1E0 : cfg + 0x1F0] = bytes([0x00, 0x0C, 0x01, 0x01, 0x0C, 0x80, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+		buf[cfg + 0x1E0 : cfg + 0x1F0] = bytes([0x00, device, 0x01, 0x01, device, 0x80, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
 		buf[cfg + 0x1F0 : cfg + 0x1F8] = b"CMD HD  "
 		buf[cfg + 0x1F8 : cfg + 0x200] = bytes([0x8D, 0x03, 0x88, 0x8E, 0x02, 0x88, 0xEA, 0x60])
 
@@ -506,8 +506,8 @@ class ImageCreatorEngine:
 		return bytes(buf), blocks * 512
 
 	@staticmethod
-	def write_dhd_to_file(out_path, disk_label, total_blocks=40960, sys_start_lba=384, dynamic=True, progress_cb=None):
-		prefix, total_bytes = ImageCreatorEngine.build_dhd_system_prefix(disk_label, total_blocks, sys_start_lba, dynamic=dynamic)
+	def write_dhd_to_file(out_path, disk_label, total_blocks=40960, sys_start_lba=384, dynamic=True, progress_cb=None, device=12):
+		prefix, total_bytes = ImageCreatorEngine.build_dhd_system_prefix(disk_label, total_blocks, sys_start_lba, dynamic=dynamic, device=device)
 		with open(out_path, "wb") as f_out:
 			f_out.write(prefix)
 			if not dynamic and total_bytes > len(prefix):

@@ -72,6 +72,9 @@ class TUIDropDownMenu:
 				menu_items.append(" Recover CMD Image ")
 			if CMDPartitionManager.is_cmd_pt_view(true_panel):
 				menu_items.extend([" Create New Partition ", " Set Default Partition ", " Delete Partition ", " Partition Cleanup "])
+				device = CMDPartitionManager.get_device_number(true_panel.get("vfs_handler"))
+				if device is not None:
+					menu_items.append(f" Set Device Number (now {device}) ")
 			show_exp, show_imp, _, imp_lbl = DiskCopyEngine.get_partition_xfer_menu_state(global_tui_state, "left" if menu_idx == 0 else "right")
 			if show_exp:
 				menu_items.append(" Export partition to Disk image ")

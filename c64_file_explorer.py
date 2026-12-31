@@ -2710,7 +2710,7 @@ class BasicProgram:
 
 class ConfigurationManager:
 	"""Handles robust JSON configuration file operations with version matrix matching."""
-	VERSION = "2.1.1" # Added support to mount .wra and .wr3 wraptor archives
+	VERSION = "2.2.0" # Massive fixes including support for CP/M disks, mounting CP/M archives, making archives, etc
 	FILE_NAME = "c64_file_explorer_config.json"
 	DEFAULT_CONFIG = {
 		"version": VERSION,

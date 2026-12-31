@@ -20,13 +20,6 @@ class ZipCodeEngine:
 		6: (33, 40),
 	}
 
-	SIXPACK_INTERLEAVES = {
-		0: (0, 8, 16, 3, 11, 19, 6, 14, 1, 9, 17, 4, 12, 20, 7, 15, 2, 10, 18, 5, 13),	# Tracks 1-17
-		1: (0, 8, 16, 5, 13, 2, 10, 18, 7, 15, 4, 12, 1, 9, 17, 6, 14, 3, 11),			# Tracks 18-24
-		2: (0, 8, 16, 6, 14, 4, 12, 2, 10, 1, 9, 17, 7, 15, 5, 13, 3, 11),				# Tracks 25-30
-		3: (0, 8, 16, 7, 15, 6, 14, 5, 13, 4, 12, 3, 11, 2, 10, 1, 9),					# Tracks 31-40
-	}
-
 	@staticmethod
 	def parse_sixpack_zipcode_name(filename):
 		"""Returns (part_num:int, base_name:str) if filename is SixPack 1!!xxxx..6!!xxxx."""
@@ -39,14 +32,20 @@ class ZipCodeEngine:
 		return None
 
 	@classmethod
-	def _sixpack_interleave_for_track(cls, trk):
-		if trk <= 17:
-			return cls.SIXPACK_INTERLEAVES[0]
-		if trk <= 24:
-			return cls.SIXPACK_INTERLEAVES[1]
-		if trk <= 30:
-			return cls.SIXPACK_INTERLEAVES[2]
-		return cls.SIXPACK_INTERLEAVES[3]
+	def _sixpack_slot_order(cls, sec_count):
+		"""Order in which the real six-packer reads the sectors it found on a track: every 8th, then the next unread one.
+		It depends on how many sectors were found, so a track with a missing sector has a different order."""
+		order = []
+		slot = 0
+		while slot < sec_count:
+			order.append(slot)
+			if sec_count < 8:
+				slot += 1
+				continue
+			slot = (slot + 8) % sec_count
+			while slot in order and slot < sec_count:
+				slot += 1
+		return order
 
 	@classmethod
 	def decode_sixpack_parts(cls, parts_bytes_dict):
@@ -102,10 +101,8 @@ class ZipCodeEngine:
 				gcr_headers = [bytes(desc_blk[i * 10 : (i + 1) * 10]) for i in range(sec_count)]
 
 				# Read 326-byte GCR data blocks in track interleave order and map back to header group index
-				interleave = cls._sixpack_interleave_for_track(trk)
-				valid_slots = [idx for idx in interleave if idx < sec_count]
 				gcr_data_by_slot = {}
-				for slot_idx in valid_slots:
+				for slot_idx in cls._sixpack_slot_order(sec_count):
 					blk326 = buf[pos : pos + 326]
 					pos += 326
 					# Reorder split 1541 overflow buffer: last 70 bytes [0:70] go AFTER first 256 bytes [70:326]
@@ -206,14 +203,16 @@ class ZipCodeEngine:
 		return bytes(out)
 
 	@classmethod
-	def build_g64_from_sector_map(cls, sector_map, max_tracks=35, disk_id=b"2A"):
-		"""Builds a complete valid .g64 binary image from decoded {(track, sector): 256-byte sector} data."""
+	def build_g64_from_sector_map(cls, sector_map, max_tracks=35, disk_id=None):
+		"""Builds a complete valid .g64 binary image from decoded {(track, sector): 256-byte sector} data.
+		disk_id is the real ID from the sector headers; without it, the ID text in the BAM is used."""
 		t18_s0 = sector_map.get((18, 0))
-		if t18_s0 and len(t18_s0) >= 0xA4 and (t18_s0[0xA2] != 0 or t18_s0[0xA3] != 0):
+		if disk_id and len(disk_id) >= 2:
+			id1, id2 = disk_id[0], disk_id[1]
+		elif t18_s0 and len(t18_s0) >= 0xA4 and (t18_s0[0xA2] != 0 or t18_s0[0xA3] != 0):
 			id1, id2 = int(t18_s0[0xA2]), int(t18_s0[0xA3])
 		else:
-			id1 = disk_id[0] if len(disk_id) >= 1 else 0x32
-			id2 = disk_id[1] if len(disk_id) >= 2 else 0x41
+			id1, id2 = 0x32, 0x41
 
 		num_half_tracks = 84
 		header = bytearray(0x0C + (num_half_tracks * 4) + (num_half_tracks * 4))
@@ -274,7 +273,7 @@ class ZipCodeEngine:
 
 		max_tracks = 40 if (5 in parts_bytes_dict and parts_bytes_dict[5]) else 35
 		sector_map = {}
-		disk_id = b"2A"
+		disk_id = None
 
 		for part_num in sorted(parts_bytes_dict.keys()):
 			buf = parts_bytes_dict[part_num]
@@ -359,7 +358,13 @@ class ZipCodeEngine:
 					return None, f"ERROR: Unsupported ZipCode compression flag 11 at T{trk_num}:S{sec_num}."
 
 		g64_bytes = cls.build_g64_from_sector_map(sector_map, max_tracks=max_tracks, disk_id=disk_id)
-		return g64_bytes, f"Mounted ZipCode ({len(parts_bytes_dict)}-part, {max_tracks}-trk) as Read-Only G64."
+		missing = sum(
+			(trk, sec) not in sector_map
+			for trk in range(1, max_tracks + 1)
+			for sec in range(ImageGeometryRegistry.get_sectors_in_track("D64", trk))
+		)
+		note = f" WARNING: {missing} sector(s) are missing from the archive and were left empty." if missing else ""
+		return g64_bytes, f"Mounted ZipCode ({len(parts_bytes_dict)}-part, {max_tracks}-trk) as Read-Only G64.{note}"
 
 	@classmethod
 	def try_mount_zipcode_from_panel(cls, app_state, side_key, progress_cb=None):
@@ -437,6 +442,8 @@ class ZipCodeEngine:
 		g64_handler.parent_vfs_handler = parent_handler
 		g64_handler.parent_vfs_meta = None
 		g64_handler.read_only = True
+		if not is_sixpack:
+			g64_handler.is_zipcode_4pack = True
 		g64_handler.list_directory()
 
 		panel["vfs_handler"] = g64_handler

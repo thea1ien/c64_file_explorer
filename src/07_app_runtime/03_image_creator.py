@@ -17,7 +17,12 @@ class ImageCreatorEngine:
 		{"ext": "D2M", "label": "CMD FD-2000 Image (.d2m)",	   "fixed_bytes": 1658880, "dos_ver": "1H"},
 		{"ext": "D4M", "label": "CMD FD-4000 Image (.d4m)",	   "fixed_bytes": 3317760, "dos_ver": "1H"},
 		{"ext": "DHD", "label": "CMD Hard Drive Image (.dhd)", "fixed_bytes": None,	   "dos_ver": "1H"},
+		{"ext": "D64", "label": "C64 CP/M Disk (.d64)",		   "fixed_bytes": 174848,  "dos_ver": "2A", "cpm": "C64"},
+		{"ext": "D64", "label": "C128 CP/M 1541 Disk (.d64)",  "fixed_bytes": 174848,  "dos_ver": "2A", "cpm": "C128-41"},
+		{"ext": "D71", "label": "C128 CP/M 1571 Disk (.d71)",  "fixed_bytes": 349696,  "dos_ver": "2A", "cpm": "C128-71"},
+		{"ext": "D81", "label": "C128 CP/M 1581 Disk (.d81)",  "fixed_bytes": 819200,  "dos_ver": "3D", "cpm": "C128-81"},
 	]
+	CPM_HINT = "Empty CP/M disk. Use Switch to CP/M Mode to put files on it."
 
 	@staticmethod
 	def is_panel_writable(panel):
@@ -27,7 +32,7 @@ class ImageCreatorEngine:
 			h = panel.get("vfs_handler")
 			if not h or getattr(h, "read_only", False) or panel.get("read_only_container", False):
 				return False
-			return hasattr(h, "write_file")
+			return hasattr(h, "write_file") and getattr(h, "format_type", "") != "CPM" # Only files that are copied go there
 		c_path = panel.get("current_path", "")
 		return bool(c_path and os.path.isdir(c_path) and os.access(c_path, os.W_OK))
 
@@ -92,6 +97,38 @@ class ImageCreatorEngine:
 			code = ord(ch)
 			out[i] = code if 32 <= code <= 126 else 0x3F
 		return out
+
+	@classmethod
+	def can_format_disk(cls, panel):
+		"""Only a writable disk image seen from its top level: inside a folder or 1581 partition the whole disk isn't in view."""
+		if not RenameEngine.can_rename_disk_header(panel):
+			return False
+		h = panel["vfs_handler"]
+		fmt = getattr(h, "format_type", "")
+		if fmt == "D81":
+			return int(getattr(h, "current_dir_track", 40)) == 40
+		if fmt == "DNP":
+			inner = getattr(h, "dnp_h", h)
+			return (int(getattr(inner, "current_track", 1)), int(getattr(inner, "current_sector", 1))) == (1, 1)
+		return True
+
+	@classmethod
+	def format_disk(cls, panel, disk_label, disk_id):
+		"""Formats the open disk image like a new one. On a .g64 the ID also goes into every sector header,
+		which some programs check: Zip-Code II only starts from a disk whose ID is !!."""
+		if not cls.can_format_disk(panel):
+			return False, "ERROR: This disk cannot be formatted from here."
+		h = panel["vfs_handler"]
+		fmt = getattr(h, "format_type", "")
+		lbl = str(disk_label or "").strip().upper()[:16] or "NEW DISK"
+		did = str(disk_id or "").strip().upper()[:2] or next(s["dos_ver"] for s in cls.FORMAT_SPECS if s["ext"] == fmt)
+		if fmt == "DNP":
+			new_bytes = cls.build_dnp_bytes(lbl, did, len(h.payload) // 65536)
+		else:
+			new_bytes = {"D64": cls.build_d64_bytes, "G64": cls.build_g64_bytes, "D71": cls.build_d71_bytes, "D81": cls.build_d81_bytes}[fmt](lbl, did)
+		if DiskCopyEngine._commit_and_reload_target(h, panel, new_bytes) is False:
+			return False, "ERROR: The formatted disk could not be saved."
+		return True, f"SUCCESS: Formatted {fmt} disk '{lbl}' (ID: {did})."
 
 	@staticmethod
 	def _d64_sector_offset(track, sector):
@@ -259,23 +296,13 @@ class ImageCreatorEngine:
 		buf[s1 + 24 : s1 + 29] = b"\xA01H\xA0\xA0"
 		buf[s1 + 32 : s1 + 34] = bytes([1, 1])
 
-		for b_sec in range(2, 34):
-			b_off = b_sec * 256
-			buf[b_off] = 1 if b_sec < 33 else 0
-			buf[b_off + 1] = (b_sec + 1) if b_sec < 33 else 0xFF
+		# BAM: T1 S2-S33, one bit per sector, 32 bytes per track from S2 +$20. HD-DOS refuses the partition
+		# (74, DRIVE NOT READY) unless S2 carries 'H' and its complement. There are no T/S links, and tracks
+		# beyond the partition are marked free, exactly as its own NEW command leaves them.
 		s2 = 2 * 256
-		buf[s2 + 2 : s2 + 9] = bytes([0x48, 0x00]) + id_b + bytes([0xC0, 0x00, tracks])
-
-		for t in range(1, tracks + 1):
-			bam_sec = 2 + ((t - 1) // 8)
-			trk_off = (bam_sec * 256) + 0x20 + (((t - 1) % 8) * 32)
-			if trk_off + 32 > len(buf):
-				break
-			if t == 1:
-				buf[trk_off : trk_off + 8] = b"\x00" * 8
-				buf[trk_off + 8 : trk_off + 32] = b"\xFF" * 24
-			else:
-				buf[trk_off : trk_off + 32] = b"\xFF" * 32
+		buf[s2 : 34 * 256] = b"\xFF" * (32 * 256)
+		buf[s2 : s2 + 32] = (b"\x00\x00\x48\xB7" + id_b + bytes([0xC0, 0x00, tracks])).ljust(32, b"\x00")
+		buf[s2 + 32 : s2 + 37] = b"\x00\x00\x00\x00\x1F" # T1 S0-S34: boot, header, BAM, first directory sector
 
 		buf[34 * 256 : 34 * 256 + 2] = bytes([0x00, 0xFF])
 		return bytes(buf)
@@ -302,7 +329,7 @@ class ImageCreatorEngine:
 			buf[cfg + 0xA9] = blocks & 0xFF
 
 			buf[cfg + 0xE0 : cfg + 0xF0] = bytes([0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
-			buf[cfg + 0xF0 : cfg + 0x100] = b"CMD FD SERIES	  "
+			buf[cfg + 0xF0 : cfg + 0x100] = b"CMD FD SERIES   "
 
 			pt_base = t81 + 0x0800
 			for sec_i in range(4):

@@ -22,8 +22,13 @@ class TUIController:
 	def extract_vfs_file_bytes(handler_instance, track, sector):
 		payload_bytes = bytearray()
 		lt, ls = track, sector
-		while lt != 0:
-			sec_data = handler_instance.read_virtual_sector(lt, ls)
+		followed = set()  # A damaged or protected disk can have a chain that never ends
+		while lt != 0 and (lt, ls) not in followed:
+			followed.add((lt, ls))
+			try:
+				sec_data = handler_instance.read_virtual_sector(lt, ls)
+			except IndexError: # The chain of a damaged file leads off the disk: keep what was read so far
+				break
 			if not sec_data:
 				break
 			nt, ns = int(sec_data[0]), int(sec_data[1])
@@ -80,7 +85,7 @@ class TUIController:
 					for r in range(box_h - 2):
 						stdscr.addstr(start_y + 1 + r, start_x + 1, " " * (box_w - 2))
 					
-					stdscr.addstr(start_y + 2, start_x + 4, "⚠️	 CRITICAL DESTRUCTION WARNING!	⚠️", curses.A_BOLD)
+					stdscr.addstr(start_y + 2, start_x + 4, "⚠️  CRITICAL DESTRUCTION WARNING!  ⚠️", curses.A_BOLD)
 					stdscr.addstr(start_y + 4, start_x + 4, "Overwrite ALL mode eliminates downstream safety prompts.")
 					stdscr.addstr(start_y + 5, start_x + 6, "Confirm permanent replacement action? (Y/N): ", curses.A_BOLD)
 					stdscr.attroff(curses.color_pair(3))

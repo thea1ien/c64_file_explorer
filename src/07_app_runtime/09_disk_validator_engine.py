@@ -17,6 +17,11 @@ class DiskValidatorEngine:
 		return getattr(h, "format_type", "") in cls.SUPPORTED_FORMATS
 
 	@staticmethod
+	def is_cut_short(handler):
+		"""True if a disk image ends before its last regular sector."""
+		return len(handler.payload) < {"D64": 174848, "D71": 349696, "D81": 819200}.get(getattr(handler, "format_type", ""), 0)
+
+	@staticmethod
 	def _walk_chain(handler, start_t, start_s, max_t, fmt, allocated_set):
 		"""Walks a standard CBM (next_t, next_s) sector chain and adds every valid sector to allocated_set."""
 		cur_t, cur_s = int(start_t), int(start_s)
@@ -47,8 +52,12 @@ class DiskValidatorEngine:
 		core_type = ft_raw & 0x07
 		start_t, start_s = int(slot_bytes[1]), int(slot_bytes[2])
 		ss_t, ss_s = int(slot_bytes[19]), int(slot_bytes[20])
-		geos_file_type = int(slot_bytes[21]) if len(slot_bytes) > 21 else 0
-		geos_struct = int(slot_bytes[22]) if len(slot_bytes) > 22 else 0
+		# On REL files slot[21] is the record length, so only other types can be GEOS
+		geos_struct = int(slot_bytes[21]) if core_type != 4 else 0
+		geos_file_type = int(slot_bytes[22]) if core_type != 4 else 0
+		if core_type in (1, 2) and not GEOSEngine.file_label(handler, slot_bytes):
+			# Some programs leave stray bytes in the entries of plain files. Following these would block free sectors
+			geos_struct = geos_file_type = 0
 
 		blocks = 0
 		# REL file (core_type == 4): walk side-sector chain at slot[19:21]
@@ -63,13 +72,10 @@ class DiskValidatorEngine:
 		if geos_struct == 1 and start_t > 0:
 			vlir_idx = handler.read_virtual_sector(start_t, start_s)
 			if vlir_idx and len(vlir_idx) >= 256:
-				allocated_set.add((start_t, start_s))
-				blocks += 1
 				for off in range(2, 256, 2):
 					rt, rs = int(vlir_idx[off]), int(vlir_idx[off + 1])
 					if rt > 0 and rt != 0xFF:
 						blocks += cls._walk_chain(handler, rt, rs, max_t, fmt, allocated_set)
-				return blocks
 
 		if start_t > 0:
 			blocks += cls._walk_chain(handler, start_t, start_s, max_t, fmt, allocated_set)
@@ -117,6 +123,23 @@ class DiskValidatorEngine:
 			if nt == 0:
 				break
 			cur_t, cur_s = nt, ns
+
+	@staticmethod
+	def _repair_dnp_bam_header(handler, max_t):
+		"""Restores the BAM header and the unused track bits that HD-DOS expects. Native partitions made by
+		older versions of this program lack them, and HD-DOS answers those with 74, DRIVE NOT READY."""
+		for sec_no in range(2, 34):
+			old = bytes(handler.read_virtual_sector(1, sec_no))
+			new = bytearray(old)
+			if sec_no == 2:
+				new[0:4] = b"\x00\x00\x48\xB7"
+				new[8] = max_t
+			for idx in range(8):
+				if (sec_no - 2) * 8 + idx > max_t:
+					new[idx * 32 : idx * 32 + 32] = b"\xFF" * 32
+			if bytes(new) != old:
+				handler.write_virtual_sector(1, sec_no, bytes(new))
+
 	@classmethod
 	def validate_disk(cls, panel):
 		"""Validates active mounted CBM disk/partition, removes splat files, and rebuilds accurate BAM."""
@@ -127,12 +150,15 @@ class DiskValidatorEngine:
 		fmt = getattr(h, "format_type", "")
 		stats = {"splats": 0, "files": 0}
 		allocated = set()
+		if cls.is_cut_short(h):
+			return False, f"ERROR: This {fmt} image is cut short. Nothing was changed."
 
 		# --- CASE A: CMD NATIVE PARTITION (DNP / NAT) ---
 		if fmt == "DNP":
 			bam_mgr = BAMManager(h)
 			max_t = bam_mgr.params["max_tracks"]
-			for s in range(64):
+			# Boot, header and BAM. The rest of S0-S63 stays free for directory growth, as HD-DOS does
+			for s in range(34):
 				allocated.add((1, s))
 			hdr = h.read_virtual_sector(1, 1)
 			if hdr and len(hdr) >= 0xAD and hdr[0xAB] > 0 and hdr[0xAB] <= max_t:
@@ -147,33 +173,25 @@ class DiskValidatorEngine:
 					else:
 						bam_mgr.free_sector(t, s)
 			bam_mgr.flush_bam_changes_to_media()
+			cls._repair_dnp_bam_header(h, max_t)
 
 		# --- CASE B: HIGH-DENSITY 1581 (D81 ROOT OR NESTED CBM SUB-PARTITION) ---
 		elif fmt == "D81":
 			dir_t = int(getattr(h, "current_dir_track", 40))
+			# A partition's extent comes from its directory entry. Its own BAM cannot tell a full track
+			# from one that lies outside the partition.
+			own_scope = None
+			if dir_t != 40:
+				own_scope = h.find_partition_scope(dir_t)
+				if not own_scope:
+					return False, "ERROR: Partition entry not found in its parent directory. Nothing was changed."
 			bam_mgr = BAMManager(h, bam_track=dir_t)
-			if dir_t == 40:
-				own_start, own_end = 1, 80
-			else:
-				own_start = dir_t
-				own_end = dir_t
-				for t_chk in range(dir_t + 1, 81):
-					if t_chk == 40:
-						break
-					b_sec = 1 if t_chk <= 40 else 2
-					l_t = t_chk if t_chk <= 40 else (t_chk - 40)
-					b_data = h.read_virtual_sector(dir_t, b_sec)
-					t_off = 16 + ((l_t - 1) * 6)
-					if b_data and len(b_data) >= t_off + 6:
-						cnt = int(b_data[t_off])
-						mask5 = b_data[t_off + 1 : t_off + 6]
-						if cnt > 0 or any(b != 0 for b in mask5):
-							own_end = t_chk
-						else:
-							break
 
 			for s in range(3):
 				allocated.add((dir_t, s))
+			if GEOSEngine.is_disk_formatted(h):
+				hdr = h.read_virtual_sector(dir_t, 0)
+				cls._walk_chain(h, hdr[0xAB], hdr[0xAC], 80, "D81", allocated)
 
 			cur_t, cur_s = dir_t, 3
 			visited_dirs = set()
@@ -199,11 +217,7 @@ class DiskValidatorEngine:
 					core_type = ft_raw & 0x07
 					sub_t = int(slot[1])
 					if core_type == 5 and sub_t > 0:
-						blk_cnt = struct.unpack("<H", slot[28:30])[0] if len(slot) >= 30 else 0
-						tot_trks = max(1, (blk_cnt // 40) + 1)
-						for pt in range(sub_t, min(80, sub_t + tot_trks - 1) + 1):
-							for ps in range(40):
-								allocated.add((pt, ps))
+						allocated.update(h.get_partition_sectors(slot))
 						stats["files"] += 1
 					else:
 						cls._walk_file_and_aux_chains(h, slot, 80, "D81", allocated)
@@ -217,7 +231,8 @@ class DiskValidatorEngine:
 
 			for t in range(1, 81):
 				for s in range(40):
-					if t < own_start or t > own_end or t == 40 or t == dir_t or (t, s) in allocated:
+					# Unused directory track sectors stay free, so the directory can still grow
+					if (t, s) in allocated or (own_scope is not None and (t, s) not in own_scope):
 						bam_mgr.allocate_sector(t, s)
 					else:
 						bam_mgr.free_sector(t, s)
@@ -229,7 +244,7 @@ class DiskValidatorEngine:
 			max_t = bam_mgr.params["max_tracks"]
 			allocated.add((18, 0))
 			if fmt == "D71":
-				allocated.add((53, 0))
+				allocated.update((53, s) for s in range(19)) # A 1571 keeps this whole track for its second BAM
 
 			hdr = h.read_virtual_sector(18, 0)
 			if hdr and len(hdr) >= 0xAD and hdr[0xAB] > 0 and hdr[0xAB] <= max_t:

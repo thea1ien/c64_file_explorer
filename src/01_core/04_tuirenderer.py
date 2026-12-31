@@ -72,7 +72,7 @@ class TUIRenderer:
 				clean_hdr = re.sub(r'\x1b\[[0-9;]*m', '', str(header_string))
 				max_lbl_w = max(1, width - 8)
 				stdscr.addstr(4, start_col + 2, clean_hdr[:max_lbl_w])
-				stdscr.addstr(4, start_col + width - 6, "Blks")
+				stdscr.addstr(4, start_col + width - 6, getattr(state_dict.get("vfs_handler"), "size_heading", "Blks"))
 			# =========================================================================
 			stdscr.attroff(curses.color_pair(5) if is_active else curses.color_pair(1))
 			stdscr.attron(theme)
@@ -105,7 +105,7 @@ class TUIRenderer:
 			# a virtual container disk, it wraps the clean filename string inside your 
 			# double quotes, and then turns all underlines back into visual empty spaces!
 			# =========================================================================
-			if is_container_path:
+			if is_container_path and not getattr(state_dict.get("vfs_handler"), "has_pc_names", False):
 				# 1. Directly wrap true CBM file entries inside authentic double quotes
 				if not item["is_directory"] and clean_name != "..":
 					clean_name = f'"{clean_name}"'
@@ -138,6 +138,9 @@ class TUIRenderer:
 				stdscr.addstr(display_y, start_col + int(width * 0.65), f"{t_label:<4}")
 				stdscr.addstr(display_y, start_col + (width - 10), f"{item['size_display']:>8}")
 				stdscr.attron(theme)
+			if item.get("is_default_partition"):
+				is_hi = is_active and file_idx == idx_highlight
+				stdscr.addstr(display_y, start_col + 1, ">", curses.color_pair(3) if is_hi else theme)
 		# FIXED: Safe inline dictionary verification prevents state variable blocking on initial system boots
 		# FIXED: Direct object reference lookup bypasses frame refresh dictionary overwrites completely
 		is_vfs = state_dict.get("is_in_container", False)
@@ -151,9 +154,12 @@ class TUIRenderer:
 			
 		sel_cnt = sum(1 for f in files if f.get("selected") and f.get("name") not in ("..", "SYSTEM"))
 		sel_prefix = f" [{sel_cnt} SEL]" if sel_cnt > 0 else ""
-		free_msg = f"{sel_prefix} {free_sectors} BLOCKS FREE " if is_vfs else f"{sel_prefix} {state_dict.get('free_space_msg', '0B FREE')}"
+		free_msg = f"{sel_prefix} {getattr(handler, 'free_label', '') or f'{free_sectors} BLOCKS FREE'} " if is_vfs else f"{sel_prefix} {state_dict.get('free_space_msg', '0B FREE')}"
 		if len(free_msg) < width - 4:
 			stdscr.addstr(panel_bottom_row, start_col + width - len(free_msg) - 2, free_msg)
+		def_lbl = f" {CMDPartitionManager.get_default_label(handler)} " if is_vfs and handler else ""
+		if def_lbl.strip() and len(def_lbl) + len(free_msg) <= width - 4:
+			stdscr.addstr(panel_bottom_row, start_col + 2, def_lbl)
 		
 	@staticmethod
 	def draw_footer_hotkeys(stdscr, max_rows, max_cols):

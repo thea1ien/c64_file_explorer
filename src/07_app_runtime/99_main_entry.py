@@ -22,6 +22,9 @@ VFSDriverRegistry.register_format(".d4m", D4MFileSystemPlugin)
 VFSDriverRegistry.register_format(".lnx", LNXFileSystemPlugin)
 
 
+VFSDriverRegistry.register_format(".sdl", LNXFileSystemPlugin)
+
+
 VFSDriverRegistry.register_format(".arc", ARCFileSystemPlugin)
 
 
@@ -41,6 +44,21 @@ VFSDriverRegistry.register_format(".wra", WRAFileSystemPlugin)
 
 
 VFSDriverRegistry.register_format(".wr3", WRAFileSystemPlugin)
+
+
+VFSDriverRegistry.register_format(".cvt", CVTFileSystemPlugin)
+
+
+VFSDriverRegistry.register_format(".g98", CVTFileSystemPlugin)
+
+
+VFSDriverRegistry.register_format(".lbr", LBRFileSystemPlugin)
+
+
+VFSDriverRegistry.register_format(".ark", ARKFileSystemPlugin)
+
+
+VFSDriverRegistry.register_format(".zip", ZIPFileSystemPlugin)
 
 
 VFSDriverRegistry.register_format(".d81", D81FileSystemPlugin)

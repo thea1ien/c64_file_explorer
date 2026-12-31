@@ -11,14 +11,9 @@ class FileDeleteEngine:
 		meta = item.get("vfs_meta") or {}
 
 		if fmt == "D81" and meta.get("is_1581_partition"):
-			saved_t = getattr(handler, "current_dir_track", 40)
-			try:
-				handler.current_dir_track = int(meta.get("track", saved_t))
-				entries = [e for e in handler.list_directory() if e.get("name") != ".."]
-				return len(entries) > 0
-			finally:
-				handler.current_dir_track = saved_t
-				handler.list_directory()
+			# Partitions that do not start on sector 0 have no directory and just reserve raw data
+			sectors = set(handler.get_partition_sectors(meta["raw_slot"]))
+			return int(meta["sector"]) != 0 or any(True for _ in handler.iter_directory_slots(meta["track"], sectors))
 
 		if fmt == "DNP" or hasattr(handler, "dnp_h"):
 			inner = getattr(handler, "dnp_h", handler)
@@ -31,33 +26,28 @@ class FileDeleteEngine:
 
 	@staticmethod
 	def _purge_vfs_directory_contents(handler, item):
-		"""Recursively scratches nested files/subdirs inside a 1581 CBM partition or DNP folder."""
-		fmt = getattr(handler, "format_type", "")
+		"""Recursively scratches nested files/subdirs inside a DNP folder.
+		1581 partitions need no purge: deleting one frees its whole sector range at once.
+		"""
 		meta = item.get("vfs_meta") or {}
-
-		if fmt == "D81" and meta.get("is_1581_partition"):
-			saved_t = getattr(handler, "current_dir_track", 40)
-			try:
-				handler.current_dir_track = int(meta.get("track", saved_t))
-				children = [e for e in list(handler.list_directory()) if e.get("name") != ".."]
-				for child in children:
-					if child.get("is_directory"):
-						FileDeleteEngine._purge_vfs_directory_contents(handler, child)
-					handler.delete_virtual_file_by_meta(child.get("vfs_meta"))
-			finally:
-				handler.current_dir_track = saved_t
-				handler.list_directory()
+		if getattr(handler, "format_type", "") != "DNP" and not hasattr(handler, "dnp_h"):
 			return
-
-		if fmt == "DNP" or hasattr(handler, "dnp_h"):
-			inner = getattr(handler, "dnp_h", handler)
-			t, s = int(meta.get("track", 0)), int(meta.get("sector", 0))
-			if t:
-				children = [e for e in TUIController.mine_dnp_entries(inner, t, s) if e.get("name") != ".."]
-				for child in children:
-					if child.get("is_directory"):
-						FileDeleteEngine._purge_vfs_directory_contents(handler, child)
-					handler.delete_virtual_file_by_meta(child.get("vfs_meta"))
+		inner = getattr(handler, "dnp_h", handler)
+		t, s = int(meta.get("track", 0)), int(meta.get("sector", 0))
+		if not t:
+			return
+		# Deleting the directory entry afterwards saves the image once for the whole tree
+		previous_defer = getattr(handler, "_defer_disk_flush", False)
+		handler._defer_disk_flush = True
+		try:
+			for child in TUIController.mine_dnp_entries(inner, t, s):
+				if child.get("name") == "..":
+					continue
+				if child.get("is_directory"):
+					FileDeleteEngine._purge_vfs_directory_contents(handler, child)
+				handler.delete_virtual_file_by_meta(child.get("vfs_meta"))
+		finally:
+			handler._defer_disk_flush = previous_defer
 
 	@staticmethod
 	def execute_delete(app_state, confirm_fn=None):
@@ -100,7 +90,7 @@ class FileDeleteEngine:
 
 			if is_batch:
 				has_non_empty = any(
-					it.get("is_directory") and FileDeleteEngine.inspect_vfs_dir_non_empty(handler, it)
+					it.get("is_directory") and FileDeleteEngine._inspect_vfs_dir_non_empty(handler, it)
 					for it in selected_items
 				)
 				prompt_m = (
@@ -116,7 +106,7 @@ class FileDeleteEngine:
 				name = item.get("name", "")
 				is_dir = bool(item.get("is_directory"))
 				if is_dir:
-					non_empty = FileDeleteEngine.inspect_vfs_dir_non_empty(handler, item)
+					non_empty = FileDeleteEngine._inspect_vfs_dir_non_empty(handler, item)
 					if not is_batch:
 						msg = (
 							f"Warning, directory '{name}' is not empty. Deleting will lose all files inside. Are you sure?"
@@ -126,7 +116,7 @@ class FileDeleteEngine:
 							app_state["command_buffer"] = "Delete cancelled."
 							return False
 					if non_empty:
-						FileDeleteEngine.purge_vfs_directory_contents(handler, item)
+						FileDeleteEngine._purge_vfs_directory_contents(handler, item)
 				elif not is_batch:
 					if not skip_file_prompt and confirm_fn:
 						if not confirm_fn(f"Scratch '{name}' from disk image?"):

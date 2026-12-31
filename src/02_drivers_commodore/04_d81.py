@@ -318,7 +318,9 @@ class D81FileSystemPlugin(BaseVFSHandler):
 			active_dir_s = 3
 			
 			slot_injected = False
-			while active_dir_t != 0:
+			followed = set()  # A damaged or protected disk can have a chain that never ends
+			while active_dir_t != 0 and (active_dir_t, active_dir_s) not in followed:
+				followed.add((active_dir_t, active_dir_s))
 				dir_sector = bytearray(self.read_virtual_sector(active_dir_t, active_dir_s))
 				if len(dir_sector) < 256:
 					break
@@ -425,6 +427,52 @@ class D81FileSystemPlugin(BaseVFSHandler):
 				
 		return final_eligible_matrix
 
+	def get_partition_sectors(self, slot):
+		"""Returns every (track, sector) owned by a CBM partition directory slot, in linear order."""
+		start_t, start_s = int(slot[1]), int(slot[2])
+		if not (1 <= start_t <= 80 and start_s < 40):
+			return []
+		count = struct.unpack("<H", slot[28:30])[0]
+		# A 1581 stores the full sector count, but create_1581_partition_sectors leaves out the partition's
+		# own directory track. Its header is recognisable: 00 FF where a real 1581 links to the directory.
+		header = self.read_virtual_sector(start_t, 0)
+		if start_s == 0 and header[0:2] == b"\x00\xFF" and header[25:27] == b"3D":
+			count += 40
+		first = self.get_d81_linear_sector_index(start_t, start_s)
+		return [(idx // 40 + 1, idx % 40) for idx in range(first, min(first + count, 3200))]
+
+	def iter_directory_slots(self, dir_t, scope=None):
+		"""Yields each used 32-byte slot of the directory on dir_t, never leaving scope (a set of sectors)."""
+		cur = (int(dir_t), 3)
+		visited = set()
+		while 1 <= cur[0] <= 80 and cur[1] < 40 and cur not in visited and (scope is None or cur in scope):
+			visited.add(cur)
+			sec = self.read_virtual_sector(*cur)
+			for off in range(2, 256, 32):
+				if sec[off] != 0x00:
+					yield sec[off : off + 32]
+			cur = (int(sec[0]), int(sec[1]))
+
+	def find_partition_scope(self, dir_t):
+		"""Returns the set of sectors owned by the partition starting on dir_t (nested ones included), or None."""
+		pending = [(40, None)]
+		seen = set()
+		while pending:
+			parent_t, scope = pending.pop(0)
+			if parent_t in seen:
+				continue
+			seen.add(parent_t)
+			for slot in self.iter_directory_slots(parent_t, scope):
+				if (slot[0] & 0x07) != 5 or slot[2] != 0:
+					continue
+				sectors = set(self.get_partition_sectors(slot))
+				if not sectors or (scope is not None and not sectors <= scope):
+					continue
+				if slot[1] == dir_t:
+					return sectors
+				pending.append((int(slot[1]), sectors))
+		return None
+
 	def list_directory(self):
 		"""Traces standard 1581 directory linkages dynamically across subdirectories [1.13]."""
 		# Forcefully pull our newly shifted dynamic directory track from the state matrix
@@ -440,7 +488,9 @@ class D81FileSystemPlugin(BaseVFSHandler):
 				"type_display": "UP-DIR", "size_display": " ", "modify_time_str": " -- -- -- "
 			})
 			
-		while curr_t != 0:
+		followed = set()  # A damaged or protected disk can have a chain that never ends
+		while curr_t != 0 and (curr_t, curr_s) not in followed:
+			followed.add((curr_t, curr_s))
 				
 			# DYNAMIC OVERRIDE: Force the sector reader to pull from curr_t instead of hardcoded track maps!
 			sec_data = self.read_virtual_sector(curr_t, curr_s)
@@ -471,6 +521,7 @@ class D81FileSystemPlugin(BaseVFSHandler):
 				else:
 					t_lbl = "PRG" if core_type == 2 else "SEQ" if core_type == 1 else "USR" if core_type == 3 else "REL" if core_type == 4 else "DEL"
 					
+				t_lbl = GEOSEngine.file_label(self, slot) or t_lbl
 				if ft_raw & 0x40: t_lbl = f"<{t_lbl}"
 				if not (ft_raw & 0x80): t_lbl = f"*{t_lbl}"
 					
@@ -519,7 +570,7 @@ class D81FileSystemPlugin(BaseVFSHandler):
 			if bam_sector_1 and len(bam_sector_1) >= 256 and bam_sector_2 and len(bam_sector_2) >= 256:
 				# PASS A: Tracks 1 to 40 are stored on Sector 1, starting at byte 16 [1.13]
 				for t in range(1, 41):
-					if t == 40: 
+					if t in (40, header_t):
 						continue  # Skip directory track capacity counting [1.13]
 					# Calculate the 6-byte stride block offset for this track [1.13]
 					off = 16 + ((t - 1) * 6)
@@ -529,6 +580,8 @@ class D81FileSystemPlugin(BaseVFSHandler):
 
 				# PASS B: Tracks 41 to 80 are stored on Sector 2, starting at byte 16 [1.13]
 				for t in range(41, 81):
+					if t == header_t:
+						continue
 					# Track 41 maps to relative index 0 inside Sector 2 [1.13]
 					off = 16 + ((t - 41) * 6)
 					if off < len(bam_sector_2):
@@ -655,16 +708,12 @@ class D81FileSystemPlugin(BaseVFSHandler):
 		is_cbm_part = bool(vfs_meta_node.get("is_1581_partition")) or (len(raw_slot) >= 1 and (raw_slot[0] & 0x0F) == 0x05)
 
 		if is_cbm_part and cur_t > 0:
-			# 1581 CBM sub-partition: slot[28:30] holds (total_tracks - 1) * 40 free blocks
-			blk_cnt = struct.unpack("<H", raw_slot[28:30])[0] if len(raw_slot) >= 30 else 0
-			total_tracks = max(1, (blk_cnt // 40) + 1)
-			end_t = min(80, cur_t + total_tracks - 1)
-			for trk in range(cur_t, end_t + 1):
-				if trk == 40 or trk == dir_t:
-					continue
-				for sec in range(40):
+			# A partition has no sector chain: free its whole sector range, which includes everything inside it
+			for trk, sec in self.get_partition_sectors(raw_slot):
+				if trk != 40 and trk != dir_t:
 					bam_mgr.free_sector(trk, sec)
 		else:
+			GEOSEngine.free_linked_chains(self, bam_mgr, vfs_meta_node.get("raw_slot"))
 			visited = set()
 			while cur_t > 0 and (cur_t, cur_s) not in visited:
 				if cur_t > 80:
@@ -691,6 +740,15 @@ class D81FileSystemPlugin(BaseVFSHandler):
 
 		self.list_directory()
 		return True
+
+	def is_geos_formatted(self):
+		return GEOSEngine.is_disk_formatted(self)
+
+	def write_geos_file(self, filename, cvt_bytes, convert_disk=False):
+		"""Writes a .CVT stream as a native GEOS GSEQ/VLIR file, optionally GEOS-formatting the disk first."""
+		result = GEOSEngine.write_file(self, filename, cvt_bytes, convert_disk)
+		self.list_directory()
+		return result
 
 	def write_file(self, filename, raw_bytes, file_type="PRG"):
 		"""Writes a flat CBM file (PRG/SEQ/USR) into a D81 root or CBM sub-partition with interleave + fallback."""

@@ -3,6 +3,42 @@ class SharedVFSController:
 	and path manipulation routines shared equally by both TUI and Pygame frontends.
 	"""
 	@staticmethod
+	def run_command_menu(app_state, item_idx, progress_fn=None):
+		"""The Command menu of both interfaces: mounts the highlighted archive or disk image."""
+		app_state["menu_mode"] = "PANELS"
+		if item_idx != 0:
+			app_state["command_buffer"] = "Run Script Macro is not available yet."
+			return
+		side = app_state.get("active_side", "left")
+		panel = app_state[side]
+		files = panel.get("file_list") or []
+		row = panel.get("highlight_index", 0)
+		item = files[row] if 0 <= row < len(files) else {}
+		name = item.get("name", "")
+		mountable = not item.get("is_directory") and name != ".." and (
+			VFSDriverRegistry.is_supported(name) or CPMArchivePlugin.is_packed_item(panel, item) or ZipCodeEngine.parse_sixpack_zipcode_name(name) or ZipCodeEngine.parse_standard_zipcode_name(name)
+		)
+		if mountable:
+			SharedVFSController.execute_file_activation(app_state, side, progress_fn)
+		else:
+			app_state["command_buffer"] = "ERROR: Highlight a disk image or archive first, then choose Mount Archive."
+
+	@staticmethod
+	def leave_container(panel):
+		"""Takes a panel straight out of all mounted images, back to the folder on this computer."""
+		panel["current_path"] = panel.get("backed_host_path", os.getcwd())
+		panel["file_list"] = HostSystemScanner.scan_directory(panel["current_path"])
+		panel["free_space_msg"] = TUIController.get_host_free_space_string(panel["current_path"])
+		panel["is_in_container"] = False
+		panel["read_only_container"] = False
+		panel["no_sector_editor"] = False
+		panel["active_partition_prefix"] = ""
+		panel["vfs_handler"] = None
+		panel["disk_label_msg"] = None
+		panel["highlight_index"] = 0
+		panel["top_visible_row"] = 0
+
+	@staticmethod
 	def _sync_dnp_header_label(panel, app_state, inner_h):
 		hdr_sec = inner_h.read_virtual_sector(inner_h.current_track, inner_h.current_sector)
 		if hdr_sec and len(hdr_sec) >= 28:
@@ -17,6 +53,19 @@ class SharedVFSController:
 
 	@staticmethod
 	def execute_file_activation(app_state, side_key, progress_fn=None):
+		"""Opens the highlighted entry. If that mounts a CP/M disk, the message says so."""
+		panel = app_state[side_key]
+		before = panel.get("vfs_handler") if panel.get("is_in_container") else None
+		result = SharedVFSController._activate_entry(app_state, side_key, progress_fn)
+		handler = panel.get("vfs_handler") if panel.get("is_in_container") else None
+		if handler is not None and handler is not before:
+			note = CPMFileSystem.mount_note(panel)
+			if note:
+				app_state["command_buffer"] = note
+		return result
+
+	@staticmethod
+	def _activate_entry(app_state, side_key, progress_fn=None):
 		"""Unified router handling Enter/Return operations across all interface modes."""
 		panel = app_state[side_key]
 		files = panel.get("file_list", [])
@@ -152,6 +201,14 @@ class SharedVFSController:
 					panel["top_visible_row"] = 0
 					return True
 
+		# === INTERCEPT GATEWAY: FOLDERS INSIDE A ZIP ARCHIVE ===
+		if handler and getattr(handler, "format_type", "") == "ZIP" and handler.change_folder(sel_item):
+			panel["file_list"] = handler.file_list
+			panel["current_path"] = handler.panel_path()
+			panel["highlight_index"] = 0
+			panel["top_visible_row"] = 0
+			return True
+
 		# --- ROUTINE 1: UP-DIRECTORY ("..") NAVIGATION CONTROLLER ---
 		if sel_item["name"] == "..":
 			if panel.get("is_in_container"):
@@ -174,8 +231,10 @@ class SharedVFSController:
 					panel["read_only_container"] = bool(getattr(parent_h, "read_only", False))
 					panel["no_sector_editor"] = bool(getattr(parent_h, "no_sector_editor", False) or getattr(parent_h, "format_type", "") in ("D2M", "D4M", "DHD"))
 					panel["active_partition_prefix"] = ""
-					p_name = getattr(child_h, "parent_vfs_name", "") or getattr(parent_h, "archive_name", "")
+					p_name = getattr(parent_h, "parent_vfs_name", "") or getattr(parent_h, "archive_name", "")
 					panel["current_path"] = f"VFS://{os.path.basename(p_name) if p_name else panel.get('archive_root', '')}"
+					if hasattr(parent_h, "panel_path"):
+						panel["current_path"] = parent_h.panel_path()
 					panel["highlight_index"] = 0
 					panel["top_visible_row"] = 0
 					return True
@@ -222,6 +281,8 @@ class SharedVFSController:
 						clean_sub_path = inner_h.current_path.lstrip("\\")
 						panel["current_path"] = f"{base_vfs}\\{clean_sub_path}"
 					panel["file_list"] = TUIController.mine_dnp_entries(inner_h, inner_h.current_track, inner_h.current_sector)
+					# Copies look in the driver's list for a file with the same name, so it must be the list of this directory
+					vfs_obj.file_list = panel["file_list"]
 					SharedVFSController._sync_dnp_header_label(panel, app_state, inner_h)
 				else:
 					# Non-DNP container (D64, G64, D71, D81, LNX, etc.): pop 1 level if nested, else exit to Host OS
@@ -281,6 +342,8 @@ class SharedVFSController:
 						panel["current_path"] = f"{base_vfs}\\{clean_sub_path}"
 
 					panel["file_list"] = TUIController.mine_dnp_entries(inner_h, inner_h.current_track, inner_h.current_sector)
+					# Copies look in the driver's list for a file with the same name, so it must be the list of this directory
+					vfs_obj.file_list = panel["file_list"]
 					SharedVFSController._sync_dnp_header_label(panel, app_state, inner_h)
 			else:
 				# Native workstation folder or Windows drive dive forward
@@ -303,7 +366,7 @@ class SharedVFSController:
 			return True
 
 		# --- ROUTINE 3: UNIFIED CONTAINER AUTOMATED MOUNT BROKER ---
-		elif VFSDriverRegistry.is_supported(sel_item["name"]):
+		elif VFSDriverRegistry.is_supported(sel_item["name"]) or CPMArchivePlugin.is_packed_item(panel, sel_item):
 			full_img_path = os.path.join(panel["current_path"], sel_item["name"])
 			try:
 				# Track if the parent workspace panel layout is already nested inside a read-only archive
@@ -422,42 +485,38 @@ class BaseVFSHandler:
 		Supports automated save-with-replace mode (force_replace=True) for nested image 
 		saving, and standard verification reporting flags for the file copier loops.
 		"""
-		# Clean the incoming target string name and force standard uppercase matching parity
-		sanitized_target = str(target_name).strip().upper()
-		
-		# Guard boundary check: Ensure the current filesystem handler instance has a populated file array
-		if not hasattr(self, "file_list") or not self.file_list:
+		# Listings show spaces as underscores, so both count as the same character here. Leading ones matter.
+		def name_key(name):
+			return str(name).replace("_", " ").rstrip().upper()
+
+		target_key = name_key(target_name)
+		matches = [
+			item for item in (getattr(self, "file_list", None) or [])
+			if item.get("name") != ".." and name_key(item.get("name", "")) == target_key
+		]
+		if not matches:
 			return {"exists": False, "meta": None, "cleared": False}
-			
-		# Loop across all compiled directory records inside the active browser workspace
-		for item in self.file_list:
-			if item.get("name") == "..":
-				continue
-				
-			current_entry_name = str(item.get("name", "")).strip().upper()
-			
-			# Execute a clean text comparison pass
-			if current_entry_name == sanitized_target:
-				matched_meta = item.get("vfs_meta", item.get("raw_meta"))
-				
-				# --- MODE A: AUTOMATED SAVE WITH REPLACE OVERRIDE ---
-				if force_replace:
-					# Force-purge the entry from our local active listing tracking cache array immediately
-					self.file_list.remove(item)
-					
-					# Invoke your filesystem's native unlinking or delete engine if built
-					if hasattr(self, "delete_virtual_file_by_meta"):
-						self.delete_virtual_file_by_meta(matched_meta)
-					elif hasattr(self, "unlink_file") and callable(self.unlink_file):
-						self.unlink_file(current_entry_name)
-						
-					self.is_dirty = True
-					return {"exists": True, "meta": matched_meta, "cleared": True}
-					
-				# --- MODE B: STANDARD SAFE COPY PROMPT NOTIFICATION ---
-				return {"exists": True, "meta": matched_meta, "cleared": False}
-				
-		return {"exists": False, "meta": None, "cleared": False}
+
+		# Two different names can look alike in a listing: prefer the one with identical bytes on disk
+		def is_exact(item):
+			raw_slot = (item.get("vfs_meta") or {}).get("raw_slot") or b""
+			return bytes(raw_slot[3:19]).rstrip(b"\xA0\x00") == str(target_name).upper().encode("ascii", "replace")
+
+		item = next((entry for entry in matches if is_exact(entry)), matches[0])
+		result = {
+			"exists": True, "meta": item.get("vfs_meta", item.get("raw_meta")),
+			"is_directory": bool(item.get("is_directory")), "cleared": False,
+		}
+		# --- AUTOMATED SAVE WITH REPLACE OVERRIDE (never replaces a directory with a file) ---
+		if force_replace and not result["is_directory"]:
+			self.file_list.remove(item)
+			if hasattr(self, "delete_virtual_file_by_meta"):
+				self.delete_virtual_file_by_meta(result["meta"])
+			elif hasattr(self, "unlink_file") and callable(self.unlink_file):
+				self.unlink_file(str(item.get("name", "")).strip().upper())
+			self.is_dirty = True
+			result["cleared"] = True
+		return result
 
 	def extract_file_bytes(self, vfs_meta_node):
 		raise NotImplementedError

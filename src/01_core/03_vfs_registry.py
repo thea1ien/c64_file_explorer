@@ -14,7 +14,7 @@ class VFSDriverRegistry:
 	@classmethod
 	def instantiate_handler(cls, filename, payload_bytes):
 		_, ext = os.path.splitext(filename.lower())
-		driver_class = cls._REGISTRY.get(ext)
+		driver_class = CPMArchivePlugin if CPMArchivePlugin.handles(filename, payload_bytes) else cls._REGISTRY.get(ext)
 		if driver_class:
 			instance = driver_class(payload_bytes, filename)
 			instance.mount()

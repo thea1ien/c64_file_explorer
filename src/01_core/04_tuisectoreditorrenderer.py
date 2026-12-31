@@ -5,6 +5,7 @@ class TUISectorEditorRenderer:
 		max_rows, max_cols = stdscr.getmaxyx()
 		stdscr.erase()
 		if max_cols < 80 or max_rows < 32:
+			editor_state.pop("mouse_areas", None)
 			stdscr.clear()
 			stdscr.addstr(0, 0, " RESOLUTION WARNING: Terminal size must be at least 80x32 characters for the editor.")
 			stdscr.refresh()
@@ -71,8 +72,11 @@ class TUISectorEditorRenderer:
 		stdscr.addstr(25, 0, "├" + "─" * (max_cols - 2) + "┤")
 
 		stdscr.addstr(26, 2, " COMMAND MENU ACTIONS: ", curses.A_BOLD)
-		stdscr.addstr(26, 26, "[R] Read Sector │ [W] Write Sector │ [J] Context Jump (T/S vectors)")
-		stdscr.addstr(27, 4, "[+] Forward Next │ [-] Backward Prev │ [T] Type Text │ [@] Change Hex Byte")
+		options_1 = "[R] Read Sector │ [W] Write Sector │ [J] Context Jump (T/S vectors)"
+		options_2 = "[+] Forward Next │ [-] Backward Prev │ [T] Type Text │ [@] Change Hex Byte"
+		stdscr.addstr(26, 26, options_1)
+		stdscr.addstr(27, 4, options_2)
+		EditorMouse.sector_areas(editor_state, 7, 58, 7, 1, 1, [(26, 26, options_1), (4, 27, options_2)])
 		stdscr.addstr(28, 4, "[Q] Quit (Exit Editor / Return cleanly to dual explorer panel dashboard panes)")
 
 		stdscr.attron(curses.color_pair(5))

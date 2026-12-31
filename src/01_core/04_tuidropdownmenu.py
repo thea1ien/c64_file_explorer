@@ -51,17 +51,27 @@ class TUIDropDownMenu:
 			if show_sector_editor:
 				handler = true_panel.get("vfs_handler")
 				fmt = getattr(handler, "format_type", "HOST") if handler else "HOST"
-				menu_items = [" Rescan Directory ", " View Sector Editor ", " View BAM Editor "]
+				menu_items = [" Rescan Directory ", " View Sector Editor "]
+				if fmt in DiskValidatorEngine.SUPPORTED_FORMATS: # Archives have no block map
+					menu_items.append(" View BAM Editor ")
 				if fmt == "G64":
 					menu_items.append(" View GCR Stream ")
 				if fmt == "D81":
 					menu_items.append(" Create 1581 Partition ")
 			else:
 				menu_items = [" Rescan Directory "]
+			cpm_label = CPMFileSystem.switch_label(true_panel)
+			if cpm_label:
+				menu_items.append(cpm_label)
+				if CPMFileSystem.boot_source(global_tui_state, current_view_side):
+					menu_items.append(" Copy CP/M System from Other Panel ")
 			if ImageCreatorEngine.is_panel_writable(true_panel):
 				menu_items.append(" Create Image ")
+				menu_items.append(" Create Archive ")
+			if RecoveryDialog.can_recover(true_panel):
+				menu_items.append(" Recover CMD Image ")
 			if CMDPartitionManager.is_cmd_pt_view(true_panel):
-				menu_items.extend([" Create New Partition ", " Delete Partition ", " Partition Cleanup "])
+				menu_items.extend([" Create New Partition ", " Set Default Partition ", " Delete Partition ", " Partition Cleanup "])
 			show_exp, show_imp, _, imp_lbl = DiskCopyEngine.get_partition_xfer_menu_state(global_tui_state, "left" if menu_idx == 0 else "right")
 			if show_exp:
 				menu_items.append(" Export partition to Disk image ")
@@ -76,8 +86,14 @@ class TUIDropDownMenu:
 				menu_items.append(" Validate Disk ")
 			if RenameEngine.can_rename_disk_header(true_panel):
 				menu_items.append(" Rename Disk / ID ")
+			if ImageCreatorEngine.can_format_disk(true_panel):
+				menu_items.append(" Format Disk ")
+			if ViceEngine.enabled() and ViceEngine.mounted_disk(true_panel):
+				menu_items.append(" Open Disk in VICE ")
 		elif menu_idx == 1:
 			menu_items = [" View File ", " Copy File ", " Rename ", " Delete ", " File Info "]
+			if ViceEngine.enabled():
+				menu_items.append(" Run in VICE ")
 		elif menu_idx == 2:
 			menu_items = [" Mount Archive ", " Run Script Macro "]
 		elif menu_idx == 3:
@@ -148,11 +164,17 @@ class TUIDropDownMenu:
 		curr_override = config.get("override_cmd_hd_max_size", False)
 		curr_disable_del_warn = config.get("disable_file_delete_warning", False)
 
+		curr_vice = bool(config.get("vice_support", False))
+		form = FieldForm()
+		path_field = TextField(str(config.get("vice_path", "") or ""), 400, wide=True)
+		vice_seen, vice_note = None, (False, "")
+
 		orig_size_str = str(config.get("custom_cmd_hd_size_str", "8G")).strip().upper()
-		size_input_buffer = list(orig_size_str)
+		size_field = TextField(orig_size_str, 8, str.upper, lambda char: char.isdigit() or char in "MGB")
 		active_row_idx = 0
 
 		while True:
+			form.start(start_x, start_x + box_w)
 			stdscr.attron(curses.color_pair(4))
 			for r in range(box_h):
 				curr_y = start_y + r
@@ -174,33 +196,47 @@ class TUIDropDownMenu:
 			t1 = "[X]" if curr_ext else "[ ]"
 			r1 = f" {t1} Respect CBM file name extensions (.prg/.seq) "
 			s1 = curses.color_pair(3) if active_row_idx == 1 else curses.color_pair(4)
-			stdscr.addstr(start_y + 6, start_x + 4, f"{r1:<{box_w - 8}}", s1)
+			stdscr.addstr(start_y + 5, start_x + 4, f"{r1:<{box_w - 8}}", s1)
 
 			r2 = f" [ ] Default Fallback Filetype Selector: < {curr_type} > "
 			s2 = curses.color_pair(3) if active_row_idx == 2 else curses.color_pair(4)
-			stdscr.addstr(start_y + 8, start_x + 4, f"{r2:<{box_w - 8}}", s2)
+			stdscr.addstr(start_y + 6, start_x + 4, f"{r2:<{box_w - 8}}", s2)
 
 			t3 = "[X]" if curr_override else "[ ]"
 			r3 = f" {t3} Override CMD-HD Max Size Setting "
 			s3 = curses.color_pair(3) if active_row_idx == 3 else curses.color_pair(4)
-			stdscr.addstr(start_y + 10, start_x + 4, f"{r3:<{box_w - 8}}", s3)
+			stdscr.addstr(start_y + 7, start_x + 4, f"{r3:<{box_w - 8}}", s3)
 
-			curr_buffer_str = "".join(size_input_buffer)
-			cursor_prompt = "_" if active_row_idx == 4 else " "
-			r4 = f"		↳ Target Disk Image Max Size: [ {curr_buffer_str}{cursor_prompt} ] "
+			r4 = f"     ↳ Target Disk Image Max Size: [ {size_field.show(8)}] "
 			s4 = curses.color_pair(3) if active_row_idx == 4 else curses.color_pair(4)
 			if not curr_override:
-				stdscr.addstr(start_y + 11, start_x + 4, f"{r4:<{box_w - 8}}", curses.A_DIM | s4)
+				stdscr.addstr(start_y + 8, start_x + 4, f"{r4:<{box_w - 8}}", curses.A_DIM | s4)
 			else:
-				stdscr.addstr(start_y + 11, start_x + 4, f"{r4:<{box_w - 8}}", s4)
+				form.put_text(stdscr, 4, start_x + 4, start_y + 8, f"{r4:<{box_w - 8}}", s4, size_field, active_row_idx == 4)
 
-			help_text = "Accepts 'G' or 'GB' for gigabytes and 'MB' for megabytes."
-			stdscr.addstr(start_y + 13, start_x + 4, f"{help_text:<{box_w - 8}}", curses.color_pair(4) | curses.A_DIM)
+			help_text = "     Accepts 'G' or 'GB' for gigabytes and 'MB' for megabytes."
+			stdscr.addstr(start_y + 9, start_x + 4, f"{help_text:<{box_w - 8}}", curses.color_pair(4) | curses.A_DIM)
 
 			t5 = "[X]" if curr_disable_del_warn else "[ ]"
 			r5 = f" {t5} Disable file delete warning "
 			s5 = curses.color_pair(3) if active_row_idx == 5 else curses.color_pair(4)
-			stdscr.addstr(start_y + 15, start_x + 4, f"{r5:<{box_w - 8}}", s5)
+			stdscr.addstr(start_y + 11, start_x + 4, f"{r5:<{box_w - 8}}", s5)
+
+			vice_path = path_field.text
+			if vice_seen != (curr_vice, vice_path): # Looking for the files on every key press would be slow on a network drive
+				vice_seen = (curr_vice, vice_path)
+				vice_note = ViceEngine.status(vice_path) if curr_vice else (False, "")
+			for row_v, y_v, text_v in (
+				(6, 13, f" {'[X]' if curr_vice else '[ ]'} VICE emulator support "),
+				(7, 14, f"     ↳ Path: [ {path_field.show(43)}] "),
+				(8, 15, "     ↳ [ Browse... ] "),
+			):
+				attr_v = curses.color_pair(3) if active_row_idx == row_v else curses.color_pair(4)
+				form.put_text(
+					stdscr, row_v, start_x + 4, start_y + y_v, f"{text_v:<{box_w - 8}}", attr_v if row_v == 6 or curr_vice else attr_v | curses.A_DIM,
+					path_field if row_v == 7 else None, active_row_idx == 7,
+				)
+			stdscr.addstr(start_y + 16, start_x + 4, f"       {vice_note[1]}"[:box_w - 8].ljust(box_w - 8), curses.color_pair(4) | (0 if vice_note[0] else curses.A_BOLD))
 
 			footer_text = " [UP/DN] Move │ [ENTER/SPACE] Toggle/Edit │ [Q/ESC] Save & Exit "
 			footer_x = start_x + ((box_w - len(footer_text)) // 2)
@@ -209,10 +245,12 @@ class TUIDropDownMenu:
 			stdscr.attroff(curses.color_pair(4))
 			stdscr.refresh()
 
-			popup_key = stdscr.getch()
+			popup_key = EditorMouse.text_getch(stdscr)
 			if popup_key == getattr(curses, "KEY_MOUSE", 409):
 				try:
 					_, mx, my, _, bstate = curses.getmouse()
+					if "press" not in EditorMouse.text_kinds(bstate):
+						continue
 					import time
 					now_m = time.monotonic()
 					if (now_m - global_tui_state.get("_last_settings_click_ts", 0.0)) < 0.25:
@@ -220,14 +258,20 @@ class TUIDropDownMenu:
 					global_tui_state["_last_settings_click_ts"] = now_m
 					row_map = {
 						start_y + 4: 0,
-						start_y + 6: 1,
-						start_y + 8: 2,
-						start_y + 10: 3,
-						start_y + 11: 4,
-						start_y + 15: 5,
+						start_y + 5: 1,
+						start_y + 6: 2,
+						start_y + 7: 3,
+						start_y + 8: 4,
+						start_y + 11: 5,
+						start_y + 13: 6,
 					}
+					if curr_vice:
+						row_map.update({start_y + 14: 7, start_y + 15: 8})
 					if start_x <= mx < start_x + box_w and my in row_map:
 						active_row_idx = row_map[my]
+						form.click(mx, my) # Puts the cursor where a text was clicked
+						if active_row_idx in (4, 7):
+							continue
 						popup_key = 10
 					elif my == start_y + 18 or not (start_x <= mx < start_x + box_w and start_y <= my < start_y + box_h):
 						popup_key = 27
@@ -236,10 +280,17 @@ class TUIDropDownMenu:
 				except Exception:
 					continue
 
+			# In the path field, all letters belong to the path
+			if active_row_idx == 7 and path_field.text_key(popup_key):
+				continue
+			setting_rows = 9 if curr_vice else 7
+
 			if popup_key in [27, ord('q'), ord('Q')]:
+				if curr_mode == "PETSCII" and pygame is None and not tui_offer_pygame_install(stdscr, global_tui_state):
+					curr_mode = "STANDARD"
 				global_tui_state["visual_mode"] = curr_mode
 
-				raw_final_str = "".join(size_input_buffer).strip().upper()
+				raw_final_str = size_field.text.strip().upper()
 				if not raw_final_str:
 					raw_final_str = "8G"
 
@@ -274,24 +325,19 @@ class TUIDropDownMenu:
 					"custom_cmd_hd_size_str": raw_final_str,
 					"custom_cmd_hd_blocks_value": computed_blocks,
 					"disable_file_delete_warning": curr_disable_del_warn,
+					"vice_support": curr_vice,
+					"vice_path": vice_path.strip(),
 				}
 				ConfigurationManager.save_application_settings(saved_payload)
 				break
 
 			elif popup_key in [curses.KEY_UP, ord('w'), ord('W')]:
-				active_row_idx = (active_row_idx - 1) % 6
+				active_row_idx = (active_row_idx - 1) % setting_rows
 			elif popup_key in [curses.KEY_DOWN, ord('s'), ord('S')]:
-				active_row_idx = (active_row_idx + 1) % 6
-
-			elif active_row_idx == 4 and curr_override and (popup_key in [8, 127, 263, curses.KEY_BACKSPACE] or (0 <= popup_key < 256 and chr(popup_key) in ['\x08', '\x7f'])):
-				if size_input_buffer:
-					size_input_buffer.pop()
+				active_row_idx = (active_row_idx + 1) % setting_rows
 
 			elif active_row_idx == 4 and curr_override:
-				is_digit = (48 <= popup_key <= 57)
-				is_valid_alpha = (popup_key in [ord('m'), ord('M'), ord('g'), ord('G'), ord('b'), ord('B')])
-				if (is_digit or is_valid_alpha) and len(size_input_buffer) < 8:
-					size_input_buffer.append(chr(popup_key).upper())
+				size_field.text_key(popup_key)
 
 			elif popup_key in (10, 13, 32):
 				if active_row_idx == 0:
@@ -304,6 +350,10 @@ class TUIDropDownMenu:
 					curr_override = not curr_override
 				elif active_row_idx == 5:
 					curr_disable_del_warn = not curr_disable_del_warn
+				elif active_row_idx == 6:
+					curr_vice = not curr_vice
+				elif active_row_idx == 8:
+					path_field.text = tui_browse_vice(stdscr, vice_path) or vice_path
 
 
 	@staticmethod
@@ -332,8 +382,8 @@ class TUIDropDownMenu:
 			h_no_se = getattr(handler, "no_sector_editor", False) if handler else False
 
 			rows = [
-				("Target Panel Side", f"< {inspect_side.upper()} >	(Press ENTER/SPACE to switch)", True),
-				("panel['is_in_container']", str(p.get("is_in_container", False)), True),
+				("Target Panel Side", f"< {inspect_side.upper()} >  (Press ENTER/SPACE to switch)", True),
+				("panel['is_in_container']", str(p.get("is_in_container", False)), False),
 				("panel['read_only_container']", str(p.get("read_only_container", False)), True),
 				("panel['no_sector_editor']", str(p.get("no_sector_editor", False)), True),
 				("handler.read_only", str(h_ro), handler is not None),
@@ -378,7 +428,7 @@ class TUIDropDownMenu:
 			elif key in (10, 13, curses.KEY_ENTER, ord(' ')):
 				if selected_row == 0:
 					inspect_side = "right" if inspect_side == "left" else "left"
-				elif selected_row in (1, 2, 3):
+				elif selected_row in (2, 3): # Changing is_in_container by hand would leave the panel half mounted
 					k = toggle_keys[selected_row - 1]
 					p[k] = not bool(p.get(k, False))
 				elif selected_row == 4 and handler is not None:

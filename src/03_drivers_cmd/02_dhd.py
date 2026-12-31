@@ -101,7 +101,7 @@ class DHDFileSystemPlugin(BaseVFSHandler):
 				# THE SAFE HARDWARE ENFORCEMENT: Honor the exact raw physical LBA sector boundaries from your real drive dump! [1.13]
 				total_hardware_blocks = parsed_device_blocks
 
-		self.disk_label_msg = '0 "cmd hd		  " hd 1h'
+		self.disk_label_msg = '0 "cmd hd          " hd 1h'
 		
 		# --- PHASE 3: SWEEP THE 32 CONTIGUOUS MASTER PARTITION SECTORS ---
 		p_count = 0 
@@ -165,7 +165,8 @@ class DHDFileSystemPlugin(BaseVFSHandler):
 						total_allocated_blocks += total_blocks
 				
 				part_node = {
-					"index": p_count, "name": p_name, "type_flag": p_type, "type_string": type_str,
+					"index": p_count, "number": (sec_step * 8) + slot_idx,
+					"name": p_name, "type_flag": p_type, "type_string": type_str,
 					"start_lba": start_lba, "blocks_count": total_blocks,
 					"byte_start": start_lba * 512, "byte_length": total_blocks * 512
 				}
@@ -181,29 +182,10 @@ class DHDFileSystemPlugin(BaseVFSHandler):
 				})
 				p_count += 1
 				
-		# --- DHD CAPACITY ALLOCATION FORENSIC LOGGER ---
-		# We dump the raw parameters to an external text file to catch any value drift or index clamping!
-		try:
-			with open("dhd_capacity_trace.txt", "w") as diag_file:
-				diag_file.write("=== CMD DHD DRIVE PLATTER CAPACITY AUDIT PASS ===\n")
-				diag_file.write(f"Raw len(self.payload) Size : {len(self.payload)} Bytes\n")
-				diag_file.write(f"Fallback File Blocks Count  : {len(self.payload) // 512} Blocks\n\n")
-				
-				diag_file.write("--- Zone 2 Platter Size Registers Extracted ---\n")
-				diag_file.write(f"Raw MSB Byte	(Offset 0x138): {max_platter_msb} (0x{max_platter_msb:02X})\n")
-				diag_file.write(f"Raw Middle Byte (Offset 0x170): {max_platter_mid} (0x{max_platter_mid:02X})\n")
-				diag_file.write(f"Raw LSB Byte	(Offset 0x1A8): {max_platter_lsb} (0x{max_platter_lsb:02X})\n")
-				diag_file.write(f"Calculated 24-Bit Max Blocks: {total_hardware_blocks}\n\n")
-				
-				diag_file.write("--- Accumulator Results ---\n")
-				diag_file.write(f"Total Allocated Blocks Sum  : {total_allocated_blocks}\n")
-				diag_file.write(f"Raw Theoretical Difference  : {total_hardware_blocks - total_allocated_blocks}\n")
-		except Exception as trace_err:
-			pass
-
 		# --- REALLOCATION CAPACITY POOL FLUSH ---
 		free_blocks_pool = max(0, total_hardware_blocks - total_allocated_blocks)
 		self.free_sectors_count = free_blocks_pool * 2
+		CMDPartitionManager.mark_default_partition(self, config_base_offset + 0x100)
 		
 		return True
 		

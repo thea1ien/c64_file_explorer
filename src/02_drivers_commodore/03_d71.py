@@ -278,6 +278,7 @@ class D71FileSystemPlugin(BaseVFSHandler):
 					elif type_flags == 3: type_lbl = "USR"
 					elif type_flags == 4: type_lbl = "REL"
 					else: type_lbl = "DEL"
+					type_lbl = GEOSEngine.file_label(self, entry_bytes) or type_lbl
 					
 					if (ftype_raw & 0x80):
 						type_lbl = type_lbl
@@ -395,6 +396,7 @@ class D71FileSystemPlugin(BaseVFSHandler):
 		bam_mgr = BAMManager(self)
 		cur_t = int(vfs_meta_node.get("track", 0))
 		cur_s = int(vfs_meta_node.get("sector", 0))
+		GEOSEngine.free_linked_chains(self, bam_mgr, vfs_meta_node.get("raw_slot"))
 		visited = set()
 
 		while cur_t > 0 and (cur_t, cur_s) not in visited:
@@ -422,6 +424,15 @@ class D71FileSystemPlugin(BaseVFSHandler):
 
 		self.file_list = self.list_directory()
 		return True
+
+	def is_geos_formatted(self):
+		return GEOSEngine.is_disk_formatted(self)
+
+	def write_geos_file(self, filename, cvt_bytes, convert_disk=False):
+		"""Writes a .CVT stream as a native GEOS GSEQ/VLIR file, optionally GEOS-formatting the disk first."""
+		result = GEOSEngine.write_file(self, filename, cvt_bytes, convert_disk)
+		self.file_list = self.list_directory()
+		return result
 
 	def write_file(self, filename, raw_bytes, file_type="PRG"):
 		"""Writes a flat CBM file (PRG/SEQ/USR) into the double-sided D71 image with interleave + fallback."""

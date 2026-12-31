@@ -23,6 +23,17 @@ class PygameVisualEngine:
 		return screencodes
 		
 	@staticmethod
+	def format_file_row(item):
+		"""One line of a file panel. The types of PC files and folders are the same as in text mode."""
+		kind = item.get("type_display")
+		if kind == "UP-DIR" or (not kind and item.get("is_directory")):
+			kind = "DIR"
+		elif not kind:
+			kind = "CBM" if item.get("is_virtual_container") else "FILE"
+		mark = ">" if item.get("is_default_partition") else " "
+		return f"{mark}{item['name'][:18]:<18} │ {kind[:4]:<4} │ {str(item.get('size_display', '0'))[:9]:>7}"
+
+	@staticmethod
 	def launch_graphical_mirror(global_tui_state, stdscr):
 		"""Spawns an interactive mirror environment displaying dual panels natively inside Pygame."""
 		global sys
@@ -57,7 +68,10 @@ class PygameVisualEngine:
 			global_tui_state["command_buffer"] = f"C64 GRAPHICS FAULT: {str(font_load_err)}"
 			c64_font_obj = pygame.font.SysFont("monospace", 14, bold=True)
 
-		font_obj = pygame.font.SysFont("monospace", 14, bold=True)
+		# The font a Mac gives for "monospace" has no line characters. Courier New has, and is what Windows gives
+		font_obj = pygame.font.SysFont("couriernew,menlo" if sys.platform == "darwin" else "monospace", 14, bold=True)
+		# How far apart the letters are drawn. The size of a single letter can be larger than that
+		letter_w = max(1, round((font_obj.size("0" * 20)[0] - font_obj.size("0" * 10)[0]) / 10))
 		clock = pygame.time.Clock()
 		
 		def pg_show_copy_progress(cur_num, total_num, filename):
@@ -80,7 +94,7 @@ class PygameVisualEngine:
 			screen.blit(font_obj.render(title, True, (255, 255, 85)), (px + char_w * 2, py + char_h))
 			for idx_l, l_txt in enumerate(lines):
 				screen.blit(font_obj.render(l_txt[:64], True, (255, 255, 255)), (px + char_w * 2, py + char_h * (3 + idx_l)))
-			screen.blit(font_obj.render(" [Y] Yes	   [N / ESC] No ", True, (255, 255, 85)), (px + char_w * 2, py + char_h * (4 + len(lines))))
+			screen.blit(font_obj.render(" [Y] Yes      [N / ESC] No ", True, (255, 255, 85)), (px + char_w * 2, py + char_h * (4 + len(lines))))
 			pygame.display.flip()
 			while True:
 				for ev in pygame.event.get():
@@ -96,15 +110,46 @@ class PygameVisualEngine:
 						if ev.key == pygame.K_y: return True
 						if ev.key in (pygame.K_n, pygame.K_ESCAPE): return False
 
+		def pg_prompt_overwrite(filename):
+			"""Asks what to do with a file that already exists. Returns "REPLACE", "SKIP" or "CANCEL"."""
+			px, py, pw, ph = char_w * 6, char_h * 9, char_w * 68, char_h * 7
+			options = " [R] Replace   [S] Skip   [ESC/C] Cancel "
+			pygame.draw.rect(screen, (136, 0, 0), (px, py, pw, ph))
+			pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
+			screen.blit(font_obj.render(f"DUPLICATE FILE: '{filename[:44]}'", True, (255, 255, 85)), (px + char_w * 2, py + char_h))
+			screen.blit(font_obj.render("File already exists in destination panel.", True, (255, 255, 255)), (px + char_w * 2, py + char_h * 3))
+			screen.blit(font_obj.render(options, True, (255, 255, 85)), (px + char_w * 2, py + char_h * 5))
+			pygame.display.flip()
+			while True:
+				for ev in pygame.event.get():
+					if ev.type == pygame.QUIT:
+						return "CANCEL"
+					if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1 and py + char_h * 5 <= ev.pos[1] < py + char_h * 6:
+						col = (ev.pos[0] - px) // char_w - 2
+						if 0 <= col < len(options):
+							return "REPLACE" if col < options.index("[S]") else "SKIP" if col < options.index("[ESC") else "CANCEL"
+					if ev.type == pygame.KEYDOWN:
+						if ev.key == pygame.K_r:
+							return "REPLACE"
+						if ev.key == pygame.K_s:
+							return "SKIP"
+						if ev.key in (pygame.K_c, pygame.K_ESCAPE):
+							return "CANCEL"
+				clock.tick(30)
+
 		def pg_create_image_wizard(target_side):
 			panel = global_tui_state[target_side]
 			all_specs, free_b, _ = ImageCreatorEngine.get_all_formats_with_fit(panel)
 
 			fmt_idx = next((i for i, s in enumerate(all_specs) if s["can_fit"]), 0)
 			active_field = 0
-			fname_buf, label_buf, id_buf = [], list("NEW DISK"), list("2A")
+			form = FieldForm()
+			name_field = TextField("", 24, allowed=lambda char: char not in '\\/:*?"<>|')
+			label_field = TextField("NEW DISK", 16, str.upper)
+			id_field = TextField("2A", 2, str.upper)
 			dnp_tracks = min(255, max(2, free_b // 65536))
-			dhd_mb_buf, dhd_res_buf = list("20MB"), list("384")
+			size_field = TextField("20MB", 8, str.upper, lambda char: char.isdigit() or char in "KMGB")
+			res_field = TextField("384", 5, allowed=str.isdigit)
 			dhd_dynamic = True
 			err_msg = ""
 			px, py, pw, ph = char_w * 6, char_h * 6, char_w * 68, char_h * 18
@@ -116,56 +161,63 @@ class PygameVisualEngine:
 				ext_suffix = "." + ext.lower()
 
 				rows = [
-					(0, f" Format	  : < {spec['label']} > "),
-					(1, f" File Name  : [ {''.join(fname_buf):<16} ]{ext_suffix} "),
+					(0, f" Format     : < {spec['label']} > ", None),
+					(1, f" File Name  : [ {name_field.show(24)}]{ext_suffix} ", name_field),
 				]
-				if ext not in ("D2M", "D4M", "DHD"):
-					rows.append((2, f" Disk Label : [ {''.join(label_buf)} ] "))
-					rows.append((3, f" Disk ID	  : [ {''.join(id_buf)} ] "))
+				if ext not in ("D2M", "D4M", "DHD") and not spec.get("cpm"):
+					rows.append((2, f" Disk Label : [ {label_field.show(16)}] ", label_field))
+					rows.append((3, f" Disk ID    : [ {id_field.show(2)}] ", id_field))
 				if ext == "DNP":
 					max_t = min(255, max(2, free_b // 65536))
 					dnp_tracks = max(2, min(max_t, dnp_tracks))
 					file_cbm_blks = (dnp_tracks * 65536 + 253) // 254
 					inner_free_blks = max(0, (dnp_tracks * 256) - 64)
-					rows.append((4, f" Tracks	  : < {dnp_tracks:>3} > (2-{max_t} | {file_cbm_blks}B file, {inner_free_blks} free) "))
+					rows.append((4, f" Tracks     : < {dnp_tracks:>3} > (2-{max_t} | {file_cbm_blks}B file, {inner_free_blks} free) ", None))
 				elif ext == "DHD":
-					rows.append((4, f" Drive Size : [ {''.join(dhd_mb_buf)} ] (75KB - 8G) "))
-					rows.append((5, f" Sys Start  : [ {''.join(dhd_res_buf)} ] (128-blk step, 384=def) "))
+					rows.append((4, f" Drive Size : [ {size_field.show(8)}] (75KB - 8G) ", size_field))
+					rows.append((5, f" Sys Start  : [ {res_field.show(5)}] (128-blk step, 384=def) ", res_field))
 					mode_lbl = "Dynamic (Expanding)" if dhd_dynamic else "Full Size (Pre-allocated)"
-					rows.append((6, f" Image Mode : < {mode_lbl} > "))
+					rows.append((6, f" Image Mode : < {mode_lbl} > ", None))
 
 				valid_fields = [0] if not can_fit else [r[0] for r in rows]
 				if active_field not in valid_fields:
 					active_field = 0
 
+				form.start(px, px + pw)
 				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
 				pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
 				screen.blit(font_obj.render(f" CREATE DISK IMAGE ({target_side.upper()} PANEL) ", True, (255, 255, 85)), (px + char_w * 2, py + char_h))
 				screen.blit(font_obj.render("-" * 64, True, (170, 255, 238)), (px + char_w * 2, py + char_h * 2))
 
-				for idx, (f_id, txt) in enumerate(rows):
+				for idx, (f_id, txt, field) in enumerate(rows):
 					ry = py + char_h * (4 + idx)
 					if not can_fit and f_id != 0:
 						screen.blit(font_obj.render(txt[:64], True, (130, 130, 155)), (px + char_w * 2, ry))
 					elif active_field == f_id:
 						pygame.draw.rect(screen, (255, 255, 255), (px + char_w * 2, ry, pw - char_w * 4, char_h))
-						screen.blit(font_obj.render(txt[:64], True, (0, 0, 0)), (px + char_w * 2, ry))
+						form.put_pygame(screen, font_obj, f_id, px + char_w * 2, ry, txt[:64], (0, 0, 0), letter_w, char_h, field, True)
 					else:
-						screen.blit(font_obj.render(txt[:64], True, (255, 255, 255)), (px + char_w * 2, ry))
+						form.put_pygame(screen, font_obj, f_id, px + char_w * 2, ry, txt[:64], (255, 255, 255), letter_w, char_h, field)
 
 				if not can_fit:
 					screen.blit(font_obj.render(f" {spec['req_text'][:62]}", True, (255, 119, 119)), (px + char_w * 2, py + char_h * 12))
-				elif ext == "DHD" and int("".join(dhd_res_buf) or "0") < 384:
+				elif spec.get("cpm"):
+					screen.blit(font_obj.render(f" {ImageCreatorEngine.CPM_HINT}", True, (170, 255, 238)), (px + char_w * 2, py + char_h * 12))
+				elif ext == "DHD" and int(res_field.text or "0") < 384:
 					screen.blit(font_obj.render(" Warning: < 384 reserved blocks may fail in VICE.", True, (255, 255, 85)), (px + char_w * 2, py + char_h * 12))
 				if err_msg:
 					screen.blit(font_obj.render(f" {err_msg[:62]}", True, (255, 119, 119)), (px + char_w * 2, py + char_h * 13))
 
 				screen.blit(font_obj.render(" [UP/DN] Field | [L/R] Opt | [ENTER] Create | [ESC] Cancel ", True, (170, 255, 255)), (px + char_w * 3, py + char_h * 15))
+				form.footer(px + char_w * 3, py + char_h * 15, " [UP/DN] Field | [L/R] Opt | [ENTER] Create | [ESC] Cancel ")
 				pygame.display.flip()
 
 				for ev in pygame.event.get():
 					if ev.type == pygame.QUIT:
 						return False
+					ev, clicked = form.read_pygame(ev, letter_w, char_h)
+					if clicked is not None:
+						active_field = clicked
 					if ev.type == pygame.KEYDOWN:
 						err_msg = ""
 						if ev.key == pygame.K_ESCAPE:
@@ -192,19 +244,13 @@ class PygameVisualEngine:
 							else:
 								dnp_tracks = 2 if dnp_tracks >= max_t else (dnp_tracks + 1)
 						elif active_field == 5 and ext == "DHD" and ev.key in (pygame.K_LEFT, pygame.K_RIGHT):
-							cur_s = (int("".join(dhd_res_buf) or "384") // 128) * 128
+							cur_s = (int(res_field.text or "384") // 128) * 128
 							cur_s = max(0, cur_s + (-128 if ev.key == pygame.K_LEFT else 128))
-							dhd_res_buf[:] = list(str(cur_s))
+							res_field.text = str(cur_s)
 						elif active_field == 6 and ext == "DHD" and ev.key in (pygame.K_LEFT, pygame.K_RIGHT, pygame.K_SPACE):
 							dhd_dynamic = not dhd_dynamic
-						elif ev.key == pygame.K_BACKSPACE:
-							buf_map = {1: fname_buf, 2: label_buf, 3: id_buf, 5: dhd_res_buf}
-							if ext == "DHD":
-								buf_map[4] = dhd_mb_buf
-							if active_field in buf_map and buf_map[active_field]:
-								buf_map[active_field].pop()
 						elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
-							raw_fn = "".join(fname_buf).strip()
+							raw_fn = name_field.text.strip()
 							if not raw_fn:
 								err_msg = "ERROR: Please enter a file name first."
 								continue
@@ -215,9 +261,11 @@ class PygameVisualEngine:
 								err_msg = "ERROR: Please enter a file name first."
 								continue
 
-							lbl = "".join(label_buf).strip() or "NEW DISK"
-							did = ("".join(id_buf).strip() or spec["dos_ver"])[:2]
-							if ext == "D64":
+							lbl = label_field.text.strip() or "NEW DISK"
+							did = (id_field.text.strip() or spec["dos_ver"])[:2]
+							if spec.get("cpm"):
+								img_bytes = CPMFileSystem.build_image(spec["cpm"])
+							elif ext == "D64":
 								img_bytes = ImageCreatorEngine.build_d64_bytes(lbl, did)
 							elif ext == "G64":
 								img_bytes = ImageCreatorEngine.build_g64_bytes(lbl, did)
@@ -231,11 +279,11 @@ class PygameVisualEngine:
 								img_bytes = ImageCreatorEngine.build_cmd_container_bytes(ext, lbl)
 							else:
 								avail_limit = free_b if panel.get("is_in_container") else ((16777213 * 512) if dhd_dynamic else free_b)
-								ok_sz, blocks_val, sz_err = ImageCreatorEngine.validate_dhd_size("".join(dhd_mb_buf), avail_limit, (int("".join(dhd_res_buf) or "384") // 128) * 128)
+								ok_sz, blocks_val, sz_err = ImageCreatorEngine.validate_dhd_size(size_field.text, avail_limit, (int(res_field.text or "384") // 128) * 128)
 								if not ok_sz:
 									err_msg = sz_err
 									continue
-								res_v = (int("".join(dhd_res_buf) or "384") // 128) * 128
+								res_v = (int(res_field.text or "384") // 128) * 128
 								img_bytes = None
 
 							raw_fn += ext_dot
@@ -275,18 +323,85 @@ class PygameVisualEngine:
 								FileCopyEngine._refresh_panel_view(panel)
 							pygame.event.clear()
 							return True
-						elif ev.unicode and ev.unicode.isprintable():
-							ch = ev.unicode
-							if active_field == 1 and len(fname_buf) < 24 and ch not in '\\/:*?"<>|':
-								fname_buf.append(ch)
-							elif active_field == 2 and len(label_buf) < 16:
-								label_buf.append(ch.upper())
-							elif active_field == 3 and len(id_buf) < 2:
-								id_buf.append(ch.upper())
-							elif active_field == 4 and ext == "DHD" and (ch.isdigit() or ch.upper() in ("K", "M", "G", "B")) and len(dhd_mb_buf) < 8:
-								dhd_mb_buf.append(ch.upper())
-							elif active_field == 5 and ext == "DHD" and ch.isdigit() and len(dhd_res_buf) < 5:
-								dhd_res_buf.append(ch)
+						else:
+							field = next((row[2] for row in rows if row[0] == active_field), None)
+							if field:
+								field.pygame_key(ev)
+
+		def pg_choose_disk_id(choices):
+			"""Asks which of a 4-pack's two disk IDs the .D64 gets. Returns the ID bytes, or None if cancelled."""
+			sel = 0
+			px, py, pw, ph = char_w * 6, char_h * 6, char_w * 68, char_h * 14
+			while True:
+				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
+				pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
+				screen.blit(font_obj.render(f" {DISK_ID_CHOICE_TITLE}", True, (255, 255, 85)), (px + char_w * 2, py + char_h))
+				screen.blit(font_obj.render("-" * 64, True, (170, 255, 238)), (px + char_w * 2, py + char_h * 2))
+				for row, txt in enumerate(DISK_ID_CHOICE_TEXT):
+					screen.blit(font_obj.render(f" {txt}", True, (255, 255, 255)), (px + char_w * 2, py + char_h * (3 + row)))
+				for row, (_, txt) in enumerate(choices):
+					ry = py + char_h * (8 + row)
+					if row == sel:
+						pygame.draw.rect(screen, (255, 255, 255), (px + char_w * 2, ry, pw - char_w * 4, char_h))
+					screen.blit(font_obj.render(f" {txt}"[:64], True, (0, 0, 0) if row == sel else (255, 255, 255)), (px + char_w * 2, ry))
+				screen.blit(font_obj.render(" [UP/DN] Select | [ENTER] Copy with this ID | [ESC] Cancel ", True, (170, 255, 255)), (px + char_w * 2, py + char_h * 12))
+				pygame.display.flip()
+				for ev in pygame.event.get():
+					if ev.type == pygame.QUIT:
+						return None
+					if ev.type == pygame.KEYDOWN:
+						if ev.key == pygame.K_ESCAPE:
+							return None
+						if ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+							return choices[sel][0]
+						if ev.key == pygame.K_UP:
+							sel = max(0, sel - 1)
+						elif ev.key == pygame.K_DOWN:
+							sel = min(len(choices) - 1, sel + 1)
+				clock.tick(30)
+
+		def pg_choose_default_partition(handler, title, start_id=None, exclude_id=None):
+			"""Lets the user pick the partition the drive starts in. Returns its id, or None if cancelled."""
+			choices = CMDPartitionManager.get_default_choices(handler, exclude_id)
+			if not choices:
+				return None
+			ids = [c[0] for c in choices]
+			current = getattr(handler, "default_partition_id", None)
+			sel = ids.index(start_id) if start_id in ids else ids.index(current) if current in ids else 0
+			vis, top = 10, 0
+			px, py, pw, ph = char_w * 6, char_h * 6, char_w * 68, char_h * 18
+			while True:
+				top = max(0, min(top, sel), sel - vis + 1)
+				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
+				pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
+				screen.blit(font_obj.render(f" {title}"[:64], True, (255, 255, 85)), (px + char_w * 2, py + char_h))
+				screen.blit(font_obj.render("-" * 64, True, (170, 255, 238)), (px + char_w * 2, py + char_h * 2))
+				for row, (_, txt) in enumerate(choices[top : top + vis]):
+					ry = py + char_h * (4 + row)
+					is_cur = (top + row == sel)
+					if is_cur:
+						pygame.draw.rect(screen, (255, 255, 255), (px + char_w * 2, ry, pw - char_w * 4, char_h))
+					screen.blit(font_obj.render(f" {txt}"[:64], True, (0, 0, 0) if is_cur else (255, 255, 255)), (px + char_w * 2, ry))
+				screen.blit(font_obj.render(f" {sel + 1} of {len(choices)}" + ("   (> = current default)" if current in ids else ""), True, (170, 255, 238)), (px + char_w * 2, py + char_h * 14))
+				screen.blit(font_obj.render(" [UP/DN] Select | [ENTER] Set as Default | [ESC] Cancel ", True, (170, 255, 255)), (px + char_w * 2, py + char_h * 16))
+				pygame.display.flip()
+				for ev in pygame.event.get():
+					if ev.type == pygame.QUIT:
+						return None
+					if ev.type == pygame.KEYDOWN:
+						if ev.key == pygame.K_ESCAPE:
+							return None
+						if ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+							return ids[sel]
+						if ev.key == pygame.K_UP:
+							sel = max(0, sel - 1)
+						elif ev.key == pygame.K_DOWN:
+							sel = min(len(ids) - 1, sel + 1)
+						elif ev.key == pygame.K_PAGEUP:
+							sel = max(0, sel - vis)
+						elif ev.key == pygame.K_PAGEDOWN:
+							sel = min(len(ids) - 1, sel + vis)
+				clock.tick(30)
 
 		def pg_cmd_partition_wizard(target_side):
 			panel = global_tui_state[target_side]
@@ -302,8 +417,9 @@ class PygameVisualEngine:
 
 			max_nat_cbm = min(65280, (max_gap // 256) * 256)
 			t_idx, active_field = 0, 0
-			name_buf = []
-			size_buf = list(str(max(512, max_nat_cbm)))
+			form = FieldForm()
+			name_field = TextField("", 16, str.upper)
+			size_field = TextField(str(max(512, max_nat_cbm)), 8, allowed=str.isdigit)
 			err_msg = ""
 			px, py, pw, ph = char_w * 7, char_h * 7, char_w * 66, char_h * 16
 
@@ -314,6 +430,7 @@ class PygameVisualEngine:
 				max_field = 1 if fixed_b is not None else 2
 				active_field = min(active_field, max_field)
 
+				form.start(px, px + pw)
 				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
 				pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
 				screen.blit(font_obj.render(f" CREATE CMD PARTITION ({getattr(handler, 'format_type', '')}) ", True, (255, 255, 85)), (px + char_w * 2, py + char_h))
@@ -323,33 +440,37 @@ class PygameVisualEngine:
 				if fixed_b is not None:
 					size_disp = f"{fixed_b} CBM blocks (Fixed)"
 				elif is_nat:
-					size_disp = f"< {''.join(size_buf)} > CBM blks (512-{max_nat_cbm}, 256/trk)"
+					size_disp = f"< {size_field.text} > CBM blks (512-{max_nat_cbm}, 256/trk)"
 				else:
-					size_disp = f"[ {''.join(size_buf)} ] CBM blocks (2-{max_gap})"
+					size_disp = f"[ {size_field.show(8)}] CBM blocks (2-{max_gap})"
 
 				rows = [
-					(0, f" Type : < {spec['label']} > "),
-					(1, f" Name : [ {''.join(name_buf):<16} ] "),
-					(2, f" Size : {size_disp} "),
+					(0, f" Type : < {spec['label']} > ", None),
+					(1, f" Name : [ {name_field.show(16)}] ", name_field),
+					(2, f" Size : {size_disp} ", size_field if fixed_b is None and not is_nat else None),
 				]
 
-				for idx, (f_id, txt) in enumerate(rows):
+				for idx, (f_id, txt, field) in enumerate(rows):
 					ry = py + char_h * (5 + idx)
 					if active_field == f_id:
 						pygame.draw.rect(screen, (255, 255, 255), (px + char_w * 2, ry, pw - char_w * 4, char_h))
-						screen.blit(font_obj.render(txt[:62], True, (0, 0, 0)), (px + char_w * 2, ry))
+						form.put_pygame(screen, font_obj, f_id, px + char_w * 2, ry, txt[:62], (0, 0, 0), letter_w, char_h, field, True)
 					else:
-						screen.blit(font_obj.render(txt[:62], True, (255, 255, 255)), (px + char_w * 2, ry))
+						form.put_pygame(screen, font_obj, f_id if f_id <= max_field else None, px + char_w * 2, ry, txt[:62], (255, 255, 255), letter_w, char_h, field)
 
 				if err_msg:
 					screen.blit(font_obj.render(f" {err_msg[:60]}", True, (255, 119, 119)), (px + char_w * 2, py + char_h * 10))
 
 				screen.blit(font_obj.render(" [UP/DN] Field | [L/R] Adjust | [ENTER] Create | [ESC] Cancel ", True, (170, 255, 255)), (px + char_w * 2, py + char_h * 13))
+				form.footer(px + char_w * 2, py + char_h * 13, " [UP/DN] Field | [L/R] Adjust | [ENTER] Create | [ESC] Cancel ")
 				pygame.display.flip()
 
 				for ev in pygame.event.get():
 					if ev.type == pygame.QUIT:
 						return False
+					ev, clicked = form.read_pygame(ev, letter_w, char_h)
+					if clicked is not None:
+						active_field = clicked
 					if ev.type == pygame.KEYDOWN:
 						err_msg = ""
 						if ev.key == pygame.K_ESCAPE:
@@ -363,31 +484,26 @@ class PygameVisualEngine:
 							t_idx = (t_idx + (-1 if ev.key == pygame.K_LEFT else 1)) % len(allowed)
 							new_short = allowed[t_idx]["short"]
 							if new_short == "NAT":
-								size_buf = list(str(max(512, max_nat_cbm)))
+								size_field.text = str(max(512, max_nat_cbm))
 							elif allowed[t_idx]["fixed_cbm"] is None:
-								size_buf = list(str(min(256, max_gap)))
+								size_field.text = str(min(256, max_gap))
 						elif active_field == 2 and is_nat and ev.key in (pygame.K_LEFT, pygame.K_RIGHT, pygame.K_SPACE):
 							if max_nat_cbm >= 512:
-								cur_cbm = max(512, min(max_nat_cbm, (int("".join(size_buf) or str(max_nat_cbm)) // 256) * 256))
+								cur_cbm = max(512, min(max_nat_cbm, (int(size_field.text or str(max_nat_cbm)) // 256) * 256))
 								if ev.key == pygame.K_LEFT:
 									cur_cbm = max_nat_cbm if cur_cbm <= 512 else (cur_cbm - 256)
 								else:
 									cur_cbm = 512 if cur_cbm >= max_nat_cbm else (cur_cbm + 256)
-								size_buf = list(str(cur_cbm))
-						elif ev.key == pygame.K_BACKSPACE:
-							if active_field == 1 and name_buf:
-								name_buf.pop()
-							elif active_field == 2 and fixed_b is None and not is_nat and size_buf:
-								size_buf.pop()
+								size_field.text = str(cur_cbm)
 						elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
-							p_name = "".join(name_buf).strip()
+							p_name = name_field.text.strip()
 							if not p_name:
 								err_msg = "ERROR: Please enter a partition name first."
 								continue
 							if is_nat and max_nat_cbm < 512:
 								err_msg = "ERROR: Needs >= 512 CBM blocks (2 tracks) for Native."
 								continue
-							req_blks = fixed_b if fixed_b is not None else int("".join(size_buf) or "0")
+							req_blks = fixed_b if fixed_b is not None else int(size_field.text or "0")
 							if req_blks > max_gap:
 								err_msg = f"ERROR: Needs {req_blks} CBM blks (max gap is {max_gap})."
 								continue
@@ -398,12 +514,8 @@ class PygameVisualEngine:
 							FileCopyEngine._refresh_panel_view(panel)
 							global_tui_state["command_buffer"] = msg
 							return True
-						elif ev.unicode and ev.unicode.isprintable():
-							ch = ev.unicode
-							if active_field == 1 and len(name_buf) < 16:
-								name_buf.append(ch.upper())
-							elif active_field == 2 and fixed_b is None and not is_nat and ch.isdigit() and len(size_buf) < 8:
-								size_buf.append(ch)
+						elif rows[active_field][2]:
+							rows[active_field][2].pygame_key(ev)
 
 		def pg_make_subdir_wizard(target_side):
 			panel = global_tui_state[target_side]
@@ -417,40 +529,40 @@ class PygameVisualEngine:
 
 			max_len = 16 if mode == "DNP" else 48
 			title_lbl = " CREATE NATIVE SUBDIRECTORY (DNP) " if mode == "DNP" else " CREATE HOST OS FOLDER "
-			name_buf = []
+			form = FieldForm()
+			name_field = TextField("", max_len, str.upper if mode == "DNP" else None, lambda char: char not in '\\/:*?"<>|')
 			err_msg = ""
 			px, py, pw, ph = char_w * 9, char_h * 9, char_w * 62, char_h * 11
 
 			while True:
+				form.start(px, px + pw)
 				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
 				pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
 				screen.blit(font_obj.render(title_lbl, True, (255, 255, 85)), (px + char_w * 2, py + char_h))
 				screen.blit(font_obj.render("-" * 58, True, (170, 255, 238)), (px + char_w * 2, py + char_h * 2))
 
-				disp_nm = "".join(name_buf)[-36:]
 				ry = py + char_h * 4
 				pygame.draw.rect(screen, (255, 255, 255), (px + char_w * 2, ry, pw - char_w * 4, char_h))
-				screen.blit(font_obj.render(f" Folder Name : [ {disp_nm:<36} ] ", True, (0, 0, 0)), (px + char_w * 2, ry))
+				form.put_pygame(screen, font_obj, 0, px + char_w * 2, ry, f" Folder Name : [ {name_field.show(36)}] ", (0, 0, 0), letter_w, char_h, name_field, True)
 
 				if err_msg:
 					screen.blit(font_obj.render(f" {err_msg[:56]}", True, (255, 119, 119)), (px + char_w * 2, py + char_h * 6))
 
 				screen.blit(font_obj.render(" [ENTER] Create | [ESC] Cancel ", True, (170, 255, 255)), (px + char_w * 15, py + char_h * 8))
+				form.footer(px + char_w * 15, py + char_h * 8, " [ENTER] Create | [ESC] Cancel ")
 				pygame.display.flip()
 
 				for ev in pygame.event.get():
 					if ev.type == pygame.QUIT:
 						return False
+					ev, clicked = form.read_pygame(ev, letter_w, char_h)
 					if ev.type == pygame.KEYDOWN:
 						err_msg = ""
 						if ev.key == pygame.K_ESCAPE:
 							global_tui_state["command_buffer"] = "Make Subdir cancelled."
 							return False
-						elif ev.key == pygame.K_BACKSPACE:
-							if name_buf:
-								name_buf.pop()
 						elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
-							raw_nm = "".join(name_buf).strip()
+							raw_nm = name_field.text.strip()
 							if mode == "DNP":
 								ok, msg = SubdirCreatorEngine.create_dnp_subdir(panel.get("vfs_handler"), raw_nm)
 							else:
@@ -458,15 +570,330 @@ class PygameVisualEngine:
 							if not ok:
 								err_msg = msg
 								continue
-							FileCopyEngine._refresh_panel_view(panel)
+							FileCopyEngine.refresh_after_host_change(global_tui_state, target_side)
 							if panel.get("vfs_handler"):
 								panel["free_sectors_count"] = getattr(panel["vfs_handler"], "free_sectors_count", panel.get("free_sectors_count", 0))
 							global_tui_state["command_buffer"] = msg
 							return True
-						elif ev.unicode and ev.unicode.isprintable():
-							ch = ev.unicode
-							if len(name_buf) < max_len and ch not in '\\/:*?"<>|':
-								name_buf.append(ch.upper() if mode == "DNP" else ch)
+						else:
+							name_field.pygame_key(ev)
+
+		def pg_show_archive_progress(cur_num, total_num, text):
+			px, py, pw, ph = char_w * 13, char_h * 10, char_w * 54, char_h * 5
+			pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
+			pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
+			screen.blit(font_obj.render(f"MAKING ARCHIVE ({cur_num} OF {total_num})", True, (255, 255, 85)), (px + char_w * 2, py + char_h))
+			screen.blit(font_obj.render(f"{str(text)[:32]} - please wait...", True, (255, 255, 255)), (px + char_w * 2, py + char_h * 3))
+			pygame.display.flip()
+			pygame.event.pump()
+
+		def pg_create_archive_wizard(target_side):
+			"""The Make Archive pop-up: pick a type, type a name, and the archive is made in this panel from the other one."""
+			import textwrap
+			panel = global_tui_state[target_side]
+			info = ArchiveCreateEngine.get_dialog(global_tui_state, target_side)
+			rows, sel = info["rows"], info["first_row"]
+			name_field, message = TextField(info["name"], 255, allowed=ArchiveCreateEngine.is_name_char), ""
+			form = FieldForm()
+			footer = "    [UP/DN] Type | [ENTER] Make archive | [ESC] Cancel"
+			px, py, pw, ph = char_w * 6, char_h * 2, char_w * 68, char_h * 21
+			white, yellow, cyan, gray, black = (255, 255, 255), (255, 255, 85), (170, 255, 238), (136, 136, 170), (0, 0, 0)
+
+			def put(text, row, color):
+				screen.blit(font_obj.render(text, True, color), (px + char_w * 3, py + char_h * row))
+
+			while True:
+				form.start(px, px + pw)
+				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
+				pygame.draw.rect(screen, white, (px, py, pw, ph), 2)
+				put(f"MAKE ARCHIVE IN {target_side.upper()} PANEL", 1, yellow)
+				put(info["source_text"][:62], 2, white)
+				put(info["free_text"][:62], 3, white)
+				put("-" * 62, 4, cyan)
+				for idx, row in enumerate(rows):
+					color = white if row["enabled"] else gray
+					if idx == sel:
+						pygame.draw.rect(screen, white, (px + char_w * 3, py + char_h * (5 + idx), char_w * 62, char_h))
+						color = black if row["enabled"] else gray
+					form.put_pygame(screen, font_obj, idx, px + char_w * 3, py + char_h * (5 + idx), f" {' ' if row['enabled'] else 'x'} {row['label']}", color, letter_w, char_h)
+				put("-" * 62, 13, cyan)
+				for idx, line in enumerate(textwrap.wrap(message or rows[sel]["note"], 60)[:3]):
+					put(line, 14 + idx, (255, 119, 119) if message else white)
+				pygame.draw.rect(screen, white, (px + char_w * 3, py + char_h * 17, char_w * 62, char_h))
+				form.put_pygame(screen, font_obj, -1, px + char_w * 3, py + char_h * 17, f" Name : [ {name_field.show(47)}] ", black, letter_w, char_h, name_field, True)
+				put(footer, 19, cyan)
+				form.footer(px + char_w * 3, py + char_h * 19, footer)
+				pygame.display.flip()
+
+				for ev in pygame.event.get():
+					if ev.type == pygame.QUIT:
+						return False
+					ev, clicked = form.read_pygame(ev, letter_w, char_h)
+					if clicked is not None and clicked >= 0:
+						sel, message = clicked, ""
+					if ev.type != pygame.KEYDOWN:
+						continue
+					message = ""
+					if ev.key == pygame.K_ESCAPE:
+						global_tui_state["command_buffer"] = "Create Archive cancelled."
+						return False
+					if ev.key == pygame.K_UP:
+						sel = (sel - 1) % len(rows)
+					elif ev.key == pygame.K_DOWN:
+						sel = (sel + 1) % len(rows)
+					elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+						if not rows[sel]["enabled"]:
+							message = rows[sel]["note"]
+							continue
+						done, result = ArchiveCreateEngine.create(
+							global_tui_state, target_side, rows[sel]["key"], name_field.text,
+							pg_prompt_overwrite, pg_confirm_delete, pg_show_archive_progress,
+						)
+						if done or not result.startswith("ERROR"):
+							global_tui_state["command_buffer"] = result
+							return done
+						message = result
+					else:
+						name_field.limit = ArchiveCreateEngine.max_name_length(rows[sel]["key"], panel)
+						name_field.pygame_key(ev)
+				clock.tick(30)
+
+		def pg_program_file_wizard(v_ctx, export):
+			"""Asks for the name of an exported listing or a converted program, and writes the file. Returns (done, message)."""
+			import textwrap
+			info = ProgramViewEngine.get_dialog(global_tui_state, v_ctx, export)
+			targets, at, message = info["targets"], 0, ""
+			name_field, form = TextField(info["name"], 255, allowed=ArchiveCreateEngine.is_name_char), FieldForm()
+			if not targets:
+				return False, "There is no folder or disk image that can be written to in either panel."
+			px, py, pw, ph = char_w * 6, char_h * 6, char_w * 68, char_h * 17
+			white, yellow, cyan, black = (255, 255, 255), (255, 255, 85), (170, 255, 238), (0, 0, 0)
+
+			def put(text, row, color):
+				screen.blit(font_obj.render(text, True, color), (px + char_w * 3, py + char_h * row))
+
+			while True:
+				name_field.set_limit(ProgramViewEngine.name_limit(targets[at], export))
+				form.start(px, px + pw)
+				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
+				pygame.draw.rect(screen, white, (px, py, pw, ph), 2)
+				put(info["title"], 1, yellow)
+				put("-" * 62, 2, cyan)
+				for idx, line in enumerate([row for note in info["notes"] for row in textwrap.wrap(note, 60)][:3]):
+					put(line, 3 + idx, white)
+				form.put_pygame(screen, font_obj, 7, px + char_w * 3, py + char_h * 7, f"Goes to  {ProgramViewEngine.target_text(targets[at])}"[:62], white, letter_w, char_h)
+				pygame.draw.rect(screen, white, (px + char_w * 3, py + char_h * 9, char_w * 62, char_h))
+				form.put_pygame(screen, font_obj, 9, px + char_w * 3, py + char_h * 9, f" Name : [ {name_field.show(47)}] ", black, letter_w, char_h, name_field, True)
+				saved_as = ProgramViewEngine.final_name(name_field.text, targets[at], export) if name_field.text.strip() else ""
+				for idx, line in enumerate(textwrap.wrap(message or f"Will be saved as: {saved_as}", 60)[:3]):
+					put(line, 11 + idx, (255, 119, 119) if message else white)
+				footer = "[ENTER] Save |" + (" [TAB] Other place |" if len(targets) > 1 else "") + " [ESC] Cancel"
+				put(footer.center(62), 15, cyan)
+				form.footer(px + char_w * 3, py + char_h * 15, footer.center(62))
+				pygame.display.flip()
+
+				for ev in pygame.event.get():
+					if ev.type == pygame.QUIT:
+						return False, ""
+					ev, clicked = form.read_pygame(ev, letter_w, char_h)
+					if clicked == 7:
+						ev = pygame.event.Event(pygame.KEYDOWN, key=pygame.K_TAB, unicode="", mod=0)
+					if ev.type != pygame.KEYDOWN:
+						continue
+					message = ""
+					if ev.key == pygame.K_ESCAPE:
+						return False, "Export cancelled." if export else "Convert cancelled."
+					if ev.key == pygame.K_TAB:
+						at = (at + 1) % len(targets)
+						name_field.set_limit(ProgramViewEngine.name_limit(targets[at], export))
+					elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+						done, message = ProgramViewEngine.save(global_tui_state, v_ctx, export, name_field.text, targets[at], pg_prompt_overwrite)
+						if done:
+							return True, message
+					else:
+						name_field.pygame_key(ev)
+				clock.tick(30)
+
+		def pg_browse_vice(path):
+			"""Lets the user go to the folder with x64sc. Returns that folder, or "" if cancelled."""
+			browser, message = ViceBrowser(ViceEngine.browse_start(path)), ""
+			px, py, pw, ph = char_w * 6, char_h * 4, char_w * 68, char_h * 22
+			height, chars = 14, 62 * char_w // letter_w
+			white, yellow, cyan, black = (255, 255, 255), (255, 255, 85), (170, 255, 238), (0, 0, 0)
+			footer = "[UP/DN] Move | [ENTER] Open or pick | [ESC] Cancel"
+
+			def put(text, row, color):
+				screen.blit(font_obj.render(text[:chars], True, color), (px + char_w * 3, py + char_h * row))
+
+			while True:
+				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
+				pygame.draw.rect(screen, white, (px, py, pw, ph), 2)
+				put("GO TO THE FOLDER WITH X64SC", 1, yellow)
+				put(browser.title(chars), 2, white)
+				put("-" * chars, 3, cyan)
+				top, shown = browser.visible(height)
+				for idx, (label, kind, _) in enumerate(shown):
+					if top + idx == browser.at:
+						pygame.draw.rect(screen, white, (px + char_w * 3, py + char_h * (4 + idx), char_w * 62, char_h))
+					put(f" {label}", 4 + idx, black if top + idx == browser.at else yellow if kind == "USE" else white)
+				put(message, 18, (255, 119, 119))
+				put(footer, 20, cyan)
+				pygame.display.flip()
+
+				for ev in pygame.event.get():
+					if ev.type == pygame.QUIT:
+						return ""
+					if ev.type == pygame.MOUSEWHEEL:
+						browser.move(-3 * ev.y)
+						break
+					key = ev.key if ev.type == pygame.KEYDOWN else None
+					if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1 and px <= ev.pos[0] < px + pw:
+						row_ev = (ev.pos[1] - py) // char_h
+						if row_ev == 20:
+							label = EditorMouse.label_key(footer, (ev.pos[0] - px - 3 * char_w) // letter_w)
+							key = {"ESC": pygame.K_ESCAPE, "ENTER": pygame.K_RETURN}.get(label)
+						elif 0 <= row_ev - 4 < len(shown):
+							browser.at, key = top + row_ev - 4, pygame.K_RETURN
+					if key is None:
+						continue
+					message = ""
+					if key == pygame.K_ESCAPE:
+						return ""
+					if key in (pygame.K_UP, pygame.K_DOWN):
+						browser.move(-1 if key == pygame.K_UP else 1)
+					elif key in (pygame.K_PAGEUP, pygame.K_PAGEDOWN):
+						browser.move(-height if key == pygame.K_PAGEUP else height)
+					elif key in (pygame.K_HOME, pygame.K_END):
+						browser.move(-len(browser.entries) if key == pygame.K_HOME else len(browser.entries))
+					elif key == pygame.K_BACKSPACE:
+						message = browser.up()
+					elif key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+						picked, message = browser.choose()
+						if picked and not message:
+							return picked
+					break # Draw the list again before the next event, as a click goes by what is on the screen
+				clock.tick(30)
+
+		def pg_recovery_dialog(side):
+			"""Repairs the highlighted .d2m, .d4m or .dhd image."""
+			dialog, form = RecoveryDialog(global_tui_state, side), FieldForm()
+			px, py, pw, ph = char_w * 6, char_h * 4, char_w * 68, char_h * 22
+			chars = 62 * char_w // letter_w
+			white, yellow, cyan, red, black = (255, 255, 255), (255, 255, 85), (170, 255, 238), (255, 119, 119), (0, 0, 0)
+			looks = {"text": white, "item": white, "head": yellow, "good": (170, 255, 102), "bad": red}
+			names = {
+				pygame.K_ESCAPE: "ESC", pygame.K_RETURN: "ENTER", pygame.K_KP_ENTER: "ENTER", pygame.K_UP: "UP", pygame.K_DOWN: "DOWN",
+				pygame.K_PAGEUP: "PGUP", pygame.K_PAGEDOWN: "PGDN", pygame.K_HOME: "HOME", pygame.K_END: "END",
+			}
+
+			def put(text, row, color):
+				screen.blit(font_obj.render(text[:chars], True, color), (px + char_w * 3, py + char_h * row))
+
+			while not dialog.closed:
+				dialog.tick()
+				form.start(px, px + pw)
+				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
+				pygame.draw.rect(screen, white, (px, py, pw, ph), 2)
+				put(dialog.title or "RECOVER CMD IMAGE", 1, yellow)
+				put(dialog.subtitle(), 2, white)
+				put("-" * chars, 3, cyan)
+				busy = dialog.busy()
+				if busy:
+					for idx, text in enumerate(busy):
+						put(text, 6 + idx, yellow)
+					footer = "[ESC] Cancel" if dialog.plan is None else ""
+				else:
+					for idx, (text, kind, chosen) in enumerate(dialog.visible()):
+						if chosen:
+							pygame.draw.rect(screen, white, (px + char_w * 3, py + char_h * (4 + idx), char_w * 62, char_h))
+						put(f" {text}", 4 + idx, black if chosen else looks[kind])
+					if dialog.field:
+						pygame.draw.rect(screen, white, (px + char_w * 3, py + char_h * 12, char_w * 62, char_h))
+						form.put_pygame(screen, font_obj, -1, px + char_w * 3, py + char_h * 12, f" Name : [ {dialog.field.show(47)}] ", black, letter_w, char_h, dialog.field, True)
+					put(dialog.message, 18, red)
+					footer = dialog.footer
+				put(footer, 20, cyan)
+				form.footer(px + char_w * 3, py + char_h * 20, footer)
+				pygame.display.flip()
+
+				for ev in pygame.event.get():
+					if ev.type == pygame.QUIT and (not busy or dialog.plan is None): # A file that is being written gets finished first
+						dialog._close()
+						break
+					if ev.type == pygame.MOUSEWHEEL:
+						dialog.move(-3 * ev.y)
+						break
+					if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
+						_, label = form.click(*ev.pos, letter_w, char_h)
+						if label:
+							dialog.press(label)
+						elif not dialog.field and px <= ev.pos[0] < px + pw:
+							dialog.click((ev.pos[1] - py) // char_h - 4)
+						break # Draw the list again before the next event, as a click goes by what is on the screen
+					if ev.type != pygame.KEYDOWN:
+						continue
+					if dialog.field and not busy and names.get(ev.key) not in ("ESC", "ENTER"):
+						dialog.message = ""
+						dialog.field.pygame_key(ev)
+						continue
+					key = names.get(ev.key) or (ev.unicode or "").upper()
+					if key:
+						dialog.press(key)
+						break
+				clock.tick(30)
+
+		def pg_vice_disk_dialog(disk):
+			"""Asks how to start VICE with a disk image, and does it. Returns a message."""
+			import textwrap
+			rows, sel = ViceEngine.START_CHOICES, 0
+			px, py, pw, ph = char_w * 6, char_h * 7, char_w * 68, char_h * 15
+			white, yellow, cyan, black = (255, 255, 255), (255, 255, 85), (170, 255, 238), (0, 0, 0)
+			footer = "[UP/DN] Choose | [ENTER] Start VICE | [ESC] Cancel"
+
+			def put(text, row, color):
+				screen.blit(font_obj.render(text, True, color), (px + char_w * 3, py + char_h * row))
+
+			while True:
+				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
+				pygame.draw.rect(screen, white, (px, py, pw, ph), 2)
+				put(f"OPEN IN VICE: {disk['name'][:46]}", 1, yellow)
+				put("-" * 62, 2, cyan)
+				for idx, row in enumerate(rows):
+					if idx == sel:
+						pygame.draw.rect(screen, white, (px + char_w * 3, py + char_h * (4 + idx), char_w * 62, char_h))
+					put(f" {idx + 1}. {row[0]}", 4 + idx, black if idx == sel else white)
+				for idx, line in enumerate(textwrap.wrap(ViceEngine.disk_notes(global_tui_state, disk), 60)[:3]):
+					put(line, 9 + idx, white)
+				put(footer, 13, cyan)
+				pygame.display.flip()
+
+				for ev in pygame.event.get():
+					if ev.type == pygame.QUIT:
+						return "VICE was not started."
+					key = ev.key if ev.type == pygame.KEYDOWN else None
+					if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1 and px <= ev.pos[0] < px + pw:
+						row_ev = (ev.pos[1] - py) // char_h
+						if row_ev == 13:
+							label = EditorMouse.label_key(footer, (ev.pos[0] - px - 3 * char_w) // letter_w)
+							key = {"ESC": pygame.K_ESCAPE, "ENTER": pygame.K_RETURN}.get(label)
+						elif 0 <= row_ev - 4 < len(rows):
+							key = pygame.K_1 + row_ev - 4
+					if key is None:
+						continue
+					if key == pygame.K_ESCAPE:
+						return "VICE was not started."
+					if key in (pygame.K_UP, pygame.K_DOWN):
+						sel = (sel + (1 if key == pygame.K_DOWN else -1)) % len(rows)
+					elif pygame.K_1 <= key < pygame.K_1 + len(rows):
+						return ViceEngine.open_disk(global_tui_state, disk, *rows[key - pygame.K_1][1:])
+					elif key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+						return ViceEngine.open_disk(global_tui_state, disk, *rows[sel][1:])
+				clock.tick(30)
+
+		def pg_run_in_vice(side):
+			"""Runs the highlighted program, or asks how to start the highlighted disk image."""
+			disk = ViceEngine.highlighted_disk(global_tui_state[side])
+			global_tui_state["command_buffer"] = pg_vice_disk_dialog(disk) if disk else ViceEngine.run_file(global_tui_state, side)
 
 		def pg_file_info_modal(target_side):
 			panel = global_tui_state[target_side]
@@ -500,12 +927,12 @@ class PygameVisualEngine:
 				screen.blit(font_obj.render("-" * 64, True, (170, 255, 238)), (px + char_w * 2, py + char_h * 2))
 
 				meta_lines = [
-					f" File Name	 : {info['name'][:44]}",
-					f" Size (Bytes)	 : {info['byte_size']:,} bytes",
+					f" File Name     : {info['name'][:44]}",
+					f" Size (Bytes)  : {info['byte_size']:,} bytes",
 					f" Size (Blocks) : {info['cbm_blocks']} CBM blocks",
-					f" Assumed Load	 : {info['load_str']}",
-					f" Memory Range	 : {info['range_str']}",
-					f" File Type	 : {info['type_str']}",
+					f" Assumed Load  : {info['load_str']}",
+					f" Memory Range  : {info['range_str']}",
+					f" File Type     : {info['type_str']}",
 				]
 				for idx, m_txt in enumerate(meta_lines):
 					screen.blit(font_obj.render(m_txt[:64], True, (255, 255, 255)), (px + char_w * 2, py + char_h * (3 + idx)))
@@ -525,7 +952,7 @@ class PygameVisualEngine:
 				if selecting_type:
 					ry = py + char_h * 12
 					pygame.draw.rect(screen, (255, 255, 255), (px + char_w * 2, ry, pw - char_w * 4, char_h))
-					screen.blit(font_obj.render(f" Select New Type : < {type_opts[type_idx]['label']} >	 [ENTER=Apply] ", True, (0, 0, 0)), (px + char_w * 2, ry))
+					screen.blit(font_obj.render(f" Select New Type : < {type_opts[type_idx]['label']} >  [ENTER=Apply] ", True, (0, 0, 0)), (px + char_w * 2, ry))
 				elif show_chain:
 					if loop_ts:
 						warn_txt = f" File Loop detected at Track {loop_ts[0]:02d} Sector {loop_ts[1]:02d}"
@@ -622,18 +1049,18 @@ class PygameVisualEngine:
 
 		def pg_help_modal():
 			lines = [
-				" [TAB]			 Switch Active Left / Right Panel",
-				" [ENTER]		 Open Folder / Mount Image / Run Action",
-				" [ESC] / [..]	 Step Back / Unmount Container",
-				" [F1]			 Show This Quick Reference Help",
-				" [F2] / [F9]	 Open Left / Right Context Pull-Down Menu",
-				" [F3]			 View File (ASCII / Commodore PETSCII / Hex)",
-				" [F4]			 Open Sector Editor (Mounted Disk / Partition)",
-				" [F5]			 Copy File(s) Across Panels",
-				" [F7]			 Make Subdir (Host/DNP) or 1581 Partition (D81)",
-				" [F8] / [DEL]	 Delete File / Subdir / 1581 Partition",
-				" [CTRL+G]		 File Info Inspector / Change Type / Trace Chain",
-				" [F10]			 Exit Application",
+				" [TAB]          Switch Active Left / Right Panel",
+				" [ENTER]        Open Folder / Mount Image / Run Action",
+				" [ESC] / [..]   Step Back / Unmount Container",
+				" [F1]           Show This Quick Reference Help",
+				" [F2] / [F9]    Open Left / Right Context Pull-Down Menu",
+				" [F3]           View File (ASCII / PETSCII / Hex / BASIC / M/L)",
+				" [F4]           Open Sector Editor (Mounted Disk / Partition)",
+				" [F5]           Copy File(s) Across Panels",
+				" [F7]           Make Subdir (Host/DNP) or 1581 Partition (D81)",
+				" [F8] / [DEL]   Delete File / Subdir / 1581 Partition",
+				" [CTRL+G]       File Info Inspector / Change Type / Trace Chain",
+				" [F10]          Exit Application",
 			]
 			px, py, pw, ph = char_w * 5, char_h * 5, char_w * 70, char_h * 20
 			pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
@@ -761,30 +1188,39 @@ class PygameVisualEngine:
 						elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER) and end_elig.get(end_cur) == ".":
 							end_t = end_cur
 
-			f_buf, l_buf, id_buf = list("PARTITION"), list("PART TITLE"), list("82")
+			form = FieldForm()
+			fields = (
+				TextField("PARTITION", 16, str.upper, lambda char: char not in '\\/:*?"<>|'),
+				TextField("PART TITLE", 16, str.upper), TextField("82", 2, str.upper),
+			)
 			fld = 0
 			while True:
+				form.start(px, px + pw)
 				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
 				pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
 				screen.blit(font_obj.render(" STEP 3: 1581 PARTITION METADATA", True, (255, 255, 85)), (px + char_w * 2, py + char_h))
 				screen.blit(font_obj.render("-" * 66, True, (170, 255, 238)), (px + char_w * 2, py + char_h * 2))
 				m_rows = [
-					(0, f" Partition Filename : [ {''.join(f_buf):<16} ] "),
-					(1, f" Volume Disk Label  : [ {''.join(l_buf):<16} ] "),
-					(2, f" 2-Char Disk ID	  : [ {''.join(id_buf):<2} ] "),
+					(0, f" Partition Filename : [ {fields[0].show(16)}] "),
+					(1, f" Volume Disk Label  : [ {fields[1].show(16)}] "),
+					(2, f" 2-Char Disk ID     : [ {fields[2].show(2)}] "),
 				]
 				for idx_m, (fid, ftxt) in enumerate(m_rows):
 					ry_m = py + char_h * (5 + idx_m * 2)
 					if fld == fid:
 						pygame.draw.rect(screen, (255, 255, 255), (px + char_w * 2, ry_m, pw - char_w * 4, char_h))
-						screen.blit(font_obj.render(ftxt, True, (0, 0, 0)), (px + char_w * 2, ry_m))
+						form.put_pygame(screen, font_obj, fid, px + char_w * 2, ry_m, ftxt, (0, 0, 0), letter_w, char_h, fields[fid], True)
 					else:
-						screen.blit(font_obj.render(ftxt, True, (255, 255, 255)), (px + char_w * 2, ry_m))
+						form.put_pygame(screen, font_obj, fid, px + char_w * 2, ry_m, ftxt, (255, 255, 255), letter_w, char_h, fields[fid])
 				screen.blit(font_obj.render(" [UP/DN] Field | [ENTER] Create | [ESC] Cancel ", True, (170, 255, 255)), (px + char_w * 10, py + char_h * 17))
+				form.footer(px + char_w * 10, py + char_h * 17, " [UP/DN] Field | [ENTER] Create | [ESC] Cancel ")
 				pygame.display.flip()
 				for ev in pygame.event.get():
 					if ev.type == pygame.QUIT:
 						return False
+					ev, clicked = form.read_pygame(ev, letter_w, char_h)
+					if clicked is not None:
+						fld = clicked
 					if ev.type == pygame.KEYDOWN:
 						if ev.key == pygame.K_ESCAPE:
 							global_tui_state["command_buffer"] = "Create 1581 Partition cancelled."
@@ -794,14 +1230,10 @@ class PygameVisualEngine:
 							fld = (fld - 1) % 3
 						elif ev.key == pygame.K_DOWN:
 							fld = (fld + 1) % 3
-						elif ev.key == pygame.K_BACKSPACE:
-							target_b = [f_buf, l_buf, id_buf][fld]
-							if target_b:
-								target_b.pop()
 						elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
-							p_fn = "".join(f_buf).strip() or "PARTITION"
-							p_lb = "".join(l_buf).strip() or "PART TITLE"
-							p_id = ("".join(id_buf).strip() or "82")[:2]
+							p_fn = fields[0].text.strip() or "PARTITION"
+							p_lb = fields[1].text.strip() or "PART TITLE"
+							p_id = (fields[2].text.strip() or "82")[:2]
 							ok = h_inst.create_1581_partition_sectors(start_t, end_t, p_fn, p_lb, p_id)
 							res_fl = h_inst.list_directory()
 							if isinstance(res_fl, list):
@@ -811,14 +1243,8 @@ class PygameVisualEngine:
 							global_tui_state["command_buffer"] = f"SUCCESS: Created 1581 partition '{p_fn}' (T{start_t:02d}-T{end_t:02d})." if ok else "ERROR: Failed to create 1581 partition."
 							pygame.event.clear()
 							return ok
-						elif ev.unicode and ev.unicode.isprintable():
-							ch = ev.unicode.upper()
-							if fld == 0 and len(f_buf) < 16 and ch not in '\\/:*?"<>|':
-								f_buf.append(ch)
-							elif fld == 1 and len(l_buf) < 16:
-								l_buf.append(ch)
-							elif fld == 2 and len(id_buf) < 2:
-								id_buf.append(ch)
+						else:
+							fields[fld].pygame_key(ev)
 
 		def pg_rename_item_wizard(target_side):
 			panel = global_tui_state[target_side]
@@ -832,50 +1258,51 @@ class PygameVisualEngine:
 				global_tui_state["command_buffer"] = "ALERT: Cannot rename system or parent '..' entry."
 				return False
 
-			is_vfs = bool(panel.get("is_in_container") and panel.get("vfs_handler"))
+			is_vfs = bool(panel.get("is_in_container") and panel.get("vfs_handler")) and not getattr(panel["vfs_handler"], "has_pc_names", False)
 			max_len = 16 if is_vfs else 48
-			name_buf = list((old_nm.replace("_", " ").lower() if is_vfs else old_nm)[:max_len])
+			form = FieldForm()
+			name_field = TextField(
+				(old_nm.replace("_", " ").lower() if is_vfs else old_nm)[:max_len], max_len, str.lower if is_vfs else None,
+				lambda char: char not in '\\/:*?"<>|',
+			)
 			err_msg = ""
 			px, py, pw, ph = char_w * 9, char_h * 9, char_w * 62, char_h * 11
 			while True:
+				form.start(px, px + pw)
 				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
 				pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
 				screen.blit(font_obj.render(f" RENAME: '{old_nm[:36]}'", True, (255, 255, 85)), (px + char_w * 2, py + char_h))
 				screen.blit(font_obj.render("-" * 58, True, (170, 255, 238)), (px + char_w * 2, py + char_h * 2))
-				disp_nm = "".join(name_buf)[-36:]
 				ry = py + char_h * 4
 				pygame.draw.rect(screen, (255, 255, 255), (px + char_w * 2, ry, pw - char_w * 4, char_h))
-				screen.blit(font_obj.render(f" New Name : [ {disp_nm:<36} ] ", True, (0, 0, 0)), (px + char_w * 2, ry))
+				form.put_pygame(screen, font_obj, 0, px + char_w * 2, ry, f" New Name : [ {name_field.show(36)}] ", (0, 0, 0), letter_w, char_h, name_field, True)
 				if err_msg:
 					screen.blit(font_obj.render(f" {err_msg[:56]}", True, (255, 119, 119)), (px + char_w * 2, py + char_h * 6))
 				screen.blit(font_obj.render(" [ENTER] Rename | [ESC] Cancel ", True, (170, 255, 255)), (px + char_w * 15, py + char_h * 8))
+				form.footer(px + char_w * 15, py + char_h * 8, " [ENTER] Rename | [ESC] Cancel ")
 				pygame.display.flip()
 				for ev in pygame.event.get():
 					if ev.type == pygame.QUIT:
 						return False
+					ev, clicked = form.read_pygame(ev, letter_w, char_h)
 					if ev.type == pygame.KEYDOWN:
 						err_msg = ""
 						if ev.key == pygame.K_ESCAPE:
 							global_tui_state["command_buffer"] = "Rename cancelled."
 							pygame.event.clear()
 							return False
-						elif ev.key == pygame.K_BACKSPACE:
-							if name_buf:
-								name_buf.pop()
 						elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
-							ok, msg = RenameEngine.rename_selected_item(panel, "".join(name_buf))
+							ok, msg = RenameEngine.rename_selected_item(panel, name_field.text)
 							if not ok:
 								err_msg = msg
 								continue
 							global_tui_state["command_buffer"] = msg
 							pygame.event.clear()
 							return True
-						elif ev.unicode and ev.unicode.isprintable():
-							ch = ev.unicode
-							if len(name_buf) < max_len and ch not in '\\/:*?"<>|':
-								name_buf.append(ch.lower() if is_vfs else ch)
+						else:
+							name_field.pygame_key(ev)
 
-		def pg_rename_disk_wizard(target_side):
+		def pg_rename_disk_wizard(target_side, do_format=False):
 			panel = global_tui_state[target_side]
 			if not RenameEngine.can_rename_disk_header(panel):
 				global_tui_state["command_buffer"] = "ERROR: Active disk/partition header cannot be modified."
@@ -900,54 +1327,56 @@ class PygameVisualEngine:
 			except Exception:
 				pass
 
-			lbl_buf = list(cur_lbl[:16])
-			id_buf = list(cur_id[:2])
+			form = FieldForm()
+			fields = (TextField(cur_lbl[:16], 16, str.lower), TextField(cur_id[:2], 2, str.upper))
 			fld = 0
 			px, py, pw, ph = char_w * 9, char_h * 8, char_w * 62, char_h * 13
 			while True:
+				form.start(px, px + pw)
 				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
 				pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
-				screen.blit(font_obj.render(f" RENAME {fmt} DISK HEADER & ID", True, (255, 255, 85)), (px + char_w * 2, py + char_h))
+				screen.blit(font_obj.render(f" FORMAT {fmt} DISK" if do_format else f" RENAME {fmt} DISK HEADER & ID", True, (255, 255, 85)), (px + char_w * 2, py + char_h))
 				screen.blit(font_obj.render("-" * 58, True, (170, 255, 238)), (px + char_w * 2, py + char_h * 2))
 				rows = [
-					(0, f" Disk Label (16 max): [ {''.join(lbl_buf):<16} ] "),
-					(1, f" Disk ID	  (2 max) : [ {''.join(id_buf):<2} ] "),
+					(0, f" Disk Label (16 max): [ {fields[0].show(16)}] "),
+					(1, f" Disk ID    (2 max) : [ {fields[1].show(2)}] "),
 				]
 				for fid, ftxt in rows:
 					ry = py + char_h * (4 + fid * 2)
 					if fld == fid:
 						pygame.draw.rect(screen, (255, 255, 255), (px + char_w * 2, ry, pw - char_w * 4, char_h))
-						screen.blit(font_obj.render(ftxt, True, (0, 0, 0)), (px + char_w * 2, ry))
+						form.put_pygame(screen, font_obj, fid, px + char_w * 2, ry, ftxt, (0, 0, 0), letter_w, char_h, fields[fid], True)
 					else:
-						screen.blit(font_obj.render(ftxt, True, (255, 255, 255)), (px + char_w * 2, ry))
-				screen.blit(font_obj.render(" [UP/DN] Field | [ENTER] Save | [ESC] Cancel ", True, (170, 255, 255)), (px + char_w * 10, py + char_h * 9))
+						form.put_pygame(screen, font_obj, fid, px + char_w * 2, ry, ftxt, (255, 255, 255), letter_w, char_h, fields[fid])
+				footer = f" [UP/DN] Field | [ENTER] {'Format' if do_format else 'Save'} | [ESC] Cancel "
+				screen.blit(font_obj.render(footer, True, (170, 255, 255)), (px + char_w * 10, py + char_h * 9))
+				form.footer(px + char_w * 10, py + char_h * 9, footer)
 				pygame.display.flip()
 				for ev in pygame.event.get():
 					if ev.type == pygame.QUIT:
 						return False
+					ev, clicked = form.read_pygame(ev, letter_w, char_h)
+					if clicked is not None:
+						fld = clicked
 					if ev.type == pygame.KEYDOWN:
 						if ev.key == pygame.K_ESCAPE:
-							global_tui_state["command_buffer"] = "Disk header rename cancelled."
+							global_tui_state["command_buffer"] = "Format Disk cancelled." if do_format else "Disk header rename cancelled."
 							pygame.event.clear()
 							return False
 						elif ev.key in (pygame.K_UP, pygame.K_DOWN, pygame.K_TAB):
 							fld = 1 - fld
-						elif ev.key == pygame.K_BACKSPACE:
-							if fld == 0 and lbl_buf:
-								lbl_buf.pop()
-							elif fld == 1 and id_buf:
-								id_buf.pop()
 						elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
-							_, msg = RenameEngine.rename_disk_header(panel, "".join(lbl_buf), "".join(id_buf))
+							if do_format and not pg_confirm_delete("Warning: formatting erases everything on this disk image. This cannot be undone. Format it?"):
+								msg = "Format Disk cancelled."
+							elif do_format:
+								_, msg = ImageCreatorEngine.format_disk(panel, fields[0].text, fields[1].text)
+							else:
+								_, msg = RenameEngine.rename_disk_header(panel, fields[0].text, fields[1].text)
 							global_tui_state["command_buffer"] = msg
 							pygame.event.clear()
 							return True
-						elif ev.unicode and ev.unicode.isprintable():
-							ch = ev.unicode.lower() if fld == 0 else ev.unicode.upper()
-							if fld == 0 and len(lbl_buf) < 16:
-								lbl_buf.append(ch)
-							elif fld == 1 and len(id_buf) < 2:
-								id_buf.append(ch)
+						else:
+							fields[fld].pygame_key(ev)
 
 		last_updir_click = {"side": None, "ts": 0}
 		running_mirror = True
@@ -985,15 +1414,15 @@ class PygameVisualEngine:
 				
 				c_choice_l = PygameVisualEngine.C64_PALETTE.get(1) if left_active else PygameVisualEngine.C64_PALETTE.get(12)
 				screen.blit(font_obj.render(f"[{path_lbl_l.center(panel_width_chars)}]", True, c_choice_l), (left_x, char_h * 5))
-				screen.blit(font_obj.render(" Name │ Type │ Size ", True, PygameVisualEngine.C64_PALETTE.get(1)), (left_x, char_h * 6))
-				screen.blit(font_obj.render("────────────────────┼──────┼──────", True, PygameVisualEngine.C64_PALETTE.get(1)), (left_x, char_h * 7))
+				screen.blit(font_obj.render(f" {'Name':<18} │ Type │ {'Size':>7}", True, PygameVisualEngine.C64_PALETTE.get(1)), (left_x, char_h * 6))
+				screen.blit(font_obj.render("────────────────────┼──────┼─────────", True, PygameVisualEngine.C64_PALETTE.get(1)), (left_x, char_h * 7))
 
 				has_hdr_l = bool(left_state.get("is_in_container") and left_state.get("disk_label_msg"))
 				start_row_l = 9 if has_hdr_l else 8
 				vis_rows_l = 15 if has_hdr_l else 16
 				if has_hdr_l:
 					hdr_col_l = PygameVisualEngine.C64_PALETTE.get(7) if left_active else PygameVisualEngine.C64_PALETTE.get(1)
-					hdr_txt_l = f"{left_state.get('disk_label_msg', ''):<33}Blks"[:37]
+					hdr_txt_l = f"{left_state.get('disk_label_msg', ''):<33}{getattr(left_state.get('vfs_handler'), 'size_heading', 'Blks')}"[:37]
 					screen.blit(font_obj.render(hdr_txt_l, True, hdr_col_l), (left_x, 8 * char_h))
 
 				file_items_l = left_state["file_list"]
@@ -1005,10 +1434,7 @@ class PygameVisualEngine:
 						break
 					item = file_items_l[f_idx]
 					px_y = (start_row_l + r_idx) * char_h
-					c_nm = f"{item['name']:<18}"[:18]
-					t_lb = f"{item.get('type_display', 'PRG'):<4}"[:4]
-					s_lb = f"{str(item.get('size_display', '0')):>4}"[:4]
-					row_str = f" {c_nm} │ {t_lb} │ {s_lb} "
+					row_str = PygameVisualEngine.format_file_row(item)
 					is_sel_l = bool(item.get("selected"))
 					if left_active and f_idx == highlight_idx_l:
 						pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE.get(1), (left_x, px_y, panel_width_chars * char_w, char_h))
@@ -1021,9 +1447,12 @@ class PygameVisualEngine:
 				sel_cnt_l = sum(1 for f in file_items_l if f.get("selected") and f.get("name") not in ("..", "SYSTEM"))
 				sel_tag_l = f"[{sel_cnt_l} SEL] " if sel_cnt_l > 0 else ""
 				if left_state.get("is_in_container"):
-					free_lbl_l = f"{sel_tag_l}{left_state.get('free_sectors_count', 0)} BLOCKS FREE"
+					free_lbl_l = f"{sel_tag_l}{CPMFileSystem.free_text(left_state)}"
 				else:
 					free_lbl_l = f"{sel_tag_l}{left_state.get('free_space_msg', 'SCANNING HOST...')}"
+				def_lbl_l = CMDPartitionManager.get_default_label(left_state.get("vfs_handler")) if left_state.get("is_in_container") else ""
+				if def_lbl_l and len(free_lbl_l) + len(def_lbl_l) + 1 <= 35:
+					free_lbl_l = f"{free_lbl_l}{def_lbl_l:>{35 - len(free_lbl_l)}}"
 				screen.blit(font_obj.render(f" {free_lbl_l:<35}", True, PygameVisualEngine.C64_PALETTE.get(3)), (left_x, 24 * char_h))
 
 				# --- RIGHT COLUMN FILE PANEL SURFACES ---
@@ -1036,15 +1465,15 @@ class PygameVisualEngine:
 
 				c_choice_r = PygameVisualEngine.C64_PALETTE.get(1) if right_active else PygameVisualEngine.C64_PALETTE.get(12)
 				screen.blit(font_obj.render(f"[{path_lbl_r.center(panel_width_chars)}]", True, c_choice_r), (right_x, char_h * 5))
-				screen.blit(font_obj.render(" Name │ Type │ Size ", True, PygameVisualEngine.C64_PALETTE.get(1)), (right_x, char_h * 6))
-				screen.blit(font_obj.render("────────────────────┼──────┼──────", True, PygameVisualEngine.C64_PALETTE.get(1)), (right_x, char_h * 7))
+				screen.blit(font_obj.render(f" {'Name':<18} │ Type │ {'Size':>7}", True, PygameVisualEngine.C64_PALETTE.get(1)), (right_x, char_h * 6))
+				screen.blit(font_obj.render("────────────────────┼──────┼─────────", True, PygameVisualEngine.C64_PALETTE.get(1)), (right_x, char_h * 7))
 
 				has_hdr_r = bool(right_state.get("is_in_container") and right_state.get("disk_label_msg"))
 				start_row_r = 9 if has_hdr_r else 8
 				vis_rows_r = 15 if has_hdr_r else 16
 				if has_hdr_r:
 					hdr_col_r = PygameVisualEngine.C64_PALETTE.get(7) if right_active else PygameVisualEngine.C64_PALETTE.get(1)
-					hdr_txt_r = f"{right_state.get('disk_label_msg', ''):<33}Blks"[:37]
+					hdr_txt_r = f"{right_state.get('disk_label_msg', ''):<33}{getattr(right_state.get('vfs_handler'), 'size_heading', 'Blks')}"[:37]
 					screen.blit(font_obj.render(hdr_txt_r, True, hdr_col_r), (right_x, 8 * char_h))
 
 				file_items_r = right_state["file_list"]
@@ -1056,10 +1485,7 @@ class PygameVisualEngine:
 						break
 					item = file_items_r[f_idx]
 					px_y = (start_row_r + r_idx) * char_h
-					c_nm = f"{item['name']:<18}"[:18]
-					t_lb = f"{item.get('type_display', 'PRG'):<4}"[:4]
-					s_lb = f"{str(item.get('size_display', '0')):>4}"[:4]
-					row_str = f" {c_nm} │ {t_lb} │ {s_lb} "
+					row_str = PygameVisualEngine.format_file_row(item)
 					is_sel_r = bool(item.get("selected"))
 					if right_active and f_idx == highlight_idx_r:
 						pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE.get(1), (right_x, px_y, panel_width_chars * char_w, char_h))
@@ -1072,9 +1498,12 @@ class PygameVisualEngine:
 				sel_cnt_r = sum(1 for f in file_items_r if f.get("selected") and f.get("name") not in ("..", "SYSTEM"))
 				sel_tag_r = f"[{sel_cnt_r} SEL] " if sel_cnt_r > 0 else ""
 				if right_state.get("is_in_container"):
-					free_lbl_r = f"{sel_tag_r}{right_state.get('free_sectors_count', 0)} BLOCKS FREE"
+					free_lbl_r = f"{sel_tag_r}{CPMFileSystem.free_text(right_state)}"
 				else:
 					free_lbl_r = f"{sel_tag_r}{right_state.get('free_space_msg', 'SCANNING HOST...')}"
+				def_lbl_r = CMDPartitionManager.get_default_label(right_state.get("vfs_handler")) if right_state.get("is_in_container") else ""
+				if def_lbl_r and len(free_lbl_r) + len(def_lbl_r) + 1 <= 35:
+					free_lbl_r = f"{free_lbl_r}{def_lbl_r:>{35 - len(free_lbl_r)}}"
 				screen.blit(font_obj.render(f" {free_lbl_r:<35}", True, PygameVisualEngine.C64_PALETTE.get(3)), (right_x, 24 * char_h))
 
 				# --- DUAL VECTOR CORE DRIVER DISK ROUTER MENU COUPLER ---
@@ -1119,8 +1548,19 @@ class PygameVisualEngine:
 						global_tui_state["custom_cmd_hd_size_str"] = str(cfg_live.get("custom_cmd_hd_size_str", "8G")).strip().upper()
 					if "disable_file_delete_warning" not in global_tui_state:
 						global_tui_state["disable_file_delete_warning"] = cfg_live.get("disable_file_delete_warning", False)
+					if "vice_support" not in global_tui_state:
+						global_tui_state["vice_support"] = bool(cfg_live.get("vice_support", False))
+						global_tui_state["vice_path"] = str(cfg_live.get("vice_path", "") or "")
+					if "_settings_fields" not in global_tui_state:
+						global_tui_state["_settings_fields"] = {
+							4: TextField(global_tui_state["custom_cmd_hd_size_str"], 8, str.upper, lambda char: char.isdigit() or char in "MGB"),
+							7: TextField(global_tui_state["vice_path"], 400),
+						}
+						global_tui_state["_settings_form"] = FieldForm()
+					set_fields, set_form = global_tui_state["_settings_fields"], global_tui_state["_settings_form"]
 
 					px, py, pw, ph = 6 * char_w, 4 * char_h, 68 * char_w, 20 * char_h
+					set_form.start(px, px + pw)
 					pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE.get(1), (px, py, pw, ph))
 					pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE.get(0), (px + 2, py + 2, pw - 4, ph - 4))
 					screen.blit(font_obj.render(f" GLOBAL EXPLORER CONFIGURATION (v{ConfigurationManager.VERSION})", True, PygameVisualEngine.C64_PALETTE.get(1)), (px + 3 * char_w, py + 1 * char_h))
@@ -1128,26 +1568,34 @@ class PygameVisualEngine:
 
 					active_row = global_tui_state["pygame_settings_row"]
 					curr_ov = global_tui_state.get("override_cmd_hd_max_size", False)
-					sz_str = global_tui_state.get("custom_cmd_hd_size_str", "8G")
-					cur_p = "_" if active_row == 4 else ""
+					vice_on, vice_path = global_tui_state["vice_support"], global_tui_state["vice_path"]
+					# Looking for the files for every picture would be slow on a network drive
+					if global_tui_state.get("_vice_seen") != (vice_on, vice_path):
+						global_tui_state["_vice_seen"] = (vice_on, vice_path)
+						global_tui_state["_vice_note"] = ViceEngine.status(vice_path) if vice_on else (False, "")
+					vice_ok, vice_text = global_tui_state["_vice_note"]
 					s_rows = [
 						(0, 4, f" {'[X]' if global_tui_state.get('visual_mode') == 'PETSCII' else '[ ]'} Switch visual mode to PETSCII ", True),
-						(1, 6, f" {'[X]' if global_tui_state.get('respect_cbm_extensions', True) else '[ ]'} Respect CBM file name extensions (.prg/.seq) ", True),
-						(2, 8, f" [ ] Default Fallback Filetype Selector: < {global_tui_state.get('default_cbm_filetype', 'PRG')} > ", True),
-						(3, 10, f" {'[X]' if curr_ov else '[ ]'} Override CMD-HD Max Size Setting ", True),
-						(4, 11, f"	   Target Disk Image Max Size: [ {sz_str}{cur_p} ] ", curr_ov),
-						(5, 14, f" {'[X]' if global_tui_state.get('disable_file_delete_warning', False) else '[ ]'} Disable file delete warning ", True),
+						(1, 5, f" {'[X]' if global_tui_state.get('respect_cbm_extensions', True) else '[ ]'} Respect CBM file name extensions (.prg/.seq) ", True),
+						(2, 6, f" [ ] Default Fallback Filetype Selector: < {global_tui_state.get('default_cbm_filetype', 'PRG')} > ", True),
+						(3, 7, f" {'[X]' if curr_ov else '[ ]'} Override CMD-HD Max Size Setting ", True),
+						(4, 8, f"     Target Disk Image Max Size: [ {set_fields[4].show(8)}] ", curr_ov),
+						(5, 11, f" {'[X]' if global_tui_state.get('disable_file_delete_warning', False) else '[ ]'} Disable file delete warning ", True),
+						(6, 13, f" {'[X]' if vice_on else '[ ]'} VICE emulator support ", True),
+						(7, 14, f"     Path: [ {set_fields[7].show(46)}] ", vice_on),
+						(8, 15, "     [ Browse... ] ", vice_on),
 					]
 					for r_id, y_off, r_txt, is_en in s_rows:
 						if active_row == r_id:
 							pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE.get(1), (px + 3 * char_w, py + y_off * char_h, 62 * char_w, char_h))
-							screen.blit(font_obj.render(r_txt, True, PygameVisualEngine.C64_PALETTE.get(0)), (px + 3 * char_w, py + y_off * char_h))
+							set_form.put_pygame(screen, font_obj, r_id, px + 3 * char_w, py + y_off * char_h, r_txt, PygameVisualEngine.C64_PALETTE.get(0), letter_w, char_h, set_fields.get(r_id), is_en)
 						else:
 							col = PygameVisualEngine.C64_PALETTE.get(1) if is_en else PygameVisualEngine.C64_PALETTE.get(12)
-							screen.blit(font_obj.render(r_txt, True, col), (px + 3 * char_w, py + y_off * char_h))
+							set_form.put_pygame(screen, font_obj, r_id, px + 3 * char_w, py + y_off * char_h, r_txt, col, letter_w, char_h, set_fields.get(r_id))
 
-					screen.blit(font_obj.render("Accepts 'G'/'GB' or 'MB' (20MB - 8G).", True, PygameVisualEngine.C64_PALETTE.get(12)), (px + 3 * char_w, py + 12 * char_h))
-					screen.blit(font_obj.render(" [UP/DN] Move | [ENTER/SPACE] Toggle/Edit | [ESC] Save & Exit ", True, PygameVisualEngine.C64_PALETTE.get(1)), (px + 3 * char_w, py + 17 * char_h))
+					screen.blit(font_obj.render("     Accepts 'G'/'GB' or 'MB' (20MB - 8G).", True, PygameVisualEngine.C64_PALETTE.get(12)), (px + 3 * char_w, py + 9 * char_h))
+					screen.blit(font_obj.render(f"       {vice_text}", True, PygameVisualEngine.C64_PALETTE.get(13 if vice_ok else 7)), (px + 3 * char_w, py + 16 * char_h))
+					screen.blit(font_obj.render(" [UP/DN] Move | [ENTER/SPACE] Toggle/Edit | [ESC] Save & Exit ", True, PygameVisualEngine.C64_PALETTE.get(1)), (px + 3 * char_w, py + 18 * char_h))
 
 				elif global_tui_state.get("menu_mode") == "PYGAME_DEV_MODE":
 					insp_side = global_tui_state.get("dev_inspect_side", global_tui_state.get("active_side", "left"))
@@ -1156,7 +1604,7 @@ class PygameVisualEngine:
 					h = p.get("vfs_handler")
 					d_rows = [
 						("Target Panel Side", f"< {insp_side.upper()} > (ENTER/SPACE switch)", True),
-						("panel['is_in_container']", str(p.get("is_in_container", False)), True),
+						("panel['is_in_container']", str(p.get("is_in_container", False)), False),
 						("panel['read_only_container']", str(p.get("read_only_container", False)), True),
 						("panel['no_sector_editor']", str(p.get("no_sector_editor", False)), True),
 						("handler.read_only", str(getattr(h, "read_only", False) if h else False), h is not None),
@@ -1171,7 +1619,7 @@ class PygameVisualEngine:
 					screen.blit(font_obj.render(" DEV MODE: LIVE PANEL & VFS STATE INSPECTOR", True, PygameVisualEngine.C64_PALETTE.get(1)), (px + 2 * char_w, py + 1 * char_h))
 					screen.blit(font_obj.render("-" * 70, True, PygameVisualEngine.C64_PALETTE.get(12)), (px + 2 * char_w, py + 2 * char_h))
 					for idx_d, (lbl_d, val_d, ed_d) in enumerate(d_rows):
-						tag_d = "[TOGGLE]" if ed_d else "[READ]	 "
+						tag_d = "[TOGGLE]" if ed_d else "[READ]  "
 						txt_d = f"{tag_d} {lbl_d:<26}: {val_d}"[:70]
 						ry_d = py + (4 + idx_d) * char_h
 						if idx_d == dev_row:
@@ -1232,9 +1680,12 @@ class PygameVisualEngine:
 					pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE[1], (px, py, pw, ph))
 					pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE[0], (px + 2, py + 2, pw - 4, ph - 4))
 					screen.blit(font_obj.render(ctx.get("prompt_title", "ENTER VALUE:"), True, PygameVisualEngine.C64_PALETTE[1]), (px + 2 * char_w, py + 1 * char_h))
-					screen.blit(font_obj.render(f"> {ctx.get('user_input_buffer', '')}_", True, PygameVisualEngine.C64_PALETTE[3]), (px + 2 * char_w, py + 3 * char_h))
+					ctx["prompt_form"].start(px, px + pw)
+					ctx["prompt_form"].put_pygame(screen, font_obj, 0, px + 2 * char_w, py + 3 * char_h, f"[ {ctx['prompt_field'].show(min(60, ctx['prompt_field'].limit))}]", PygameVisualEngine.C64_PALETTE[3], letter_w, char_h, ctx["prompt_field"], True)
 
-				screen.blit(font_obj.render(" [R] Read Sec │ [W] Write Sec │ [J] Context Jump │ [+/-] Next/Prev Sec ", True, PygameVisualEngine.C64_PALETTE[1]), (2 * char_w, 25 * char_h))
+				ed_options = " [R] Read Sec │ [W] Write Sec │ [J] Context Jump │ [+] Next │ [-] Prev"
+				screen.blit(font_obj.render(ed_options, True, PygameVisualEngine.C64_PALETTE[1]), (2 * char_w, 25 * char_h))
+				EditorMouse.sector_areas(ctx, 11 * char_w, 61 * char_w, 8 * char_h, char_w, char_h, [(2 * char_w, 25 * char_h, ed_options)])
 				screen.blit(font_obj.render(" [T] Type Text │ [@] Change Hex │ [Q/ESC] Exit Editor to Panels ", True, PygameVisualEngine.C64_PALETTE[1]), (2 * char_w, 26 * char_h))
 				screen.blit(font_obj.render(f" STATUS: {ctx.get('status_msg', 'Active.')}"[:76], True, PygameVisualEngine.C64_PALETTE[1]), (2 * char_w, 28 * char_h))
 			elif global_tui_state.get("menu_mode") == "PYGAME_BAM":
@@ -1277,7 +1728,26 @@ class PygameVisualEngine:
 						else:
 							screen.blit(font_obj.render(f" {glyph} ", True, g_col), (cx_b, ry_b))
 
-				screen.blit(font_obj.render(" [-] = Free | [*] = Used | ARROWS = Move | SPACE = Toggle", True, PygameVisualEngine.C64_PALETTE[1]), (3 * char_w, 25 * char_h))
+				# Scroll bars, right of and below the grid
+				EditorMouse.bam_grid(b_ctx, 9 * char_w, 8 * char_h, 5 * char_w, char_h, 12, 16, 70 * char_w, 24 * char_h, char_w, char_h)
+				for is_vertical, bar in zip((True, False), EditorMouse.bam_bars(b_ctx)):
+					b_start, b_len, b_arrow = bar[:3]
+					thumb, t_size = EditorMouse.thumb(bar)
+					for p_from, p_size, p_col in ((b_start, b_len, 11), (thumb, t_size, 15)):
+						if is_vertical:
+							p_rect = (70 * char_w, p_from, char_w, p_size)
+						else:
+							p_rect = (p_from, 24 * char_h, p_size, char_h)
+						pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE[p_col], p_rect)
+					for p_from, points in ((b_start, (0.75, 0.25)), (b_start + b_len - b_arrow, (0.25, 0.75))):
+						base, tip = p_from + points[0] * b_arrow, p_from + points[1] * b_arrow
+						if is_vertical:
+							arrow_pts = [(70.15 * char_w, base), (70.85 * char_w, base), (70.5 * char_w, tip)]
+						else:
+							arrow_pts = [(base, 24.2 * char_h), (base, 24.8 * char_h), (tip, 24.5 * char_h)]
+						pygame.draw.polygon(screen, PygameVisualEngine.C64_PALETTE[1], arrow_pts)
+
+				screen.blit(font_obj.render(" [-] = Free | [*] = Used | ARROWS/MOUSE = Move | SPACE = Toggle", True, PygameVisualEngine.C64_PALETTE[1]), (3 * char_w, 25 * char_h))
 				screen.blit(font_obj.render(" [R] = Reverse BAM | [W] = Write to Disk | [Q/ESC] = Exit", True, PygameVisualEngine.C64_PALETTE[1]), (3 * char_w, 26 * char_h))
 				screen.blit(font_obj.render(f" STATUS: {b_ctx.get('status_msg', 'Active.')}"[:74], True, PygameVisualEngine.C64_PALETTE[7]), (3 * char_w, 28 * char_h))
 
@@ -1310,18 +1780,58 @@ class PygameVisualEngine:
 				
 				v_char_w, v_char_h = 16, 16
 				start_row = v_ctx.get("scroll_row", 0)
+				if disp_m == "PETSCII":
+					if "columns" not in v_ctx:
+						v_ctx["columns"] = PETSCIIAnsiMap.guess_columns(raw_payload)
+					if v_ctx.get("layout_columns") != v_ctx["columns"]:
+						v_ctx["layout"] = PETSCIIAnsiMap.lay_out(raw_payload, v_ctx["columns"])
+						v_ctx["layout_columns"] = v_ctx["columns"]
+					if not v_ctx.get("case_known"):
+						v_ctx["case_known"] = True
+						v_ctx["lowercase_toggle"] = PETSCIIAnsiMap.starts_lowercase(raw_payload, v_ctx["layout"])
 				status_str = "LOWERCASE: TEXT" if v_ctx.get("lowercase_toggle", True) else "UPPERCASE: GRAPHICS"
-				screen.blit(c64_font_obj.render(f"| Casing Status: {status_str:<45}|", True, PygameVisualEngine.C64_PALETTE[1], PygameVisualEngine.C64_PALETTE[0]), (2 * char_w, 2 * char_h))
+				program_view = disp_m in ProgramViewEngine.MODES
+				top_line = f"| Casing Status: {status_str:<45}|"
+				if program_view: # Also counts the rows, for the next line
+					v_ctx["program_width"] = 75 * char_w // letter_w
+					v_ctx["max_computed_rows"] = max(1, len(ProgramViewEngine.rows(v_ctx, v_ctx["program_width"])))
+					top_line = f"| {ProgramViewEngine.summary(v_ctx, short=True)[:43]:<43} |"
+				mode_name = {"BASIC_LIST": "BASIC", "ML_LIST": "M/L"}.get(disp_m, disp_m)
+				screen.blit(c64_font_obj.render(top_line, True, PygameVisualEngine.C64_PALETTE[1], PygameVisualEngine.C64_PALETTE[0]), (2 * char_w, 2 * char_h))
 				screen.blit(c64_font_obj.render(f"| [ARROWS]: Scroll View Up/Down │ Rows: {v_ctx.get('max_computed_rows', 1):<4} |", True, PygameVisualEngine.C64_PALETTE[1], PygameVisualEngine.C64_PALETTE[0]), (2 * char_w, 3 * char_h))
-				screen.blit(c64_font_obj.render(f"| File: '{v_ctx.get('file_name', 'UNKNOWN').upper()}' ({disp_m:<6})	  |", True, PygameVisualEngine.C64_PALETTE[1], PygameVisualEngine.C64_PALETTE[0]), (2 * char_w, 4 * char_h))
+				screen.blit(c64_font_obj.render(f"| File: '{v_ctx.get('file_name', 'UNKNOWN').upper()}' ({mode_name:<6})     |", True, PygameVisualEngine.C64_PALETTE[1], PygameVisualEngine.C64_PALETTE[0]), (2 * char_w, 4 * char_h))
 				screen.blit(c64_font_obj.render("-" * 47, True, PygameVisualEngine.C64_PALETTE[1]), (2 * char_w, 5 * char_h))
 
 				if disp_m == "PROMPT":
-					px, py, pw, ph = 14 * char_w, 11 * char_h, 52 * char_w, 7 * char_h
+					px, py, pw, ph = 6 * char_w, 8 * char_h, 68 * char_w, 18 * char_h
 					pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE[0], (px, py, pw, ph))
 					pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE[1], (px, py, pw, ph), 2)
 					screen.blit(font_obj.render(" SELECT TEXT TRANSLATION REPRESENTATION MODE: ", True, PygameVisualEngine.C64_PALETTE[1]), (px + 2 * char_w, py + 1 * char_h))
-					screen.blit(font_obj.render(" [A] ASCII | [P] Commodore PETSCII | [H] Hex Dump ", True, PygameVisualEngine.C64_PALETTE[1]), (px + 2 * char_w, py + 3 * char_h))
+					no_basic = ProgramViewEngine.program(v_ctx)["kind"] == "NONE"
+					v_ctx["click_rows"] = []
+					for row_p, text_p, usable in (
+						(3, "[A] ASCII | [P] Commodore PETSCII | [H] Hex Dump", True),
+						(5, "[B] BASIC program listing (with export to a text file)", not no_basic),
+						(6, "[M] Machine language disassembly", True),
+						(8, "[I] Convert this text listing into a BASIC program (.prg)", no_basic),
+						(10, "This file:", True),
+						(11, ProgramViewEngine.summary(v_ctx), True),
+						(16, "[ESC] Back to the panels", True),
+					):
+						screen.blit(font_obj.render(f" {text_p}", True, PygameVisualEngine.C64_PALETTE[1 if usable else 11]), (px + 2 * char_w, py + row_p * char_h))
+						if row_p not in (10, 11):
+							v_ctx["click_rows"].append((8 + row_p, 8, f" {text_p}"))
+					import textwrap
+					for idx_p, line_p in enumerate(textwrap.wrap(v_ctx.get("notice", ""), 62)[:2]):
+						screen.blit(font_obj.render(f" {line_p}", True, PygameVisualEngine.C64_PALETTE[7]), (px + 2 * char_w, py + (13 + idx_p) * char_h))
+				elif program_view:
+					kind_colors = {"N": 7, "B": 3, "T": 1, "C": 13, "A": 10}
+					for row_p, parts_p in enumerate(ProgramViewEngine.rows(v_ctx, v_ctx["program_width"])[start_row : start_row + 21]):
+						col_p = 0
+						for kind, text_p in parts_p:
+							if text_p.strip():
+								screen.blit(font_obj.render(text_p, True, PygameVisualEngine.C64_PALETTE[kind_colors[kind]]), (2 * char_w + col_p * letter_w, (6 * char_h) + (row_p * v_char_h)))
+							col_p += len(text_p)
 				elif disp_m == "HEX":
 					total_h_rows = max(1, (len(raw_payload) + 15) // 16)
 					v_ctx["max_computed_rows"] = total_h_rows
@@ -1336,63 +1846,52 @@ class PygameVisualEngine:
 						line_h = f"${off_h:04X}: {hex_h:<48} | {asc_h}"
 						screen.blit(font_obj.render(line_h[:76], True, PygameVisualEngine.C64_PALETTE[1]), (2 * char_w, (6 + r_h) * char_h))
 				else:
-					col_cnt, row_cnt = 0, 0
-					curr_fg = 15
-					reverse_mode = False
+					if "columns" not in v_ctx:
+						v_ctx["columns"] = PETSCIIAnsiMap.guess_columns(raw_payload, disp_m == "ASCII")
+					columns = v_ctx["columns"]
+
+					def draw_cell(font_used, text, color, where):
+						glyph = font_used.render(text, True, color)
+						if columns == 80: # Half as wide, like the C128 80-column screen
+							glyph = pygame.transform.scale(glyph, (8, 16)) if font_used is c64_font_obj else pygame.transform.smoothscale(glyph, (8, 16))
+						screen.blit(glyph, where)
+
+					if columns == 80:
+						v_char_w = 8
 					lowercase_mode = v_ctx.get("lowercase_toggle", True)
-					idx = 0
-					while idx < len(raw_payload) and row_cnt < (start_row + 21):
-						b = raw_payload[idx]
-						idx += 1
-						if b == 13:
-							col_cnt = 0
-							row_cnt += 1
-							reverse_mode = False
-							continue
-						elif b == 18:
-							reverse_mode = True
-							continue
-						elif b == 146:
-							reverse_mode = False
-							continue
-						elif b == 14:
-							lowercase_mode = True
-							continue
-						elif b == 142:
-							lowercase_mode = False
-							continue
-						C64_CODES = {144:0, 5:1, 28:2, 159:3, 156:4, 30:5, 31:6, 158:7, 129:8, 149:9, 150:10, 151:11, 152:12, 153:13, 154:14, 155:15}
-						if b in C64_CODES:
-							curr_fg = C64_CODES[b]
-							continue
-						
-						if row_cnt >= start_row:
-							render_y = (6 * char_h) + ((row_cnt - start_row) * v_char_h)
-							render_x = (2 * char_w) + (col_cnt * v_char_w)
-							
-							if disp_m == "ASCII":
-								# FIXED: Use a clean, modern monospace system font for perfect readability
+					if disp_m == "ASCII":
+						# FIXED: Use a clean, modern monospace system font for perfect readability, in a single color
+						if v_ctx.get("ascii_columns") != columns: # Counting the rows of a large file once is enough
+							v_ctx["ascii_columns"] = columns
+							v_ctx["ascii_rows"] = sum(len(ln) // columns + 1 for ln in raw_payload.split(b"\r"))
+						col_cnt, row_cnt = 0, 0
+						idx = 0
+						while idx < len(raw_payload) and row_cnt < (start_row + 21):
+							b = raw_payload[idx]
+							idx += 1
+							if b == 13:
+								col_cnt = 0
+								row_cnt += 1
+								continue
+							if row_cnt >= start_row:
 								char_str = chr(b) if 32 <= b <= 126 else "."
 								if not lowercase_mode:
 									char_str = char_str.upper()
-									
-								# FIXED: Explicitly force a static, single-tint color registry palette (White = Index 1) to eliminate color leaks!
-								screen.blit(font_obj.render(char_str, True, PygameVisualEngine.C64_PALETTE[1]), (render_x, render_y))
-							else:
-								# Keep your beautiful PETSCII custom mapping and dynamic color variables perfectly running!
-								if b == 0x00:
-									screen.blit(c64_font_obj.render(" ", True, PygameVisualEngine.C64_PALETTE[curr_fg]), (render_x, render_y))
-								else:
-									q_base = 0xE100 if lowercase_mode else 0xE000
-									if reverse_mode:
-										q_base += 0x0200
-									screen.blit(c64_font_obj.render(chr(q_base + b), True, PygameVisualEngine.C64_PALETTE[curr_fg]), (render_x, render_y))
-
-
-						col_cnt += 1
-						if col_cnt == 40:
-							col_cnt = 0
-							row_cnt += 1
+								draw_cell(font_obj, char_str, PygameVisualEngine.C64_PALETTE[1], ((2 * char_w) + (col_cnt * v_char_w), (6 * char_h) + ((row_cnt - start_row) * v_char_h)))
+							col_cnt += 1
+							if col_cnt == columns:
+								col_cnt = 0
+								row_cnt += 1
+						row_cnt = v_ctx["ascii_rows"]
+					else:
+						C64_CODES = {144:0, 5:1, 28:2, 159:3, 156:4, 30:5, 31:6, 158:7, 129:8, 149:9, 150:10, 151:11, 152:12, 153:13, 154:14, 155:15}
+						row_cnt = len(v_ctx["layout"])
+						for row_no, row_cells in enumerate(v_ctx["layout"][start_row : start_row + 21]):
+							for col_no, cell in enumerate(row_cells):
+								if cell:
+									code, reverse_mode, color_code = cell
+									q_base = (0xE100 if lowercase_mode else 0xE000) + (0x0200 if reverse_mode else 0)
+									draw_cell(c64_font_obj, chr(q_base + code), PygameVisualEngine.C64_PALETTE[C64_CODES.get(color_code, 1)], ((2 * char_w) + (col_no * v_char_w), (6 * char_h) + (row_no * v_char_h)))
 					v_ctx["max_computed_rows"] = max(row_cnt, 1)
 
 				pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE.get(0), (char_w * 2, char_h * 27, 76 * char_w, 4 * char_h))
@@ -1400,15 +1899,19 @@ class PygameVisualEngine:
 				
 				# Safe properties check: falls back smoothly to row 1 if the calculation engine hasn't initialized the key yet
 				max_computed = v_ctx.get("max_computed_rows", 1)
-				screen.blit(font_obj.render(f" LINE: {start_row}/{max_computed} │ STATUS: View Layer active. "[:76], True, PygameVisualEngine.C64_PALETTE.get(1)), (3 * char_w, 28 * char_h))
+				status_p = v_ctx.get("notice") or (f"Text shown as {ProgramViewEngine.text_codes(v_ctx)}" if disp_m == "ML_LIST" else "View Layer active. ")
+				screen.blit(font_obj.render(f" LINE: {start_row}/{max_computed} │ STATUS: {status_p if disp_m != 'PROMPT' else 'View Layer active. '}"[:76], True, PygameVisualEngine.C64_PALETTE.get(1)), (3 * char_w, 28 * char_h))
 				
-				screen.blit(font_obj.render(" [UP/DOWN] Scroll File │ [PAGE UP/DOWN] Large Leap │ [C] Toggle Casing ", True, PygameVisualEngine.C64_PALETTE.get(1)), (3 * char_w, 29 * char_h))
-				screen.blit(font_obj.render(" [ESC] Exit Viewer File and Return cleanly to Dual Explorer Panel Dashboards ", True, PygameVisualEngine.C64_PALETTE.get(1)), (3 * char_w, 30 * char_h))
+				keys_line = (" [UP/DN/WHEEL/PGUP/PGDN/HOME/END] Scroll" + (" │ [C] Casing" if disp_m in ("ASCII", "PETSCII") else "") + (f" │ [8] {40 if v_ctx['columns'] == 80 else 80} Columns" if disp_m in ("ASCII", "PETSCII") else "") + (f" │ [C] {'petcat' if v_ctx.get('magazine', True) else 'Magazine'} │ [E] Export" if disp_m == "BASIC_LIST" else "") + (f" │ [C] {ProgramViewEngine.text_codes(v_ctx, True)}" if disp_m == "ML_LIST" else ""))
+				exit_line = " [ESC] Exit Viewer File and Return cleanly to Dual Explorer Panel Dashboards "
+				v_ctx["click_rows"] = (v_ctx["click_rows"] if disp_m == "PROMPT" else []) + [(29, 3, keys_line), (30, 3, exit_line)]
+				screen.blit(font_obj.render(keys_line, True, PygameVisualEngine.C64_PALETTE.get(1)), (3 * char_w, 29 * char_h))
+				screen.blit(font_obj.render(exit_line, True, PygameVisualEngine.C64_PALETTE.get(1)), (3 * char_w, 30 * char_h))
 
 			if global_tui_state.get("menu_mode") not in ["PYGAME_VIEWER", "PYGAME_EDITOR", "PYGAME_BAM", "PYGAME_GCR"]:
 				screen.blit(font_obj.render(f" SYSTEM: {global_tui_state['command_buffer']}"[:76], True, PygameVisualEngine.C64_PALETTE.get(1)), (char_w * 3, char_h * 25))
 				pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE.get(1), (char_w * 2, char_h * 27, 76 * char_w, char_h))
-				screen.blit(font_obj.render(" 1 Help  2 Left   3 View  4 Edit  5 Copy  6 Rename 7 Mkdir	 8 Delete 9 Right 10 Quit ", True, PygameVisualEngine.C64_PALETTE.get(0)), (char_w * 2, char_h * 27))
+				screen.blit(font_obj.render(" 1 Help  2 Left   3 View  4 Edit  5 Copy  6 Rename 7 Mkdir  8 Delete 9 Right 10 Quit ", True, PygameVisualEngine.C64_PALETTE.get(0)), (char_w * 2, char_h * 27))
 				screen.blit(font_obj.render(" [F2/F9/M] Dropdown Menu │ [TAB] Swap Panel │ [Arrows] Move Highlight ", True, PygameVisualEngine.C64_PALETTE.get(1)), (char_w * 3, char_h * 29))
 
 
@@ -1424,14 +1927,40 @@ class PygameVisualEngine:
 						cur_mm = global_tui_state.get("menu_mode", "PANELS")
 						is_panel_mode = cur_mm in ("PANELS", "PYGAME_PANELS", "NORMAL")
 
+						# 0. The editors have their own mouse areas
+						if cur_mm == "PYGAME_BAM":
+							EditorMouse.bam_event(global_tui_state.get("bam_editor_state", {}), "press", mx_px, my_px)
+							continue
+						if cur_mm == "PYGAME_VIEWER":
+							for row_l, col_l, text_l in global_tui_state.get("viewer_runtime_context", {}).get("click_rows", []):
+								label = EditorMouse.label_key(text_l, (mx_px - col_l * char_w) // letter_w) if row_c == row_l else None
+								if label:
+									pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE if label == "ESC" else ord(label.lower()), unicode="" if label == "ESC" else label.lower()))
+							continue
+						if cur_mm == "PYGAME_EDITOR":
+							ctx = global_tui_state.get("editor_runtime_context", {})
+							if ctx.get("input_prompt_active"):
+								ctx["prompt_form"].click(*event.pos, letter_w, char_h)
+							else:
+								option = EditorMouse.sector_press(ctx, mx_px, my_px)
+								if option:
+									option_key = {"+": pygame.K_PLUS, "-": pygame.K_MINUS, "j": pygame.K_j}[option]
+									pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=option_key, unicode=option))
+							continue
+
 						# 1. Pygame Settings Popup Mouse Clicks (px=6, py=4, pw=68, ph=20)
 						if cur_mm == "PYGAME_SETTINGS":
-							settings_rows = {8: 0, 10: 1, 12: 2, 14: 3, 15: 4, 18: 5}
+							settings_rows = {8: 0, 9: 1, 10: 2, 11: 3, 12: 4, 15: 5, 17: 6}
+							if global_tui_state.get("vice_support"):
+								settings_rows.update({18: 7, 19: 8})
 							if 9 <= col_c < 71 and row_c in settings_rows:
 								global_tui_state["pygame_settings_row"] = settings_rows[row_c]
-								pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN))
-							elif row_c == 21 or not (6 <= col_c < 74 and 4 <= row_c < 24):
-								pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE))
+								if settings_rows[row_c] in (4, 7): # Puts the cursor where the text was clicked
+									global_tui_state["_settings_form"].click(*event.pos, letter_w, char_h)
+									continue
+								pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN, unicode="", mod=0))
+							elif row_c == 22 or not (6 <= col_c < 74 and 4 <= row_c < 24):
+								pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE, unicode="", mod=0))
 							continue
 
 						# 2. Pygame Credits Popup Click Anywhere to Close
@@ -1457,7 +1986,7 @@ class PygameVisualEngine:
 							sx_c = menu_cols.get(m_hdr, 2)
 							if sx_c <= col_c <= sx_c + 54 and 5 <= row_c < 5 + len(items):
 								global_tui_state["active_menu_item_idx"] = row_c - 5
-								pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN))
+								pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN, unicode="", mod=0))
 							else:
 								global_tui_state["menu_mode"] = "PANELS"
 							continue
@@ -1478,17 +2007,17 @@ class PygameVisualEngine:
 								global_tui_state["menu_mode"] = "MENU"
 								global_tui_state["active_menu_header_idx"] = 1
 								global_tui_state["active_menu_item_idx"] = 0
-								pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN))
+								pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN, unicode="", mod=0))
 							elif 23 <= col_c < 30:							# 4 Edit (only when disk mounted)
 								if cur_p.get("is_in_container") and not cur_p.get("no_sector_editor", False):
 									global_tui_state["menu_mode"] = "MENU"
 									global_tui_state["active_menu_header_idx"] = 0 if cur_side == "left" else 4
 									global_tui_state["active_menu_item_idx"] = 1
-									pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN))
+									pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN, unicode="", mod=0))
 								else:
-									global_tui_state["command_buffer"] = "ALERT: Mount a disk image first to open Sector Editor."
+									global_tui_state["command_buffer"] = CPMFileSystem.no_editor_text(global_tui_state)
 							elif 30 <= col_c < 37:							# 5 Copy
-								FileCopyEngine.execute_copy(global_tui_state)
+								FileCopyEngine.execute_copy(global_tui_state, pg_prompt_overwrite)
 							elif 37 <= col_c < 41: # 6 RenMov
 								pg_rename_item_wizard(global_tui_state.get("active_side", "left"))
 							elif 41 <= col_c < 47:							# 7 Mkdir
@@ -1560,6 +2089,11 @@ class PygameVisualEngine:
 											)
 										continue
 
+				elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
+					if global_tui_state.get("menu_mode") == "PYGAME_BAM":
+						EditorMouse.bam_event(global_tui_state.get("bam_editor_state", {}), "release", *event.pos)
+					continue
+
 				elif event.type == pygame.MOUSEWHEEL:
 					if global_tui_state.get("menu_mode", "PANELS") in ("PANELS", "PYGAME_PANELS", "NORMAL"):
 						mx_px, _ = pygame.mouse.get_pos()
@@ -1568,9 +2102,25 @@ class PygameVisualEngine:
 						direction = "UP" if event.y > 0 else "DOWN"
 						for _ in range(3):
 							TUIController.process_scrolling_movement(global_tui_state[wheel_side], direction, (24, 80))
+					elif global_tui_state.get("menu_mode") == "PYGAME_BAM":
+						if event.y:
+							EditorMouse.bam_event(global_tui_state.get("bam_editor_state", {}), "wheel_up" if event.y > 0 else "wheel_down", 0, 0)
+					elif global_tui_state.get("menu_mode") == "PYGAME_VIEWER":
+						v_ctx = global_tui_state.get("viewer_runtime_context", {})
+						if v_ctx.get("display_mode", "PROMPT") != "PROMPT":
+							cur_scroll = v_ctx.get("scroll_row", 0)
+							rows_in_view = 20 if v_ctx["display_mode"] == "HEX" else 21
+							if event.y > 0:
+								v_ctx["scroll_row"] = max(0, cur_scroll - 3 * event.y)
+							elif event.y < 0:
+								# Stops when the last row is in view, but never jumps back if the keys went further
+								v_ctx["scroll_row"] = max(cur_scroll, min(cur_scroll - 3 * event.y, v_ctx.get("max_computed_rows", 1) - rows_in_view))
 					continue
 
 				elif event.type == pygame.MOUSEMOTION and event.buttons[0]:
+					if global_tui_state.get("menu_mode") == "PYGAME_BAM":
+						EditorMouse.bam_event(global_tui_state.get("bam_editor_state", {}), "move", *event.pos)
+						continue
 					if global_tui_state.get("menu_mode", "PANELS") in ("PANELS", "PYGAME_PANELS", "NORMAL"):
 						mx_px, my_px = event.pos
 						col_c = mx_px // char_w
@@ -1604,19 +2154,15 @@ class PygameVisualEngine:
 					if mm_mode == "PYGAME_EDITOR":
 						ctx = global_tui_state.get("editor_runtime_context", {})
 						c_off = ctx.get("cursor_offset", 0)
-						active_handler = left_state.get("vfs_handler") if (global_tui_state["active_side"] == "left") else right_state.get("vfs_handler")
+						active_handler = ctx.get("vfs_handler") # Always the disk the editor was opened on
 						if ctx.get("input_prompt_active"):
 							if event.key == pygame.K_ESCAPE:
 								ctx["input_prompt_active"] = False
-								ctx["user_input_buffer"] = ""
 								ctx["status_msg"] = "Prompt aborted cleanly."
-							elif event.key == pygame.K_BACKSPACE:
-								ctx["user_input_buffer"] = ctx.get("user_input_buffer", "")[:-1]
 							elif event.key in [pygame.K_RETURN, pygame.K_KP_ENTER]:
-								input_raw = ctx.get("user_input_buffer", "").strip()
+								input_raw = ctx["prompt_field"].text.strip()
 								p_type = ctx.get("prompt_type", "")
 								ctx["input_prompt_active"] = False
-								ctx["user_input_buffer"] = ""
 								if p_type == "READ":
 									try:
 										nt_str, ns_str = input_raw.split(",")
@@ -1642,14 +2188,8 @@ class PygameVisualEngine:
 									for idx, char in enumerate(input_raw):
 										ctx["buffer"][(c_off + idx) % 256] = ord(char) & 0xFF
 									ctx["status_msg"] = f"SUCCESS: Encoded raw string value onto sector block."
-							elif event.unicode and event.unicode.isprintable():
-								p_type = ctx.get("prompt_type", "")
-								current_buf = ctx.get("user_input_buffer", "")
-								if p_type == "HEX" and len(current_buf) >= 2:
-									continue
-								elif p_type == "TEXT" and len(current_buf) >= (256 - c_off):
-									continue
-								ctx["user_input_buffer"] = current_buf + event.unicode
+							else:
+								ctx["prompt_field"].pygame_key(event)
 							continue
 						
 						if event.key in [pygame.K_ESCAPE, pygame.K_q]:
@@ -1730,17 +2270,17 @@ class PygameVisualEngine:
 						elif event.key == pygame.K_r:
 							ctx["input_prompt_active"] = True
 							ctx["prompt_type"] = "READ"
-							ctx["user_input_buffer"] = ""
+							ctx["prompt_field"], ctx["prompt_form"] = TextField("", 12), FieldForm()
 							ctx["prompt_title"] = "READ SECTOR COMMAND (Format: Track,Sector e.g. 18,1):"
 						elif event.key == pygame.K_t:
 							ctx["input_prompt_active"] = True
 							ctx["prompt_type"] = "TEXT"
-							ctx["user_input_buffer"] = ""
+							ctx["prompt_field"], ctx["prompt_form"] = TextField("", 256 - c_off), FieldForm()
 							ctx["prompt_title"] = f"STRING CHARACTER INJECTOR (Max room left: {256 - c_off} bytes):"
 						elif event.key == pygame.K_2 and (pygame.key.get_mods() & pygame.KMOD_SHIFT):
 							ctx["input_prompt_active"] = True
 							ctx["prompt_type"] = "HEX"
-							ctx["user_input_buffer"] = ""
+							ctx["prompt_field"], ctx["prompt_form"] = TextField("", 2), FieldForm()
 							ctx["prompt_title"] = f"CELL OVERWRITE OFFSET ${c_off:02X} (Type exactly 2 Hex characters):"
 					elif mm_mode == "PYGAME_CREDITS":
 						global_tui_state["menu_mode"] = "PANELS"
@@ -1749,6 +2289,13 @@ class PygameVisualEngine:
 							global_tui_state["pygame_settings_row"] = 0
 						sel_row = global_tui_state["pygame_settings_row"]
 						curr_ov = global_tui_state.get("override_cmd_hd_max_size", False)
+						setting_rows = 9 if global_tui_state.get("vice_support") else 7
+
+						# In the path field, all letters belong to the path
+						set_fields = global_tui_state["_settings_fields"]
+						if sel_row == 7 and set_fields[7].pygame_key(event):
+							global_tui_state["vice_path"] = set_fields[7].text
+							continue
 
 						if event.key == pygame.K_ESCAPE:
 							current_visual_mode = global_tui_state.get("visual_mode", "STANDARD")
@@ -1769,7 +2316,11 @@ class PygameVisualEngine:
 								"custom_cmd_hd_size_str": raw_sz,
 								"custom_cmd_hd_blocks_value": blocks,
 								"disable_file_delete_warning": global_tui_state.get("disable_file_delete_warning", False),
+								"vice_support": bool(global_tui_state.get("vice_support", False)),
+								"vice_path": str(global_tui_state.get("vice_path", "")).strip(),
 							})
+							for key_v in ("vice_support", "vice_path", "_settings_fields", "_settings_form"): # Read again the next time, as text mode can change them too
+								global_tui_state.pop(key_v, None)
 							if current_visual_mode == "STANDARD":
 								global_tui_state["visual_mode"] = "STANDARD"
 								running_mirror = False
@@ -1777,20 +2328,13 @@ class PygameVisualEngine:
 								global_tui_state["menu_mode"] = "PANELS"
 							continue
 						elif event.key in (pygame.K_UP, pygame.K_w):
-							global_tui_state["pygame_settings_row"] = (sel_row - 1) % 6
+							global_tui_state["pygame_settings_row"] = (sel_row - 1) % setting_rows
 							continue
 						elif event.key in (pygame.K_DOWN, pygame.K_s):
-							global_tui_state["pygame_settings_row"] = (sel_row + 1) % 6
+							global_tui_state["pygame_settings_row"] = (sel_row + 1) % setting_rows
 							continue
-						elif sel_row == 4 and curr_ov and event.key == pygame.K_BACKSPACE:
-							cur_s = str(global_tui_state.get("custom_cmd_hd_size_str", "8G"))
-							global_tui_state["custom_cmd_hd_size_str"] = cur_s[:-1]
-							continue
-						elif sel_row == 4 and curr_ov and event.unicode and event.unicode.isprintable():
-							ch_u = event.unicode.upper()
-							cur_s = str(global_tui_state.get("custom_cmd_hd_size_str", "8G"))
-							if (ch_u.isdigit() or ch_u in ("M", "G", "B")) and len(cur_s) < 8:
-								global_tui_state["custom_cmd_hd_size_str"] = cur_s + ch_u
+						elif sel_row == 4 and curr_ov and set_fields[4].pygame_key(event):
+							global_tui_state["custom_cmd_hd_size_str"] = set_fields[4].text
 							continue
 						elif event.key in [pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE]:
 							if sel_row == 0:
@@ -1805,6 +2349,11 @@ class PygameVisualEngine:
 								global_tui_state["override_cmd_hd_max_size"] = not curr_ov
 							elif sel_row == 5:
 								global_tui_state["disable_file_delete_warning"] = not global_tui_state.get("disable_file_delete_warning", False)
+							elif sel_row == 6:
+								global_tui_state["vice_support"] = not global_tui_state.get("vice_support", False)
+							elif sel_row == 8:
+								global_tui_state["vice_path"] = pg_browse_vice(global_tui_state["vice_path"]) or global_tui_state["vice_path"]
+								set_fields[7].text = global_tui_state["vice_path"]
 							continue
 
 					elif mm_mode == "PYGAME_DEV_MODE":
@@ -1824,8 +2373,8 @@ class PygameVisualEngine:
 						elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
 							if dev_row == 0:
 								global_tui_state["dev_inspect_side"] = "right" if insp_side == "left" else "left"
-							elif dev_row in (1, 2, 3):
-								tk = ["is_in_container", "read_only_container", "no_sector_editor"][dev_row - 1]
+							elif dev_row in (2, 3): # Changing is_in_container by hand would leave the panel half mounted
+								tk = ["read_only_container", "no_sector_editor"][dev_row - 2]
 								p[tk] = not bool(p.get(tk, False))
 							elif dev_row == 4 and h is not None:
 								h.read_only = not bool(getattr(h, "read_only", False))
@@ -1846,22 +2395,18 @@ class PygameVisualEngine:
 							global_tui_state["command_buffer"] = "Returned cleanly from BAM Editor."
 						elif event.key == pygame.K_UP and cur_s > 0:
 							b_ctx["cursor_sector"] = cur_s - 1
-							if b_ctx["cursor_sector"] < b_ctx.get("top_visible_sector", 0):
-								b_ctx["top_visible_sector"] = b_ctx["cursor_sector"]
+							EditorMouse.bam_show_cursor(b_ctx)
 						elif event.key == pygame.K_DOWN and cur_s < s_map.get(cur_t, 21) - 1:
 							b_ctx["cursor_sector"] = cur_s + 1
-							if b_ctx["cursor_sector"] >= b_ctx.get("top_visible_sector", 0) + 16:
-								b_ctx["top_visible_sector"] = b_ctx["cursor_sector"] - 15
+							EditorMouse.bam_show_cursor(b_ctx)
 						elif event.key == pygame.K_LEFT and cur_t > 1:
 							b_ctx["cursor_track"] = cur_t - 1
 							b_ctx["cursor_sector"] = min(cur_s, s_map.get(b_ctx["cursor_track"], 21) - 1)
-							if b_ctx["cursor_track"] < b_ctx.get("left_visible_track", 1):
-								b_ctx["left_visible_track"] = b_ctx["cursor_track"]
+							EditorMouse.bam_show_cursor(b_ctx)
 						elif event.key == pygame.K_RIGHT and cur_t < max_t:
 							b_ctx["cursor_track"] = cur_t + 1
 							b_ctx["cursor_sector"] = min(cur_s, s_map.get(b_ctx["cursor_track"], 21) - 1)
-							if b_ctx["cursor_track"] >= b_ctx.get("left_visible_track", 1) + 12:
-								b_ctx["left_visible_track"] = b_ctx["cursor_track"] - 11
+							EditorMouse.bam_show_cursor(b_ctx)
 						elif event.key == pygame.K_SPACE and b_mgr:
 							b_mgr.toggle_sector(cur_t, cur_s)
 							b_ctx["dirty"] = True
@@ -1929,18 +2474,18 @@ class PygameVisualEngine:
 							global_tui_state["menu_mode"] = "MENU"
 							global_tui_state["active_menu_header_idx"] = 0 if active_side_key == "left" else 4
 							global_tui_state["active_menu_item_idx"] = 1
-							pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN))
+							pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN, unicode="", mod=0))
 						else:
-							global_tui_state["command_buffer"] = "ALERT: Mount a disk image first to open Sector Editor."
+							global_tui_state["command_buffer"] = CPMFileSystem.no_editor_text(global_tui_state)
 						continue
 					elif event.key == pygame.K_F3:
 						global_tui_state["menu_mode"] = "MENU"
 						global_tui_state["active_menu_header_idx"] = 1
 						global_tui_state["active_menu_item_idx"] = 0
-						pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN))
+						pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN, unicode="", mod=0))
 						continue
 					elif event.key == pygame.K_F5:
-						FileCopyEngine.execute_copy(global_tui_state)
+						FileCopyEngine.execute_copy(global_tui_state, pg_prompt_overwrite)
 						continue
 					elif event.key == pygame.K_F6 and (pygame.key.get_mods() & pygame.KMOD_CTRL):
 						pg_rename_disk_wizard(global_tui_state.get("active_side", "left"))
@@ -1963,7 +2508,7 @@ class PygameVisualEngine:
 					elif event.key == pygame.K_g and (pygame.key.get_mods() & pygame.KMOD_CTRL):
 						pg_file_info_modal(global_tui_state.get("active_side", "left"))
 						continue
-					elif event.key in [pygame.K_F2, pygame.K_F9, pygame.K_m]:
+					elif event.key in [pygame.K_F2, pygame.K_F9, pygame.K_m] and not (event.key == pygame.K_m and global_tui_state.get("menu_mode") == "PYGAME_VIEWER"):
 						global_tui_state["menu_mode"] = "MENU"
 						global_tui_state["active_menu_header_idx"] = 4 if event.key == pygame.K_F9 else 0
 						global_tui_state["active_menu_item_idx"] = 0
@@ -1991,6 +2536,9 @@ class PygameVisualEngine:
 							target_panel = global_tui_state[active_side_str]
 							if m_idx == 3 and i_idx == 0:
 								global_tui_state["menu_mode"] = "PYGAME_SETTINGS"
+							elif m_idx == 2:
+								SharedVFSController.run_command_menu(global_tui_state, i_idx, lambda msg: pg_show_copy_progress(1, 1, msg))
+								continue
 							elif m_idx == 3 and i_idx == 1:
 								global_tui_state["dev_inspect_side"] = global_tui_state.get("active_side", "left")
 								global_tui_state["dev_selected_row"] = 0
@@ -2013,6 +2561,7 @@ class PygameVisualEngine:
 									"cursor_offset": 0,
 									"edit_mode": "NAV",
 									"status_msg": f"Sector Editor Active ({fmt_type}). Arrow keys navigation.",
+									"vfs_handler": h_ed,
 									"buffer": bytearray(h_ed.read_virtual_sector(start_t, start_s))
 								}
 								global_tui_state["menu_mode"] = "PYGAME_EDITOR"
@@ -2072,9 +2621,37 @@ class PygameVisualEngine:
 								global_tui_state["menu_mode"] = "PANELS"
 								pg_rename_disk_wizard(target_side)
 								continue
+							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Format Disk" in items[i_idx]:
+								global_tui_state["menu_mode"] = "PANELS"
+								pg_rename_disk_wizard("left" if m_idx == 0 else "right", do_format=True)
+								continue
 							elif (m_idx == 0 or m_idx == 4) and "Create Image" in items[i_idx]:
 								global_tui_state["menu_mode"] = "PANELS"
 								pg_create_image_wizard("left" if m_idx == 0 else "right")
+								continue
+							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Open Disk in VICE" in items[i_idx]:
+								global_tui_state["menu_mode"] = "PANELS"
+								disk_v = ViceEngine.mounted_disk(global_tui_state["left" if m_idx == 0 else "right"])
+								if disk_v:
+									global_tui_state["command_buffer"] = pg_vice_disk_dialog(disk_v)
+								continue
+							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Switch to C" in items[i_idx]:
+								global_tui_state["menu_mode"] = "PANELS"
+								global_tui_state["command_buffer"] = CPMFileSystem.switch_panel(global_tui_state["left" if m_idx == 0 else "right"])
+								continue
+							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Copy CP/M System" in items[i_idx]:
+								global_tui_state["menu_mode"] = "PANELS"
+								global_tui_state["command_buffer"] = CPMFileSystem.run_copy_system(
+									global_tui_state, "left" if m_idx == 0 else "right", pg_confirm_delete
+								)
+								continue
+							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Recover CMD Image" in items[i_idx]:
+								global_tui_state["menu_mode"] = "PANELS"
+								pg_recovery_dialog("left" if m_idx == 0 else "right")
+								continue
+							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Create Archive" in items[i_idx]:
+								global_tui_state["menu_mode"] = "PANELS"
+								pg_create_archive_wizard("left" if m_idx == 0 else "right")
 								continue
 							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Make Subdir" in items[i_idx]:
 								global_tui_state["menu_mode"] = "PANELS"
@@ -2090,9 +2667,15 @@ class PygameVisualEngine:
 								if dc_warn and not pg_confirm_delete("Warning copying from .G64 to .D64 may result in missing format data inside the .D64 or a non-working .D64. Still proceed?"):
 									global_tui_state["command_buffer"] = "Disk image copy cancelled."
 									continue
+								id_choices = DiskCopyEngine.get_zipcode_id_choices(global_tui_state, src_side)
+								new_id = pg_choose_disk_id(id_choices) if id_choices else None
+								if id_choices and new_id is None:
+									global_tui_state["command_buffer"] = "Disk image copy cancelled."
+									continue
 								_, msg = DiskCopyEngine.execute_disk_copy(
 									global_tui_state, src_side,
-									progress_cb=lambda m: pg_show_copy_progress(1, 1, m)
+									progress_cb=lambda m: pg_show_copy_progress(1, 1, m),
+									disk_id=new_id
 								)
 								dst_side = "right" if src_side == "left" else "left"
 								dst_p = global_tui_state.get(dst_side, {})
@@ -2120,29 +2703,31 @@ class PygameVisualEngine:
 								s_p = global_tui_state[src_side]
 								s_it = s_p["file_list"][s_p["highlight_index"]]
 								def_nm = os.path.splitext(s_it.get("name", "IMPORT"))[0].upper()[:16]
-								p_buf = list(def_nm)
+								form_i = FieldForm()
+								name_field = TextField(def_nm, 16, str.upper, lambda char: char not in '\\/:*?"<>|')
 								px_i, py_i, pw_i, ph_i = char_w * 11, char_h * 9, char_w * 58, char_h * 10
 								chosen_nm = None
 								while True:
+									form_i.start(px_i, px_i + pw_i)
 									pygame.draw.rect(screen, (0, 0, 170), (px_i, py_i, pw_i, ph_i))
 									pygame.draw.rect(screen, (255, 255, 255), (px_i, py_i, pw_i, ph_i), 2)
 									screen.blit(font_obj.render(" IMPORT DISK IMAGE AS NEW PARTITION", True, (255, 255, 85)), (px_i + char_w * 2, py_i + char_h))
 									screen.blit(font_obj.render(f" Source : {s_it.get('name', '')[:38]}", True, (255, 255, 255)), (px_i + char_w * 2, py_i + char_h * 3))
 									pygame.draw.rect(screen, (255, 255, 255), (px_i + char_w * 2, py_i + char_h * 5, pw_i - char_w * 4, char_h))
-									screen.blit(font_obj.render(f" Partition Name: [ {''.join(p_buf):<16} ] ", True, (0, 0, 0)), (px_i + char_w * 2, py_i + char_h * 5))
+									form_i.put_pygame(screen, font_obj, 0, px_i + char_w * 2, py_i + char_h * 5, f" Partition Name: [ {name_field.show(16)}] ", (0, 0, 0), letter_w, char_h, name_field, True)
+									form_i.footer(px_i + char_w * 13, py_i + char_h * 8, " [ENTER] Import | [ESC] Cancel ")
 									screen.blit(font_obj.render(" [ENTER] Import | [ESC] Cancel ", True, (170, 255, 255)), (px_i + char_w * 13, py_i + char_h * 8))
 									pygame.display.flip()
 									aborted_i = False
 									for ev_i in pygame.event.get():
+										ev_i, _ = form_i.read_pygame(ev_i, letter_w, char_h)
 										if ev_i.type == pygame.KEYDOWN:
 											if ev_i.key == pygame.K_ESCAPE:
 												aborted_i = True
-											elif ev_i.key == pygame.K_BACKSPACE and p_buf:
-												p_buf.pop()
 											elif ev_i.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
-												chosen_nm = "".join(p_buf).strip()
-											elif ev_i.unicode and ev_i.unicode.isprintable() and len(p_buf) < 16 and ev_i.unicode not in '\\/:*?"<>|':
-												p_buf.append(ev_i.unicode.upper())
+												chosen_nm = name_field.text.strip()
+											else:
+												name_field.pygame_key(ev_i)
 									if aborted_i or chosen_nm is not None:
 										pygame.event.clear()
 										break
@@ -2156,7 +2741,7 @@ class PygameVisualEngine:
 								global_tui_state["command_buffer"] = msg
 								continue
 
-							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and any(k in items[i_idx] for k in ("Create New Partition", "Delete Partition", "Partition Cleanup")):
+							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and any(k in items[i_idx] for k in ("Create New Partition", "Set Default Partition", "Delete Partition", "Partition Cleanup", "Export partition to Disk image")):
 								sel_txt = items[i_idx]
 								target_side = "left" if m_idx == 0 else "right"
 								t_panel = global_tui_state[target_side]
@@ -2164,13 +2749,33 @@ class PygameVisualEngine:
 								global_tui_state["menu_mode"] = "PANELS"
 								if "Create New Partition" in sel_txt:
 									pg_cmd_partition_wizard(target_side)
+								elif "Set Default Partition" in sel_txt:
+									if not CMDPartitionManager.get_default_choices(t_handler):
+										global_tui_state["command_buffer"] = "ALERT: There is no partition to set as the default yet."
+										continue
+									fl = t_panel.get("file_list", [])
+									hi = t_panel.get("highlight_index", 0)
+									start_id = fl[hi].get("sector") if fl and hi < len(fl) else None
+									new_id = pg_choose_default_partition(t_handler, "SET DEFAULT PARTITION", start_id=start_id)
+									if new_id is None:
+										global_tui_state["command_buffer"] = "Set Default Partition cancelled."
+										continue
+									_, msg = CMDPartitionManager.set_default_partition(t_handler, new_id)
+									FileCopyEngine._refresh_panel_view(t_panel)
+									global_tui_state["command_buffer"] = msg
 								elif "Delete Partition" in sel_txt:
 									fl = t_panel.get("file_list", [])
 									hi = t_panel.get("highlight_index", 0)
 									if fl and hi < len(fl) and fl[hi].get("name") not in ("..", "SYSTEM"):
 										p_item = fl[hi]
 										if pg_confirm_delete(f"Delete partition '{p_item['name']}'?"):
-											_, msg = CMDPartitionManager.delete_partition(t_handler, p_item.get("sector", -1))
+											new_id = None
+											if CMDPartitionManager.needs_new_default(t_handler, p_item.get("sector", -1)):
+												new_id = pg_choose_default_partition(t_handler, f"DELETING THE DEFAULT '{p_item['name']}': CHOOSE A NEW ONE", exclude_id=p_item["sector"])
+												if new_id is None:
+													global_tui_state["command_buffer"] = "Delete cancelled: no new default partition was chosen."
+													continue
+											_, msg = CMDPartitionManager.delete_partition(t_handler, p_item.get("sector", -1), new_id)
 											FileCopyEngine._refresh_panel_view(t_panel)
 											global_tui_state["command_buffer"] = msg
 									else:
@@ -2191,7 +2796,7 @@ class PygameVisualEngine:
 										pygame.draw.rect(screen, (0, 0, 170), (px_e, py_e, pw_e, ph_e))
 										pygame.draw.rect(screen, (255, 255, 255), (px_e, py_e, pw_e, ph_e), 2)
 										screen.blit(font_obj.render(" EXPORT 1541 PARTITION FORMAT", True, (255, 255, 85)), (px_e + char_w * 2, py_e + char_h))
-										screen.blit(font_obj.render(" [D] Standard .D64	 |	[G] GCR .G64  |	 [ESC] ", True, (255, 255, 255)), (px_e + char_w * 2, py_e + char_h * 3))
+										screen.blit(font_obj.render(" [D] Standard .D64  |  [G] GCR .G64  |  [ESC] ", True, (255, 255, 255)), (px_e + char_w * 2, py_e + char_h * 3))
 										pygame.display.flip()
 										while True:
 											for ev_e in pygame.event.get():
@@ -2216,26 +2821,13 @@ class PygameVisualEngine:
 									)
 									global_tui_state["command_buffer"] = msg
 									continue
-
-								elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Rescan Directory" in items[i_idx]:
-									target_side = "left" if m_idx == 0 else "right"
-									t_p = global_tui_state[target_side]
-									global_tui_state["menu_mode"] = "PANELS"
-									if t_p.get("is_in_container") and t_p.get("vfs_handler"):
-										vh = t_p["vfs_handler"]
-										if hasattr(vh, "mount"):
-											vh.mount()
-										if hasattr(vh, "list_directory"):
-											res_fl = vh.list_directory()
-											if isinstance(res_fl, list):
-												vh.file_list = res_fl
-										t_p["file_list"] = getattr(vh, "file_list", [])
-										t_p["free_sectors_count"] = getattr(vh, "free_sectors_count", t_p.get("free_sectors_count", 0))
-										t_p["disk_label_msg"] = getattr(vh, "disk_label_msg", t_p.get("disk_label_msg", ""))
-									else:
-										FileCopyEngine._refresh_panel_view(t_p)
-									global_tui_state["command_buffer"] = f"Rescanned {target_side.upper()} panel."
-									continue
+							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Rescan Directory" in items[i_idx]:
+								target_side = "left" if m_idx == 0 else "right"
+								global_tui_state["menu_mode"] = "PANELS"
+								global_tui_state["command_buffer"] = FileCopyEngine.rescan_panel(
+									global_tui_state[target_side], target_side, pg_confirm_delete
+								)
+								continue
 							elif m_idx == 1 and i_idx == 0:
 								ledger = target_panel.get("file_list", [])
 								h_index = target_panel.get("highlight_index", 0)
@@ -2269,7 +2861,7 @@ class PygameVisualEngine:
 								continue
 							elif m_idx == 1 and i_idx == 1:
 									global_tui_state["menu_mode"] = "PANELS"
-									FileCopyEngine.execute_copy(global_tui_state)
+									FileCopyEngine.execute_copy(global_tui_state, pg_prompt_overwrite)
 									continue
 							elif m_idx == 1 and i_idx == 2:
 								global_tui_state["menu_mode"] = "PANELS"
@@ -2283,10 +2875,15 @@ class PygameVisualEngine:
 								global_tui_state["menu_mode"] = "PANELS"
 								pg_file_info_modal(global_tui_state.get("active_side", "left"))
 								continue
+							elif m_idx == 1 and "Run in VICE" in items[i_idx]:
+								global_tui_state["menu_mode"] = "PANELS"
+								pg_run_in_vice(global_tui_state.get("active_side", "left"))
+								continue
 
 					elif mm_mode == "PYGAME_VIEWER":
 						v_ctx = global_tui_state.get("viewer_runtime_context", {})
 						disp_m = v_ctx.get("display_mode", "PROMPT")
+						v_ctx["notice"] = ""
 						if disp_m == "PROMPT":
 							if event.key == pygame.K_ESCAPE:
 								global_tui_state["menu_mode"] = "PANELS"
@@ -2297,13 +2894,38 @@ class PygameVisualEngine:
 							elif event.key == pygame.K_h:
 								v_ctx["display_mode"] = "HEX"
 								v_ctx["scroll_row"] = 0
+							elif event.key in (pygame.K_b, pygame.K_m):
+								v_ctx["notice"] = ProgramViewEngine.open(v_ctx, "BASIC_LIST" if event.key == pygame.K_b else "ML_LIST")
+							elif event.key == pygame.K_i:
+								v_ctx["notice"] = ProgramViewEngine.import_problem(v_ctx)
+								if not v_ctx["notice"]:
+									done, v_ctx["notice"] = pg_program_file_wizard(v_ctx, False)
+									if done:
+										global_tui_state["command_buffer"] = v_ctx["notice"]
+										global_tui_state["menu_mode"] = "PANELS"
 						else:
 							cur_scroll = v_ctx.get("scroll_row", 0)
 							max_avail = v_ctx.get("max_computed_rows", 1)
 							if event.key == pygame.K_ESCAPE:
 								global_tui_state["menu_mode"] = "PANELS"
+							elif event.key == pygame.K_c and disp_m == "BASIC_LIST":
+								# Lines can take up a different number of rows now, so stay at about the same place
+								v_ctx["magazine"] = not v_ctx.get("magazine", True)
+								v_ctx["max_computed_rows"] = max(1, len(ProgramViewEngine.rows(v_ctx, v_ctx["program_width"])))
+								v_ctx["scroll_row"] = cur_scroll * v_ctx["max_computed_rows"] // max(1, max_avail)
+							elif event.key == pygame.K_c and disp_m == "ML_LIST":
+								ProgramViewEngine.next_text_codes(v_ctx)
+							elif event.key == pygame.K_e and disp_m == "BASIC_LIST":
+								_, v_ctx["notice"] = pg_program_file_wizard(v_ctx, True)
+							elif event.key == pygame.K_HOME:
+								v_ctx["scroll_row"] = 0
+							elif event.key == pygame.K_END:
+								v_ctx["scroll_row"] = max(0, max_avail - (20 if disp_m == "HEX" else 21))
 							elif event.key == pygame.K_c:
 								v_ctx["lowercase_toggle"] = not v_ctx.get("lowercase_toggle", True)
+							elif event.key in (pygame.K_8, pygame.K_KP8) and disp_m in ("ASCII", "PETSCII"):
+								v_ctx["columns"] = 40 if v_ctx.get("columns", 40) == 80 else 80
+								v_ctx["scroll_row"] = 0
 							elif event.key == pygame.K_UP:
 								v_ctx["scroll_row"] = max(0, cur_scroll - 1)
 							elif event.key == pygame.K_DOWN:
@@ -2396,14 +3018,7 @@ class PygameVisualEngine:
 							TUIController.process_scrolling_movement(active_panel, "DOWN", (24, 80))
 					elif event.key == pygame.K_ESCAPE:
 						if active_panel.get("is_in_container"):
-							active_panel["current_path"] = active_panel.get("backed_host_path", os.getcwd())
-							active_panel["file_list"] = HostSystemScanner.scan_directory(active_panel["current_path"])
-							active_panel["free_space_msg"] = TUIController.get_host_free_space_string(active_panel["current_path"])
-							active_panel["is_in_container"] = False
-							active_panel["vfs_handler"] = None
-							active_panel["disk_label_msg"] = None
-							active_panel["highlight_index"] = 0
-							active_panel["top_visible_row"] = 0
+							SharedVFSController.leave_container(active_panel)
 							global_tui_state["command_buffer"] = "VFS Dropped: Returned cleanly to host filesystem views."
 						continue
 					elif event.key in [pygame.K_RETURN, pygame.K_KP_ENTER]:

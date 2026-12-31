@@ -18,15 +18,15 @@ class TUIGCRViewerRenderer:
 		stream_len = len(raw_stream)
 
 		# 1. Paint Top Dashboard Control Rows
-		stdscr.addstr(1, 2, f"LOW-LEVEL MAGNETIC GCR TRACK STREAM VIEWER  |	 CONTAINER: {archive_name[:35]}", curses.A_BOLD)
+		stdscr.addstr(1, 2, f"LOW-LEVEL MAGNETIC GCR TRACK STREAM VIEWER  |  CONTAINER: {archive_name[:35]}", curses.A_BOLD)
 		
 		# FIXED: Formats track_num safely as a float string layout property to cleanly showcase .5 entries!
 		track_str = f"{track_num:.1f}"
-		stdscr.addstr(2, 2, f"PHYSICAL TRACK: {track_str:>4}   |   STREAM SIZE: {stream_len:<5} Bytes	|	VIEW OFFSET: ${scroll_off:04X} / {scroll_off}", curses.A_NORMAL)
+		stdscr.addstr(2, 2, f"PHYSICAL TRACK: {track_str:>4} | STREAM SIZE: {stream_len:<5} Bytes | VIEW OFFSET: ${scroll_off:04X} / {scroll_off}", curses.A_NORMAL)
 		stdscr.addstr(3, 2, "=" * (max_x - 4))
 		
 		# Column index guide layout line
-		stdscr.addstr(4, 2, "Addr	00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F	  ASCII", curses.A_UNDERLINE)
+		stdscr.addstr(4, 2, "Addr   00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F   ASCII", curses.A_UNDERLINE)
 
 		# empty data stream guard display check
 		if stream_len == 0:
@@ -69,11 +69,11 @@ class TUIGCRViewerRenderer:
 					stdscr.addstr(5 + row, 59 + col, ascii_char)
 				else:
 					# Pad empty spacing trails
-					stdscr.addstr(5 + row, 9 + (col * 3), "	  ")
+					stdscr.addstr(5 + row, 9 + (col * 3), "   ")
 					stdscr.addstr(5 + row, 59 + col, " ")
 
 		# 3. Print Help Instructions Footer Line
-		stdscr.addstr(max_y - 2, 2, "CONTROLS: ARROWS/WASD = Scroll | PGUP/PGDN = Quick Jump | +/- = Shift Tracks | Q/ESC = Exit", curses.A_DIM)
+		stdscr.addstr(max_y - 2, 2, "ARROWS/WASD = Scroll | PGUP/PGDN = Jump | +/- = Shift Tracks | Q/ESC = Exit", curses.A_DIM)
 		stdscr.refresh()
 
 

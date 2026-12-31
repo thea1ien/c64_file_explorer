@@ -93,7 +93,7 @@ class BAMEditorScreen:
 			
 			# 1. RENDER TOP HEADER DASHBOARD
 			stdscr.addstr(1, 2, f"BAM EDITOR - IMAGE: {archive_name[:40]}", curses.A_BOLD)
-			stdscr.addstr(2, 2, f"POSITION: Track {state['cursor_track']:>3} / Sector {state['cursor_sector']:>3}	|	FREE BLOCKS: {live_free_blocks:<4}")
+			stdscr.addstr(2, 2, f"POSITION: Track {state['cursor_track']:>3} / Sector {state['cursor_sector']:>3}   |   FREE BLOCKS: {live_free_blocks:<4}")
 			stdscr.addstr(3, 2, "=" * (max_x - 4))
 			
 			# 2. RENDER THE SCROLLABLE GRID CORES
@@ -144,7 +144,7 @@ class BAMEditorScreen:
 					# Pull actual live byte allocation state out of our format drivers
 					is_free = driver_instance.check_sector_free_status(t_num, s_num)
 					token = "-" if is_free else "*"
-					display_string = f"	 {token}  "
+					display_string = f"  {token}  "
 
 					# Highlight cell token under cursor focus coordinates
 					is_selected = (t_num == state["cursor_track"] and s_num == state["cursor_sector"])

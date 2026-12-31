@@ -29,7 +29,7 @@ class TUIBAMEditorRenderer:
 		editor_free_blocks = bam_mgr.count_free_blocks(use_historical=False)
 
 		# 1. Top Header Rows
-		stdscr.addstr(1, 2, f"CBM HARDWARE BAM EDITOR  |  FORMAT: {fmt_type}  |	 CONTAINER: {archive_name[:35]}", curses.A_BOLD)
+		stdscr.addstr(1, 2, f"CBM HARDWARE BAM EDITOR  |  FORMAT: {fmt_type}  |  CONTAINER: {archive_name[:35]}", curses.A_BOLD)
 		stdscr.addstr(2, 2, f"POSITION: Track {cur_t:>3} / Sector {cur_s:>3}", curses.A_NORMAL)
 		
 		disk_str = f"DISK FREE: {disk_free_blocks:<4}"
@@ -42,7 +42,7 @@ class TUIBAMEditorRenderer:
 		stdscr.addstr(4, 2, "=" * (max_x - 4))
 		
 		# 2. Track Column Headers (Ensures absolute 5-character structural column blocks spacing!)
-		header_row = "Sec	"
+		header_row = "Sec   "
 		for col_idx in range(8):
 			t_num = left_t + col_idx
 			if t_num <= max_t:
@@ -82,7 +82,20 @@ class TUIBAMEditorRenderer:
 				
 				stdscr.addstr(6 + v_row, x_pos, display_token, attr)
 
-		stdscr.addstr(max_y - 2, 4, "CONTROLS: ARROWS/WASD = Move | SPACE = Toggle | R = Reverse | W = Write | Q/ESC = Exit", curses.A_DIM)
+		# 4. Scroll bars, right of and below the grid
+		bar_x, bar_y = 51, 6 + view_height
+		ctx.pop("mouse_grid", None)
+		if view_height >= 3 and bar_x < max_x - 1:
+			EditorMouse.bam_grid(ctx, 10, 6, 5, 1, 8, view_height, bar_x, bar_y, 1, 1, slack=1)
+			vertical, horizontal = EditorMouse.bam_bars(ctx)
+			thumb, size = EditorMouse.thumb(vertical)
+			for y in range(6, bar_y):
+				mark = "▲" if y == 6 else "▼" if y == bar_y - 1 else "█" if thumb <= y < thumb + size else "░"
+				stdscr.addstr(y, bar_x, mark)
+			thumb, size = EditorMouse.thumb(horizontal)
+			stdscr.addstr(bar_y, 10, "◄" + "".join("█" if thumb <= x < thumb + size else "░" for x in range(11, 49)) + "►")
+
+		stdscr.addstr(max_y - 2, 4, "CONTROLS: ARROWS/MOUSE = Move | SPACE = Toggle | R = Reverse | W = Write | Q/ESC = Exit"[: max(0, max_x - 5)], curses.A_DIM)
 		stdscr.refresh()
 
 

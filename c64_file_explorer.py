@@ -11,11 +11,106 @@ import os
 import sys
 import shutil
 import ctypes
+import time
+import unicodedata
 
 try:
 	import curses
 except ImportError:
 	import msvcrt
+
+	def _draw_box(win, rows, cols):
+		win.addstr(0, 0, "┌" + "─" * (cols - 2) + "┐")
+		for r in range(1, rows - 1):
+			win.addstr(r, 0, "│")
+			win.addstr(r, cols - 1, "│")
+		win.addstr(rows - 1, 0, "└" + "─" * (cols - 2) + "┘")
+
+	class _Win32SubWindow:
+		"""A smaller window drawn on top of the main one, as made by curses.newwin."""
+		def __init__(self, parent, rows, cols, top, left):
+			self._parent, self._rows, self._cols, self._top, self._left = parent, rows, cols, top, left
+			for r in range(rows):
+				self.addstr(r, 0, " " * cols)
+
+		def getmaxyx(self):
+			return (self._rows, self._cols)
+
+		def addstr(self, y, x, text, attr=0):
+			if 0 <= y < self._rows:
+				self._parent.addstr(self._top + y, self._left + x, str(text)[: max(0, self._cols - x)], attr)
+
+		def box(self):
+			_draw_box(self, self._rows, self._cols)
+
+		def keypad(self, flag):
+			self._parent.keypad(flag)
+
+		def refresh(self):
+			self._parent.refresh()
+
+		def getch(self):
+			return self._parent.getch()
+
+	class _MouseRecord(ctypes.Structure):
+		_fields_ = [("x", ctypes.c_short), ("y", ctypes.c_short), ("buttons", ctypes.c_uint32), ("control", ctypes.c_uint32), ("flags", ctypes.c_uint32)]
+
+	class _InputRecord(ctypes.Structure):
+		_fields_ = [("kind", ctypes.c_uint16), ("mouse", _MouseRecord)]
+
+	# An own copy of the library, so that the types set here do not affect other users of ctypes.windll
+	_console = ctypes.WinDLL("kernel32")
+	_console.GetStdHandle.restype = ctypes.c_void_p
+	_console.GetConsoleMode.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+	_console.SetConsoleMode.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+	_console.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+	for _call in (_console.PeekConsoleInputW, _console.ReadConsoleInputW):
+		_call.argtypes = [ctypes.c_void_p, ctypes.POINTER(_InputRecord), ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]
+
+	class _ScreenInfo(ctypes.Structure):
+		_fields_ = [(name, ctypes.c_short) for name in ("width", "height", "cursor_x", "cursor_y")] + [("colors", ctypes.c_uint16)] + [
+			(name, ctypes.c_short) for name in ("left", "top", "right", "bottom", "max_width", "max_height")
+		]
+
+	_console.GetConsoleScreenBufferInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ScreenInfo)]
+
+	def _wait_for_key_or_mouse(buttons):
+		"""Waits for input. Returns (x, y, state) for the mouse wheel, or None when a key can be read.
+		With buttons also for the left button going down or up, and for moving while it is down."""
+		handle = _console.GetStdHandle(-10) # STD_INPUT_HANDLE
+		old_mode = ctypes.c_uint32()
+		if not _console.GetConsoleMode(handle, ctypes.byref(old_mode)):
+			return None # The input is not a console
+		# Mouse on, quick edit off, and no line editing or Ctrl+C handling: the same as while msvcrt waits for a key
+		_console.SetConsoleMode(handle, (old_mode.value | 0x0010 | 0x0080) & ~0x0047)
+		record, count = _InputRecord(), ctypes.c_uint32()
+		try:
+			while not msvcrt.kbhit():
+				if _console.WaitForSingleObject(handle, 0xFFFFFFFF) != 0:
+					return None
+				if not _console.PeekConsoleInputW(handle, ctypes.byref(record), 1, ctypes.byref(count)):
+					return None
+				if not count.value or msvcrt.kbhit():
+					continue
+				# Not a key that types something, so nothing is lost by taking it out
+				_console.ReadConsoleInputW(handle, ctypes.byref(record), 1, ctypes.byref(count))
+				if record.kind != 0x0002: # Not a mouse event
+					continue
+				mouse, state = record.mouse, 0
+				if mouse.flags == 0x0004: # Wheel turned
+					state = curses.BUTTON5_PRESSED if mouse.buttons & 0x80000000 else curses.BUTTON4_PRESSED
+				elif buttons and mouse.flags == 0x0001: # Moved
+					state = curses.REPORT_MOUSE_POSITION if mouse.buttons & 1 else 0
+				elif buttons and mouse.flags in (0, 0x0002): # A button changed, or the second press of a double click
+					state = curses.BUTTON1_PRESSED if mouse.buttons & 1 else curses.BUTTON1_RELEASED
+				if state:
+					# The position counts from the start of the scroll-back text, not from the visible part
+					screen = _ScreenInfo()
+					_console.GetConsoleScreenBufferInfo(_console.GetStdHandle(-11), ctypes.byref(screen))
+					return (mouse.x - screen.left, mouse.y - screen.top, state)
+			return None
+		finally:
+			_console.SetConsoleMode(handle, old_mode.value)
 
 	class _Win32CursesWindow:
 		"""Double-buffered pure-Python ANSI + msvcrt replacement for curses stdscr."""
@@ -23,6 +118,8 @@ except ImportError:
 			self._attrs = 0
 			self._keypad = True
 			self._nodelay = False
+			self._report_wheel = False
+			self._report_buttons = False
 			self._color_map = {}
 			self._cur_y = 0
 			self._cur_x = 0
@@ -58,7 +155,8 @@ except ImportError:
 				self._back_buf[r] = [(" ", 0) for _ in range(cols)]
 
 		def clear(self):
-			self.erase()
+			# Unlike erase, this also repaints everything, in case something else wrote to the screen
+			self.force_full_redraw()
 
 		def force_full_redraw(self):
 			self.erase()
@@ -79,6 +177,8 @@ except ImportError:
 				self._back_buf[r] = [(" ", self._attrs) for _ in range(cols)]
 				
 		def attron(self, attr):
+			if attr & 0xFF00:
+				self._attrs &= ~0xFF00 # A new color pair replaces the old one
 			self._attrs |= attr
 
 		def attroff(self, attr):
@@ -98,6 +198,8 @@ except ImportError:
 				codes.append("1")
 			if attr & curses.A_DIM:
 				codes.append("2")
+			if attr & curses.A_BLINK:
+				codes.append("5")
 			if attr & curses.A_REVERSE:
 				codes.append("7")
 			return f"\033[{';'.join(codes)}m"
@@ -110,17 +212,65 @@ except ImportError:
 			active_attr = self._attrs if attr is None else attr
 			s = str(text)
 			col = x
+			row = self._back_buf[y]
 			for ch in s:
-				if col >= cols:
+				if unicodedata.combining(ch) or ch in "\ufe0e\ufe0f\u200d":
+					if 0 < col <= cols: # Takes no space of its own: belongs to the character before it
+						row[col - 1] = (row[col - 1][0] + ch, row[col - 1][1])
+					continue
+				width = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+				if col + width > cols:
 					break
 				if col >= 0:
-					self._back_buf[y][col] = (ch, active_attr)
-				col += 1
+					if row[col][0] == "" and col > 0: # Covering the right half of a wide character
+						row[col - 1] = (" ", row[col - 1][1])
+					row[col] = (ch, active_attr)
+					end = col + width
+					if end < cols and row[end][0] == "":
+						row[end] = (" ", row[end][1])
+					if width == 2:
+						row[col + 1] = ("", active_attr)
+				col += width
 			self._cur_y = y
 			self._cur_x = min(cols - 1, max(0, col))
 
 		def addch(self, y, x, ch, attr=None):
 			self.addstr(y, x, chr(ch) if isinstance(ch, int) else str(ch), attr)
+
+		def box(self):
+			rows, cols = self.getmaxyx()
+			_draw_box(self, rows, cols)
+
+		def getkey(self):
+			code = self.getch()
+			if code < 0:
+				raise curses.error("no input")
+			if code == 13:
+				return "\n"
+			for name in dir(curses):
+				if name.startswith("KEY_") and getattr(curses, name) == code:
+					return name
+			return chr(code)
+
+		def getstr(self, y=None, x=None, n=1023):
+			"""Reads a line of typed text, showing it as it is typed. Returns bytes, like the real curses."""
+			y = self._cur_y if y is None else y
+			x = self._cur_x if x is None else x
+			typed = ""
+			while True:
+				self.addstr(y, x, typed + " ")
+				self.refresh()
+				sys.stdout.write(f"\033[{y + 1};{x + len(typed) + 1}H\033[?25h")
+				sys.stdout.flush()
+				code = self.getch()
+				if code in (10, 13):
+					sys.stdout.write("\033[?25l")
+					sys.stdout.flush()
+					return typed.encode("utf-8")
+				if code in (8, 127, curses.KEY_BACKSPACE):
+					typed = typed[:-1]
+				elif 32 <= code < 256 and code != 127 and len(typed) < n:
+					typed += chr(code)
 
 		def move(self, y, x):
 			self._cur_y = y
@@ -155,6 +305,11 @@ except ImportError:
 		def getch(self):
 			if self._nodelay and not msvcrt.kbhit():
 				return -1
+			if self._report_wheel and not self._nodelay:
+				event = _wait_for_key_or_mouse(self._report_buttons)
+				if event:
+					curses._last_mouse = (0, event[0], event[1], 0, event[2])
+					return curses.KEY_MOUSE
 			ch = msvcrt.getwch()
 			if ch in ("\x00", "\xe0"):
 				ext = msvcrt.getwch()
@@ -167,6 +322,7 @@ except ImportError:
 					"O": curses.KEY_END,
 					"I": curses.KEY_PPAGE,
 					"Q": curses.KEY_NPAGE,
+					"R": curses.KEY_IC,
 					"S": curses.KEY_DC,
 					";": curses.KEY_F1,
 					"<": curses.KEY_F2,
@@ -178,12 +334,23 @@ except ImportError:
 					"B": curses.KEY_F8,
 					"C": curses.KEY_F9,
 					"D": curses.KEY_F10,
+					"\x85": curses.KEY_F11,
+					"\x86": curses.KEY_F12,
 				}
 				return scan_map.get(ext, -1)
 			code = ord(ch)
 			if code == 8:
 				return curses.KEY_BACKSPACE
 			return code
+
+		def getch_or_wheel(self, buttons=False):
+			"""Like getch, but also gives KEY_MOUSE for the mouse wheel, and with buttons for the left button.
+			For callers that know what to do with it."""
+			self._report_wheel, self._report_buttons = True, buttons
+			try:
+				return self.getch()
+			finally:
+				self._report_wheel = self._report_buttons = False
 
 	class _Win32CursesModule:
 		"""Emulates the Python curses module API using native Windows VT100 + msvcrt."""
@@ -201,6 +368,7 @@ except ImportError:
 		A_DIM = 1 << 17
 		A_REVERSE = 1 << 18
 		A_UNDERLINE = 1 << 19
+		A_BLINK = 1 << 20
 
 		KEY_DOWN = 258
 		KEY_UP = 259
@@ -229,9 +397,17 @@ except ImportError:
 		KEY_ENTER = 343
 		KEY_RESIZE = 410
 		KEY_MOUSE = 409
+		# Keypad arrows: never sent here, but they need numbers of their own so that "no key" (-1) is not mistaken for them
+		KEY_A2 = 450
+		KEY_C2 = 456
 		ALL_MOUSE_EVENTS = 0x0FFFFFFF
+		BUTTON1_RELEASED = 0x0001
+		BUTTON1_PRESSED = 0x0002
 		BUTTON1_CLICKED = 0x0004
 		BUTTON1_DOUBLE_CLICKED = 0x0008
+		BUTTON4_PRESSED = 0x00010000 # Wheel up
+		BUTTON5_PRESSED = 0x00200000 # Wheel down
+		REPORT_MOUSE_POSITION = 0x20000000
 		_last_mouse = (0, 0, 0, 0, 0)
 
 		def mousemask(self, newmask):
@@ -245,6 +421,19 @@ except ImportError:
 
 		def __init__(self):
 			self._stdscr = _Win32CursesWindow()
+			self._ended = False
+
+		def initscr(self):
+			return self._stdscr
+
+		def newwin(self, rows, cols, top=0, left=0):
+			return _Win32SubWindow(self._stdscr, rows, cols, top, left)
+
+		def napms(self, ms):
+			time.sleep(ms / 1000)
+
+		def isendwin(self):
+			return self._ended
 
 		def start_color(self):
 			pass
@@ -278,6 +467,8 @@ except ImportError:
 			pass
 
 		def reset_prog_mode(self):
+			self._ended = False
+			self._stdscr.force_full_redraw()
 			if os.name == "nt":
 				kernel32 = ctypes.windll.kernel32
 				handle = kernel32.GetStdHandle(-11)
@@ -287,6 +478,7 @@ except ImportError:
 			self.curs_set(0)
 
 		def endwin(self):
+			self._ended = True
 			self.curs_set(1)
 			sys.stdout.write("\033[0m\033[2J\033[H")
 			sys.stdout.flush()
@@ -350,8 +542,12 @@ import subprocess
 os.environ['PYGAME_HIDE_SUPPORT_PROMPT'] = "1"
 
 
-MANDATORY_LIBS = {
-	"curses": "windows-curses" if sys.platform.startswith("win") else None,
+# The program stops if one of these is missing. Curses is not among them: on Windows there is a built-in replacement.
+MANDATORY_LIBS = {}
+
+
+# The program offers to install these, but also runs without them
+OPTIONAL_LIBS = {
 	"pygame": "pygame-ce"
 }
 
@@ -835,7 +1031,10 @@ import curses
 import warnings
 warnings.filterwarnings("ignore", category=RuntimeWarning, message=".*avx2.*")
 
-import pygame
+try:
+	import pygame
+except ImportError:
+	pygame = None # Text mode still works; see verify_and_bootstrap_dependencies
 
 
 from datetime import datetime
@@ -851,6 +1050,42 @@ class SharedVFSController:
 	and path manipulation routines shared equally by both TUI and Pygame frontends.
 	"""
 	@staticmethod
+	def run_command_menu(app_state, item_idx, progress_fn=None):
+		"""The Command menu of both interfaces: mounts the highlighted archive or disk image."""
+		app_state["menu_mode"] = "PANELS"
+		if item_idx != 0:
+			app_state["command_buffer"] = "Run Script Macro is not available yet."
+			return
+		side = app_state.get("active_side", "left")
+		panel = app_state[side]
+		files = panel.get("file_list") or []
+		row = panel.get("highlight_index", 0)
+		item = files[row] if 0 <= row < len(files) else {}
+		name = item.get("name", "")
+		mountable = not item.get("is_directory") and name != ".." and (
+			VFSDriverRegistry.is_supported(name) or CPMArchivePlugin.is_packed_item(panel, item) or ZipCodeEngine.parse_sixpack_zipcode_name(name) or ZipCodeEngine.parse_standard_zipcode_name(name)
+		)
+		if mountable:
+			SharedVFSController.execute_file_activation(app_state, side, progress_fn)
+		else:
+			app_state["command_buffer"] = "ERROR: Highlight a disk image or archive first, then choose Mount Archive."
+
+	@staticmethod
+	def leave_container(panel):
+		"""Takes a panel straight out of all mounted images, back to the folder on this computer."""
+		panel["current_path"] = panel.get("backed_host_path", os.getcwd())
+		panel["file_list"] = HostSystemScanner.scan_directory(panel["current_path"])
+		panel["free_space_msg"] = TUIController.get_host_free_space_string(panel["current_path"])
+		panel["is_in_container"] = False
+		panel["read_only_container"] = False
+		panel["no_sector_editor"] = False
+		panel["active_partition_prefix"] = ""
+		panel["vfs_handler"] = None
+		panel["disk_label_msg"] = None
+		panel["highlight_index"] = 0
+		panel["top_visible_row"] = 0
+
+	@staticmethod
 	def _sync_dnp_header_label(panel, app_state, inner_h):
 		hdr_sec = inner_h.read_virtual_sector(inner_h.current_track, inner_h.current_sector)
 		if hdr_sec and len(hdr_sec) >= 28:
@@ -865,6 +1100,19 @@ class SharedVFSController:
 
 	@staticmethod
 	def execute_file_activation(app_state, side_key, progress_fn=None):
+		"""Opens the highlighted entry. If that mounts a CP/M disk, the message says so."""
+		panel = app_state[side_key]
+		before = panel.get("vfs_handler") if panel.get("is_in_container") else None
+		result = SharedVFSController._activate_entry(app_state, side_key, progress_fn)
+		handler = panel.get("vfs_handler") if panel.get("is_in_container") else None
+		if handler is not None and handler is not before:
+			note = CPMFileSystem.mount_note(panel)
+			if note:
+				app_state["command_buffer"] = note
+		return result
+
+	@staticmethod
+	def _activate_entry(app_state, side_key, progress_fn=None):
 		"""Unified router handling Enter/Return operations across all interface modes."""
 		panel = app_state[side_key]
 		files = panel.get("file_list", [])
@@ -1000,6 +1248,14 @@ class SharedVFSController:
 					panel["top_visible_row"] = 0
 					return True
 
+		# === INTERCEPT GATEWAY: FOLDERS INSIDE A ZIP ARCHIVE ===
+		if handler and getattr(handler, "format_type", "") == "ZIP" and handler.change_folder(sel_item):
+			panel["file_list"] = handler.file_list
+			panel["current_path"] = handler.panel_path()
+			panel["highlight_index"] = 0
+			panel["top_visible_row"] = 0
+			return True
+
 		# --- ROUTINE 1: UP-DIRECTORY ("..") NAVIGATION CONTROLLER ---
 		if sel_item["name"] == "..":
 			if panel.get("is_in_container"):
@@ -1022,8 +1278,10 @@ class SharedVFSController:
 					panel["read_only_container"] = bool(getattr(parent_h, "read_only", False))
 					panel["no_sector_editor"] = bool(getattr(parent_h, "no_sector_editor", False) or getattr(parent_h, "format_type", "") in ("D2M", "D4M", "DHD"))
 					panel["active_partition_prefix"] = ""
-					p_name = getattr(child_h, "parent_vfs_name", "") or getattr(parent_h, "archive_name", "")
+					p_name = getattr(parent_h, "parent_vfs_name", "") or getattr(parent_h, "archive_name", "")
 					panel["current_path"] = f"VFS://{os.path.basename(p_name) if p_name else panel.get('archive_root', '')}"
+					if hasattr(parent_h, "panel_path"):
+						panel["current_path"] = parent_h.panel_path()
 					panel["highlight_index"] = 0
 					panel["top_visible_row"] = 0
 					return True
@@ -1070,6 +1328,8 @@ class SharedVFSController:
 						clean_sub_path = inner_h.current_path.lstrip("\\")
 						panel["current_path"] = f"{base_vfs}\\{clean_sub_path}"
 					panel["file_list"] = TUIController.mine_dnp_entries(inner_h, inner_h.current_track, inner_h.current_sector)
+					# Copies look in the driver's list for a file with the same name, so it must be the list of this directory
+					vfs_obj.file_list = panel["file_list"]
 					SharedVFSController._sync_dnp_header_label(panel, app_state, inner_h)
 				else:
 					# Non-DNP container (D64, G64, D71, D81, LNX, etc.): pop 1 level if nested, else exit to Host OS
@@ -1129,6 +1389,8 @@ class SharedVFSController:
 						panel["current_path"] = f"{base_vfs}\\{clean_sub_path}"
 
 					panel["file_list"] = TUIController.mine_dnp_entries(inner_h, inner_h.current_track, inner_h.current_sector)
+					# Copies look in the driver's list for a file with the same name, so it must be the list of this directory
+					vfs_obj.file_list = panel["file_list"]
 					SharedVFSController._sync_dnp_header_label(panel, app_state, inner_h)
 			else:
 				# Native workstation folder or Windows drive dive forward
@@ -1151,7 +1413,7 @@ class SharedVFSController:
 			return True
 
 		# --- ROUTINE 3: UNIFIED CONTAINER AUTOMATED MOUNT BROKER ---
-		elif VFSDriverRegistry.is_supported(sel_item["name"]):
+		elif VFSDriverRegistry.is_supported(sel_item["name"]) or CPMArchivePlugin.is_packed_item(panel, sel_item):
 			full_img_path = os.path.join(panel["current_path"], sel_item["name"])
 			try:
 				# Track if the parent workspace panel layout is already nested inside a read-only archive
@@ -1270,42 +1532,38 @@ class BaseVFSHandler:
 		Supports automated save-with-replace mode (force_replace=True) for nested image 
 		saving, and standard verification reporting flags for the file copier loops.
 		"""
-		# Clean the incoming target string name and force standard uppercase matching parity
-		sanitized_target = str(target_name).strip().upper()
-		
-		# Guard boundary check: Ensure the current filesystem handler instance has a populated file array
-		if not hasattr(self, "file_list") or not self.file_list:
+		# Listings show spaces as underscores, so both count as the same character here. Leading ones matter.
+		def name_key(name):
+			return str(name).replace("_", " ").rstrip().upper()
+
+		target_key = name_key(target_name)
+		matches = [
+			item for item in (getattr(self, "file_list", None) or [])
+			if item.get("name") != ".." and name_key(item.get("name", "")) == target_key
+		]
+		if not matches:
 			return {"exists": False, "meta": None, "cleared": False}
-			
-		# Loop across all compiled directory records inside the active browser workspace
-		for item in self.file_list:
-			if item.get("name") == "..":
-				continue
-				
-			current_entry_name = str(item.get("name", "")).strip().upper()
-			
-			# Execute a clean text comparison pass
-			if current_entry_name == sanitized_target:
-				matched_meta = item.get("vfs_meta", item.get("raw_meta"))
-				
-				# --- MODE A: AUTOMATED SAVE WITH REPLACE OVERRIDE ---
-				if force_replace:
-					# Force-purge the entry from our local active listing tracking cache array immediately
-					self.file_list.remove(item)
-					
-					# Invoke your filesystem's native unlinking or delete engine if built
-					if hasattr(self, "delete_virtual_file_by_meta"):
-						self.delete_virtual_file_by_meta(matched_meta)
-					elif hasattr(self, "unlink_file") and callable(self.unlink_file):
-						self.unlink_file(current_entry_name)
-						
-					self.is_dirty = True
-					return {"exists": True, "meta": matched_meta, "cleared": True}
-					
-				# --- MODE B: STANDARD SAFE COPY PROMPT NOTIFICATION ---
-				return {"exists": True, "meta": matched_meta, "cleared": False}
-				
-		return {"exists": False, "meta": None, "cleared": False}
+
+		# Two different names can look alike in a listing: prefer the one with identical bytes on disk
+		def is_exact(item):
+			raw_slot = (item.get("vfs_meta") or {}).get("raw_slot") or b""
+			return bytes(raw_slot[3:19]).rstrip(b"\xA0\x00") == str(target_name).upper().encode("ascii", "replace")
+
+		item = next((entry for entry in matches if is_exact(entry)), matches[0])
+		result = {
+			"exists": True, "meta": item.get("vfs_meta", item.get("raw_meta")),
+			"is_directory": bool(item.get("is_directory")), "cleared": False,
+		}
+		# --- AUTOMATED SAVE WITH REPLACE OVERRIDE (never replaces a directory with a file) ---
+		if force_replace and not result["is_directory"]:
+			self.file_list.remove(item)
+			if hasattr(self, "delete_virtual_file_by_meta"):
+				self.delete_virtual_file_by_meta(result["meta"])
+			elif hasattr(self, "unlink_file") and callable(self.unlink_file):
+				self.unlink_file(str(item.get("name", "")).strip().upper())
+			self.is_dirty = True
+			result["cleared"] = True
+		return result
 
 	def extract_file_bytes(self, vfs_meta_node):
 		raise NotImplementedError
@@ -1386,7 +1644,7 @@ class VFSDriverRegistry:
 	@classmethod
 	def instantiate_handler(cls, filename, payload_bytes):
 		_, ext = os.path.splitext(filename.lower())
-		driver_class = cls._REGISTRY.get(ext)
+		driver_class = CPMArchivePlugin if CPMArchivePlugin.handles(filename, payload_bytes) else cls._REGISTRY.get(ext)
 		if driver_class:
 			instance = driver_class(payload_bytes, filename)
 			instance.mount()
@@ -1534,7 +1792,7 @@ class BAMEditorScreen:
 			
 			# 1. RENDER TOP HEADER DASHBOARD
 			stdscr.addstr(1, 2, f"BAM EDITOR - IMAGE: {archive_name[:40]}", curses.A_BOLD)
-			stdscr.addstr(2, 2, f"POSITION: Track {state['cursor_track']:>3} / Sector {state['cursor_sector']:>3}	|	FREE BLOCKS: {live_free_blocks:<4}")
+			stdscr.addstr(2, 2, f"POSITION: Track {state['cursor_track']:>3} / Sector {state['cursor_sector']:>3}   |   FREE BLOCKS: {live_free_blocks:<4}")
 			stdscr.addstr(3, 2, "=" * (max_x - 4))
 			
 			# 2. RENDER THE SCROLLABLE GRID CORES
@@ -1585,7 +1843,7 @@ class BAMEditorScreen:
 					# Pull actual live byte allocation state out of our format drivers
 					is_free = driver_instance.check_sector_free_status(t_num, s_num)
 					token = "-" if is_free else "*"
-					display_string = f"	 {token}  "
+					display_string = f"  {token}  "
 
 					# Highlight cell token under cursor focus coordinates
 					is_selected = (t_num == state["cursor_track"] and s_num == state["cursor_sector"])
@@ -1794,7 +2052,10 @@ class BAMManager:
 			
 		self.sector_buffers = []
 		for (t, s) in self.params["source_sectors"]:
-			raw_data = self.driver.read_virtual_sector(t, s)
+			try:
+				raw_data = self.driver.read_virtual_sector(t, s)
+			except IndexError: # The image is cut short
+				raw_data = None
 			if raw_data:
 				self.sector_buffers.append(bytearray(raw_data))
 			else:
@@ -1887,7 +2148,7 @@ class BAMManager:
 
 		if fmt == "D71" and "side1_summary_offset" in self.params:
 			summary_start = self.params["side1_summary_offset"]
-			buf_s0 = self.sector_buffers
+			buf_s0 = self.sector_buffers[0]
 			for t_side1 in range(36, 71):
 				s1_track_free = sum(1 for s in range(self.params["sector_map"][t_side1]) if self.grid[t_side1][s])
 				cache_byte_idx = summary_start + (t_side1 - 36)
@@ -1947,7 +2208,8 @@ class BAMManager:
 				continue
 			if fmt == "D71" and t in (18, 53):
 				continue
-			if fmt == "D81" and t == 40:
+			# CBM partitions keep their own directory on their first track instead.
+			if fmt == "D81" and t in (40, getattr(self, "bam_track", 40)):
 				continue
 				
 			max_s = self.params["sector_map"].get(t, 0)
@@ -1961,6 +2223,486 @@ class BAMManager:
 					total += 1
 					
 		return total
+
+# ----------------------------------------------------------------------------
+# MODULE: src/01_core/04_basicprogram.py
+# ----------------------------------------------------------------------------
+
+class BasicProgram:
+	"""Lists Commodore BASIC programs as text, and turns such text back into a program.
+
+	There are two ways to write the text. The magazine style has capital letters and names like {CLR} and
+	{3 DOWN}. The petcat style is what the petcat program of VICE makes and reads: small letters, {clr}{down}{down}.
+	"""
+	_V2 = (
+		"END FOR NEXT DATA INPUT# INPUT DIM READ LET GOTO RUN IF RESTORE GOSUB RETURN REM STOP ON WAIT LOAD SAVE "
+		"VERIFY DEF POKE PRINT# PRINT CONT LIST CLR CMD SYS OPEN CLOSE GET NEW TAB( TO FN SPC( THEN NOT STEP "
+		"+ - * / ^ AND OR > = < SGN INT ABS USR FRE POS SQR RND LOG EXP COS SIN TAN ATN PEEK LEN STR$ VAL ASC "
+		"CHR$ LEFT$ RIGHT$ MID$ GO"
+	).split()
+	_V35 = (
+		"RGR RCLR RLUM JOY RDOT DEC HEX$ ERR$ INSTR ELSE RESUME TRAP TRON TROFF SOUND VOL AUTO PUDEF GRAPHIC PAINT "
+		"CHAR BOX CIRCLE GSHAPE SSHAPE DRAW LOCATE COLOR SCNCLR SCALE HELP DO LOOP EXIT DIRECTORY DSAVE DLOAD HEADER "
+		"SCRATCH COLLECT COPY RENAME BACKUP DELETE RENUMBER KEY MONITOR USING UNTIL WHILE"
+	).split()
+	_V7_CE = "POT BUMP PEN RSPPOS RSPRITE RSPCOLOR XOR RWINDOW POINTER".split() # From $CE $02
+	_V7_FE = (
+		"BANK FILTER PLAY TEMPO MOVSPR SPRITE SPRCOLOR RREG ENVELOPE SLEEP CATALOG DOPEN APPEND DCLOSE BSAVE BLOAD "
+		"RECORD CONCAT DVERIFY DCLEAR SPRSAV COLLISION BEGIN BEND WINDOW BOOT WIDTH SPRDEF QUIT STASH - FETCH - SWAP "
+		"OFF FAST SLOW"
+	).split() # From $FE $02; "-" is not used
+
+	# Code: (magazine name, petcat name)
+	_CONTROLS = {
+		0x03: ("STOP", "stop"), 0x05: ("WHT", "wht"), 0x08: ("DISH", "dish"), 0x09: ("ENSH", "ensh"),
+		0x0E: ("LOWER CASE", "swlc"), 0x11: ("DOWN", "down"), 0x12: ("RVS ON", "rvon"), 0x13: ("HOME", "home"),
+		0x14: ("DEL", "del"), 0x1B: ("ESC", "esc"), 0x1C: ("RED", "red"), 0x1D: ("RIGHT", "rght"), 0x1E: ("GRN", "grn"),
+		0x1F: ("BLU", "blu"), 0x81: ("ORANGE", "orng"), 0x85: ("F1", "f1"), 0x86: ("F3", "f3"), 0x87: ("F5", "f5"),
+		0x88: ("F7", "f7"), 0x89: ("F2", "f2"), 0x8A: ("F4", "f4"), 0x8B: ("F6", "f6"), 0x8C: ("F8", "f8"),
+		0x8D: ("SHIFT-RETURN", "sret"), 0x8E: ("UPPER CASE", "swuc"), 0x90: ("BLK", "blk"), 0x91: ("UP", "up"),
+		0x92: ("RVS OFF", "rvof"), 0x93: ("CLR", "clr"), 0x94: ("INST", "inst"), 0x95: ("BROWN", "brn"),
+		0x96: ("LT RED", "lred"), 0x97: ("GRAY 1", "gry1"), 0x98: ("GRAY 2", "gry2"), 0x99: ("LT GREEN", "lgrn"),
+		0x9A: ("LT BLUE", "lblu"), 0x9B: ("GRAY 3", "gry3"), 0x9C: ("PUR", "pur"), 0x9D: ("LEFT", "left"),
+		0x9E: ("YEL", "yel"), 0x9F: ("CYN", "cyn"), 0xA0: ("SHIFT-SPACE", "$a0"), 0xA9: ("SHIFT-POUND", "SHIFT-POUND"),
+		0xBA: ("SHIFT-@", "SHIFT-@"), 0xC0: ("SHIFT-*", "SHIFT-*"), 0xDB: ("SHIFT-+", "SHIFT-+"),
+		0xDD: ("SHIFT--", "SHIFT--"), 0xDF: ("CBM-*", "CBM-*"), 0xFF: ("PI", "$ff"),
+		0x5C: ("POUND", None), 0x5F: ("LEFT ARROW", None),
+	}
+	_CBM_KEYS = "K I T @ G + M POUND - N Q D Z S P A E R W H J L Y U O - F C X V B".split() # From $A1; "-" is on SHIFT
+	_ALIASES = {
+		"CLEAR": 0x93, "CLS": 0x93, "SHIFT-CLR": 0x93, "SHIFT-HOME": 0x93, "SHIFT-CLR/HOME": 0x93, "CLR/HOME": 0x13, "HOM": 0x13,
+		"RVS": 0x12, "REV": 0x12, "RVSON": 0x12, "REV ON": 0x12, "REVERSE": 0x12, "REVERSE ON": 0x12, "RVRS": 0x12, "CTRL-9": 0x12,
+		"OFF": 0x92, "RVSOFF": 0x92, "REV OFF": 0x92, "REVERSE OFF": 0x92, "ROFF": 0x92, "CTRL-0": 0x92,
+		"CRSR UP": 0x91, "CRSR DOWN": 0x11, "CRSR LEFT": 0x9D, "CRSR RIGHT": 0x1D, "CUR UP": 0x91, "CUR DOWN": 0x11,
+		"CUR LEFT": 0x9D, "CUR RIGHT": 0x1D, "CD": 0x11, "CU": 0x91, "CL": 0x9D, "CR": 0x1D, "RT": 0x1D, "LT": 0x9D, "DN": 0x11,
+		"BLACK": 0x90, "WHITE": 0x05, "CYAN": 0x9F, "PURPLE": 0x9C, "GREEN": 0x1E, "BLUE": 0x1F, "YELLOW": 0x9E, "ORG": 0x81,
+		"LIGHT RED": 0x96, "PINK": 0x96, "LIGHT GREEN": 0x99, "LIGHT BLUE": 0x9A, "GRAY1": 0x97, "GRAY2": 0x98, "GRAY3": 0x9B,
+		"GREY 1": 0x97, "GREY 2": 0x98, "GREY 3": 0x9B, "GREY1": 0x97, "GREY2": 0x98, "GREY3": 0x9B, "DARK GRAY": 0x97,
+		"MEDIUM GRAY": 0x98, "GRAY": 0x98, "LIGHT GRAY": 0x9B, "DARK GREY": 0x97, "MEDIUM GREY": 0x98, "GREY": 0x98, "LIGHT GREY": 0x9B,
+		"CTRL-1": 0x90, "CTRL-2": 0x05, "CTRL-3": 0x1C, "CTRL-4": 0x9F, "CTRL-5": 0x9C, "CTRL-6": 0x1E, "CTRL-7": 0x1F, "CTRL-8": 0x9E,
+		"CBM-1": 0x81, "CBM-2": 0x95, "CBM-3": 0x96, "CBM-4": 0x97, "CBM-5": 0x98, "CBM-6": 0x99, "CBM-7": 0x9A, "CBM-8": 0x9B,
+		"INSERT": 0x94, "INS": 0x94, "DELETE": 0x14, "LOWERCASE": 0x0E, "LOWER": 0x0E, "UPPERCASE": 0x8E, "UPPER": 0x8E,
+		"SPACE": 0x20, "SPACES": 0x20, "SPC": 0x20, "SP": 0x20, "SHIFT-SPC": 0xA0, "UP ARROW": 0x5E, "BACK ARROW": 0x5F, "POUND": 0x5C,
+		"CBM-POUND": 0xA8, "CBM--": 0xDC, "RETURN": 0x0D, "RET": 0x0D, "PI": 0xFF,
+	}
+	_names = None
+
+	@classmethod
+	def _codes_by_name(cls):
+		if cls._names is None:
+			names = {}
+			for code in range(1, 27):
+				names[f"CTRL-{chr(64 + code)}"] = code
+			for code, both in cls._CONTROLS.items():
+				for name in both:
+					if name and not name.startswith("$"):
+						names[name.upper()] = code
+			for at, key in enumerate(cls._CBM_KEYS):
+				if key != "-":
+					names["CBM-" + key] = 0xA1 + at
+			for at in range(26):
+				names[f"SHIFT-{chr(65 + at)}"] = 0xC1 + at
+			names.update(cls._ALIASES)
+			cls._names = names
+		return cls._names
+
+	@classmethod
+	def _name_of(cls, code, magazine):
+		"""Returns the name of a character that has no key on a PC keyboard, or None."""
+		if code in cls._CONTROLS:
+			name = cls._CONTROLS[code][0 if magazine else 1]
+			return name if name else None
+		if code == 0xDC:
+			return "CBM--"
+		if code <= 0x1A:
+			return f"CTRL-{chr(64 + code)}" if code not in (0x0A, 0x0D) else f"${code:02x}"
+		if 0xA1 <= code <= 0xBF:
+			return "CBM-" + cls._CBM_KEYS[code - 0xA1]
+		if 0xC1 <= code <= 0xDA:
+			return f"SHIFT-{chr(code - 0x80)}" if magazine else None
+		return f"${code:02x}" if code < 0x20 or code >= 0x60 else None
+
+	@classmethod
+	def _tokens(cls, dialect):
+		"""Returns the BASIC words as {word: bytes}, in the order in which the C64 looks for them."""
+		words = {word: bytes([0x80 + at]) for at, word in enumerate(cls._V2)}
+		if dialect == "2":
+			return words
+		for at, word in enumerate(cls._V35):
+			if dialect == "3.5" or word != "RLUM":
+				words[word] = bytes([0xCC + at])
+		if dialect == "7":
+			words.update({word: bytes([0xFE, 2 + at]) for at, word in enumerate(cls._V7_FE) if word != "-"})
+			words.update({word: bytes([0xCE, 2 + at]) for at, word in enumerate(cls._V7_CE)})
+		return words
+
+	# ------------------------------------------------------------------ finding the program in a file
+
+	@staticmethod
+	def _split_code(text):
+		"""Splits the bytes of a line into (kind, byte): C for code, S for text in quotes, T for REM and D for DATA text."""
+		quoted = rem = data = False
+		out = []
+		for byte in text:
+			if byte == 0x22 and not rem:
+				quoted = not quoted
+				out.append(("D" if data else "C", byte))
+				continue
+			if quoted:
+				out.append(("S", byte))
+				continue
+			if data and byte == 0x3A:
+				data = False
+			out.append(("T" if rem else "D" if data else "C", byte))
+			if not (rem or data):
+				rem, data = byte == 0x8F, byte == 0x83
+		return out
+
+	@classmethod
+	def find(cls, payload):
+		"""Looks for a BASIC program at the start of a file that begins with its load address.
+
+		Returns a dict: kind is "BASIC", "MIX" (machine language or data follows) or "NONE", and lines holds
+		(number, bytes, position in the file). End is where the program stops, sys the address of the first SYS.
+		"""
+		payload = bytes(payload)
+		if payload[:8] == b"C64File\0": # A .p00 file has the program after a header of 26 bytes
+			payload = payload[26:]
+		found = {"kind": "NONE", "load": None, "data": payload, "lines": [], "end": 0, "sys": None, "dialect": "2"}
+		if len(payload) < 3:
+			return found
+		load = found["load"] = payload[0] | payload[1] << 8
+		usual_start = load & 0xFF == 1 and load >> 8 in (0x04, 0x08, 0x10, 0x12, 0x1C, 0x20, 0x40)
+
+		pos, lines, shift = 2, [], None
+		while pos + 4 <= len(payload):
+			if payload[pos + 1] == 0: # A link to page zero ends the program
+				break
+			stop = payload.find(b"\0", pos + 4)
+			if stop < 0:
+				break
+			link, number = payload[pos] | payload[pos + 1] << 8, payload[pos + 2] | payload[pos + 3] << 8
+			text = payload[pos + 4 : stop]
+			# The C64 works out the links again when it loads a program, so they may be wrong
+			off = link - (stop + 1)
+			linked = off == (load - 2 if shift is None else shift)
+			code = [byte for kind, byte in cls._split_code(text) if kind == "C"] if usual_start and not linked and len(text) <= 255 else []
+			plausible = number <= 63999 and any(byte >= 0x80 for byte in code) and all(0x20 <= byte < 0x60 or 0x80 <= byte < 0xFF for byte in code)
+			if not linked and not plausible or not text and not linked:
+				break
+			if shift is None:
+				shift = off
+			lines.append((number, text, pos))
+			pos = stop + 1
+		if not lines or not any(byte >= 0x80 or 0x20 <= byte < 0x60 for byte in lines[0][1]):
+			return found
+		finished = payload[pos + 1 : pos + 2] in (b"\0", b"")
+		if shift != load - 2 and len(lines) == 1 and not finished:
+			return found # One line with a wrong link, and no end mark after it, is not enough to go by
+		end = min(len(payload), pos + 2) if finished else pos
+		rest = payload[end:]
+		found.update(kind="MIX" if len(rest) > 2 and any(rest) else "BASIC", lines=lines, end=end)
+
+		code = bytes(byte for _, text, _ in lines for kind, byte in cls._split_code(text) if kind == "C")
+		if load in (0x1C01, 0x4001):
+			found["dialect"] = "7"
+		elif load == 0x1001 and any(0xCC <= byte < 0xFE for byte in code):
+			found["dialect"] = "3.5"
+		for _, text, _ in lines:
+			call = re.search(rb"\x9E[ (]*(\d{3,5})", text)
+			if call and int(call.group(1)) <= 0xFFFF:
+				found["sys"] = int(call.group(1))
+				break
+		return found
+
+	# ------------------------------------------------------------------ program to text
+
+	@classmethod
+	def list_line(cls, text, dialect="2", magazine=True):
+		"""Returns the bytes of a program line as text, without the line number."""
+		by_code = {code: word for word, code in cls._tokens(dialect).items()}
+		parts, at = [], 0 # Each part is (text, name of a special character or None)
+		marked = cls._split_code(text)
+		leading = True
+		while at < len(marked):
+			kind, byte = marked[at]
+			if kind == "C" and byte >= 0x80:
+				code = bytes([byte])
+				if code not in by_code and at + 1 < len(marked):
+					code += bytes([marked[at + 1][1]])
+				if code in by_code:
+					word = by_code[code]
+					parts.append((word if magazine else word.lower(), None))
+					at += len(code)
+					leading = False
+					continue
+			at += 1
+			name = cls._name_of(byte, magazine)
+			if not name and kind in "CD" and byte >= 0xC1:
+				name = f"SHIFT-{chr(byte - 0x80)}" # As a plain letter it would get lost
+			if byte == 0x20 and (leading or magazine and at == len(marked)):
+				name = "SPACE" if magazine else "space" # These would get lost
+			elif byte == 0x20 and magazine and kind == "S" and (marked[at : at + 1] == [("S", 0x20)] or parts and parts[-1][1] == "SPACE"):
+				name = "SPACE" # Two or more in a row are hard to count
+			leading = leading and byte == 0x20
+			if name:
+				parts.append(("", name))
+			elif 0x41 <= byte <= 0x5A:
+				parts.append((chr(byte) if magazine else chr(byte + 32), None))
+			else:
+				parts.append((chr(byte & 0x7F) if byte >= 0xC1 else chr(byte), None))
+
+		out, at = [], 0
+		while at < len(parts):
+			plain, name = parts[at]
+			count = 1
+			while magazine and name and at + count < len(parts) and parts[at + count][1] == name:
+				count += 1
+			if not name:
+				out.append(plain)
+			elif count == 1:
+				out.append("{" + name + "}")
+			else:
+				out.append(f"{{{count} {name}{'S' if name == 'SPACE' else ''}}}")
+			at += count
+		return "".join(out)
+
+	@classmethod
+	def to_text(cls, found, magazine=True):
+		"""Returns the whole listing as a list of text lines."""
+		lines = []
+		for number, text, _ in found["lines"]:
+			lines.append(f"{number if magazine else format(number, '5d')} {cls.list_line(text, found['dialect'], magazine)}")
+		return lines
+
+	@classmethod
+	def to_file(cls, found, magazine=True, name=""):
+		"""Returns the listing as the bytes of a text file."""
+		lines = cls.to_text(found, magazine)
+		if found["load"] != 0x0801: # As petcat does it, so that the text can be turned back into the same program
+			basic = f" BASIC {found['dialect']}" if found["dialect"] == "3.5" else ""
+			lines.insert(0, f";{name} =={found['load']:04x}=={basic}")
+		return (os.linesep.join(lines) + os.linesep).encode("ascii", "replace")
+
+	# ------------------------------------------------------------------ text to program
+
+	@staticmethod
+	def _read_text(data):
+		"""Returns the content of a text file made on a PC or on a Commodore as a list of lines."""
+		data = bytes(data)
+		if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+			text = data.decode("utf-16", "replace")
+		elif b"\n" not in data and b"\r" in data: # Commodore text only has carriage returns
+			chars = []
+			shifted = any(0xC1 <= byte <= 0xDA for byte in data)
+			for byte in data:
+				if 0x41 <= byte <= 0x5A and shifted:
+					chars.append(chr(byte + 32))
+				elif 0xC1 <= byte <= 0xDA:
+					chars.append(chr(byte - 0x80))
+				elif byte in (0x0D, 0x5C) or 0x20 <= byte < 0x7F:
+					chars.append(chr(byte))
+				else:
+					chars.append(f"{{${byte:02x}}}")
+			text = "".join(chars)
+		else:
+			try:
+				text = data.decode("utf-8-sig")
+			except UnicodeDecodeError:
+				text = data.decode("cp1252", "replace")
+		for old, new in (("\u201c", '"'), ("\u201d", '"'), ("\u2018", "'"), ("\u2019", "'"), ("\u2013", "-"), ("\u2014", "-"), ("\u00a0", " "), ("\u2026", "...")):
+			text = text.replace(old, new)
+		return text.replace("\r\n", "\n").replace("\r", "\n").replace("\x1a", "").split("\n")
+
+	@classmethod
+	def _codes_in_braces(cls, inside):
+		"""Returns the bytes for what is written in braces, such as CLR, 3 DOWN, down*3, $a0 or 147. None if unknown."""
+		names = cls._codes_by_name()
+
+		def one(name):
+			if name in names:
+				return names[name]
+			for start, meant in (("C=-", "CBM-"), ("C= ", "CBM-"), ("CMDR-", "CBM-"), ("CMDR ", "CBM-"), ("COMMODORE-", "CBM-"), ("CBM ", "CBM-"), ("SHIFT ", "SHIFT-"), ("SHFT-", "SHIFT-"), ("CTRL ", "CTRL-")):
+				if name.startswith(start) and meant + name[len(start):] in names:
+					return names[meant + name[len(start):]]
+			number = re.fullmatch(r"\$([0-9A-F]{1,2})|(\d{1,3})", name)
+			if number:
+				code = int(number.group(1), 16) if number.group(1) else int(number.group(2))
+				return code if 0 < code < 256 else None
+			if len(name) > 1 and name.endswith("S") and not name.startswith("$"): # 3 DOWNS
+				return names.get(name[:-1])
+			return None
+
+		name = " ".join(inside.upper().split())
+		code, count = one(name), 1
+		if code is None:
+			for pattern, name_at in ((r"(\d{1,3}) ?\*? ?(\D.*)", 2), (r"(.*\D) ?[*:] ?(\d{1,3})", 1), (r"(.*\D) (\d{1,3})", 1)):
+				match = re.fullmatch(pattern, name)
+				if match:
+					code, count = one(match.group(name_at).strip()), int(match.group(3 - name_at))
+					if code is not None:
+						break
+		return bytes([code]) * count if code is not None and count else None
+
+	@staticmethod
+	def _outside_and_quoted(line):
+		"""Returns the letters of a listing line as (code, in quotes, REM text), leaving out names in braces."""
+		line = re.sub(r"\{[^{}]*\}", "", re.sub(r"^\s*\d+", "", line))
+		pieces = line.split('"')
+		code, quoted = "", "".join(pieces[1::2])
+		for at, piece in enumerate(pieces[::2]):
+			match = re.search(r"rem", piece, re.IGNORECASE)
+			if match:
+				return code + piece[: match.end()], "".join(pieces[1 : at * 2 : 2]), '"'.join([piece[match.end():]] + pieces[at * 2 + 1 :])
+			code += piece
+		return code, quoted, ""
+
+	@classmethod
+	def _crunch(cls, text, words):
+		"""Turns the bytes of a typed line into BASIC words, the way the C64 does it."""
+		out = bytearray()
+		at, quoted, rem, data = 0, False, False, False
+		while at < len(text):
+			byte, literal = text[at]
+			if literal or quoted or rem:
+				if byte == 0x22 and not literal and not rem:
+					quoted = False
+				out.append(byte)
+				at += 1
+				continue
+			if byte >= 0x80: # The C64 leaves out stray shifted characters
+				at += 1
+				continue
+			if byte == 0x22:
+				quoted = True
+			elif data and byte != 0x3A:
+				pass
+			elif byte == 0x3A:
+				data = False
+			elif byte == 0x3F:
+				byte = 0x99 # ? is short for PRINT
+			elif not 0x30 <= byte <= 0x3B and byte != 0x20:
+				for word, code in words:
+					length = 0
+					for want in word:
+						if at + length >= len(text) or text[at + length][1]:
+							length = 0
+							break
+						have = text[at + length][0]
+						length += 1
+						if have == want + 0x80 and 1 < length < len(word): # A shifted letter shortens the word
+							break
+						if have != want:
+							length = 0
+							break
+					if length:
+						out += code
+						at += length
+						rem, data = code == b"\x8f", code == b"\x83"
+						break
+				else:
+					out.append(byte)
+					at += 1
+				continue
+			out.append(byte)
+			at += 1
+		return bytes(out)
+
+	@staticmethod
+	def _readable(text):
+		"""Replaces control characters, which can't be drawn on the screen, by question marks."""
+		return "".join(ch if ch.isprintable() else "?" for ch in text)
+
+	@classmethod
+	def from_text(cls, data):
+		"""Turns a listing into a program. Returns (bytes with load address, message). Raises ValueError."""
+		source = [(at, line) for at, line in enumerate(cls._read_text(data), start=1) if line.strip() and line.strip().upper() != "READY."]
+		load, dialect = 0x0801, "2"
+		while source and source[0][1].lstrip().startswith(";"):
+			header = re.search(r"==\s*([0-9A-Fa-f]{4})\s*==(?:\s*BASIC ([\d.]+))?", source[0][1])
+			if header:
+				load = int(header.group(1), 16)
+				dialect = "7" if load in (0x1C01, 0x4001) else "3.5" if header.group(2) == "3.5" else "2"
+			source.pop(0)
+		if not any(re.match(r"\s*\d", line) for _, line in source):
+			raise ValueError("This is not a BASIC listing: no line starts with a line number.")
+
+		# Which letters are shifted depends on how the text was written
+		pieces = [cls._outside_and_quoted(line) for _, line in source]
+		count = lambda which, test: sum(test(ch) for piece in pieces for ch in piece[which] if ch.isascii() and ch.isalpha())
+		small, big = count(0, str.islower), count(0, str.isupper)
+		small_code = small >= big and small > 0 or not (small or big) and count(1, str.islower) > 0
+		if any(re.search(r"(?<![A-Za-z])[A-Z][a-z]{2}", piece[0]) for piece in pieces):
+			small_code = False # Someone wrote Print or Goto, which is not meant as a shifted letter
+		mixed_texts = small_code or count(1, str.islower) > 0
+
+		special = {"\u00a3": 0x5C, "\u2190": 0x5F, "\u2191": 0x5E, "\u03c0": 0xFF, "|": 0xDD, "~": 0xFF, "`": 0x27}
+		words = [(word.encode("ascii"), code) for word, code in cls._tokens(dialect).items()]
+		program, repeated = {}, 0
+		for at, line in source:
+			match = re.match(r"\s*(\d+) ?(.*)", line)
+			if not match:
+				raise ValueError(f"Line {at} of the text has no line number: {cls._readable(line.strip()[:30])}")
+			number, body = int(match.group(1)), match.group(2).lstrip(" ")
+			if number > 65535:
+				raise ValueError(f"Line {at} of the text: {number} is too high for a line number.")
+			rem_text = cls._outside_and_quoted(line)[2]
+			rem_mixed = small_code or any(ch.islower() for ch in rem_text)
+			rem_from = len(body) - len(rem_text) if "{" not in body else None
+			typed, pos, quoted, in_rem = [], 0, False, False
+			while pos < len(body):
+				ch = body[pos]
+				if ch == "{":
+					close = body.find("}", pos)
+					codes = cls._codes_in_braces(body[pos + 1 : close]) if close > 0 else None
+					if codes is None:
+						shown = body[pos : close + 1 if close > 0 else pos + 12]
+						raise ValueError(f"BASIC line {number}: {shown} is not a known key or character.")
+					typed += [(byte, True) for byte in codes]
+					pos = close + 1
+					continue
+				pos += 1
+				if ch == '"' and not in_rem:
+					quoted = not quoted
+				if not quoted and not in_rem and re.search(r"rem$", body[:pos], re.IGNORECASE):
+					in_rem = True
+					shift_big = small_code
+				else:
+					shift_big = mixed_texts if quoted else rem_mixed if in_rem else small_code
+				if "a" <= ch <= "z":
+					typed.append((ord(ch) - 32, False))
+				elif "A" <= ch <= "Z":
+					typed.append((ord(ch) + (0x80 if shift_big else 0), False))
+				elif ch == "\t":
+					typed.append((0x20, False))
+				elif ch in special:
+					typed.append((special[ch], special[ch] >= 0x80))
+				elif " " <= ch <= "_":
+					typed.append((ord(ch), False))
+				else:
+					raise ValueError(f"BASIC line {number}: the character '{cls._readable(ch)}' does not exist on a Commodore.")
+			if number in program:
+				repeated += 1
+			if typed:
+				program[number] = cls._crunch(typed, words)
+			else:
+				program.pop(number, None) # A number alone deletes the line, as on the C64
+		if not program:
+			raise ValueError("There are no BASIC lines in this file.")
+
+		out, address = bytearray([load & 0xFF, load >> 8]), load
+		for number in sorted(program):
+			line = program[number]
+			if len(line) > 251: # The C64 counts through a line with one byte
+				raise ValueError(f"BASIC line {number} is too long for the computer ({len(line)} bytes, 251 at most).")
+			address += len(line) + 5
+			if address > 0xFFFF:
+				raise ValueError("The program is too large for the memory of the computer.")
+			out += bytes([address & 0xFF, address >> 8, number & 0xFF, number >> 8]) + line + b"\0"
+		message = f"{len(program)} BASIC line{'s' if len(program) != 1 else ''}, loads at ${load:04X}"
+		if repeated:
+			message += f"; {repeated} line number{'s' if repeated != 1 else ''} came up twice, the last one was used"
+		return bytes(out + b"\0\0"), message
 
 # ----------------------------------------------------------------------------
 # MODULE: src/01_core/04_configurationmanager.py
@@ -1977,6 +2719,8 @@ class ConfigurationManager:
 		"default_cbm_filetype": "PRG",
 		"override_cmd_hd_max_size": False,
 		"disable_file_delete_warning": False,
+		"vice_support": False,
+		"vice_path": "",
 		"custom_cmd_hd_size_str": "8G" # FIXED: Changed from blocks integer to clean humand-readable string token!
 	}
 
@@ -2061,6 +2805,735 @@ class ConfigurationManager:
 					executable_path = executable_path.lower().replace("pythonw.exe", "python.exe")
 		subprocess.Popen([executable_path] + sys.argv)
 		sys.exit(0)
+
+# ----------------------------------------------------------------------------
+# MODULE: src/01_core/04_disassembler6502.py
+# ----------------------------------------------------------------------------
+
+class Disassembler6502:
+	"""Shows the machine language of the C64's 6510 processor, including the undocumented instructions."""
+	# One row for each high digit. The names of the undocumented ones, marked with *, are those of the VICE monitor
+	_TABLE = """
+	BRK:imp ORA:izx *JAM:imp *SLO:izx *NOOP:zp ORA:zp ASL:zp *SLO:zp PHP:imp ORA:imm ASL:acc *ANC:imm *NOOP:abs ORA:abs ASL:abs *SLO:abs
+	BPL:rel ORA:izy *JAM:imp *SLO:izy *NOOP:zpx ORA:zpx ASL:zpx *SLO:zpx CLC:imp ORA:aby *NOOP:imp *SLO:aby *NOOP:abx ORA:abx ASL:abx *SLO:abx
+	JSR:abs AND:izx *JAM:imp *RLA:izx BIT:zp AND:zp ROL:zp *RLA:zp PLP:imp AND:imm ROL:acc *ANC:imm BIT:abs AND:abs ROL:abs *RLA:abs
+	BMI:rel AND:izy *JAM:imp *RLA:izy *NOOP:zpx AND:zpx ROL:zpx *RLA:zpx SEC:imp AND:aby *NOOP:imp *RLA:aby *NOOP:abx AND:abx ROL:abx *RLA:abx
+	RTI:imp EOR:izx *JAM:imp *SRE:izx *NOOP:zp EOR:zp LSR:zp *SRE:zp PHA:imp EOR:imm LSR:acc *ASR:imm JMP:abs EOR:abs LSR:abs *SRE:abs
+	BVC:rel EOR:izy *JAM:imp *SRE:izy *NOOP:zpx EOR:zpx LSR:zpx *SRE:zpx CLI:imp EOR:aby *NOOP:imp *SRE:aby *NOOP:abx EOR:abx LSR:abx *SRE:abx
+	RTS:imp ADC:izx *JAM:imp *RRA:izx *NOOP:zp ADC:zp ROR:zp *RRA:zp PLA:imp ADC:imm ROR:acc *ARR:imm JMP:ind ADC:abs ROR:abs *RRA:abs
+	BVS:rel ADC:izy *JAM:imp *RRA:izy *NOOP:zpx ADC:zpx ROR:zpx *RRA:zpx SEI:imp ADC:aby *NOOP:imp *RRA:aby *NOOP:abx ADC:abx ROR:abx *RRA:abx
+	*NOOP:imm STA:izx *NOOP:imm *SAX:izx STY:zp STA:zp STX:zp *SAX:zp DEY:imp *NOOP:imm TXA:imp *ANE:imm STY:abs STA:abs STX:abs *SAX:abs
+	BCC:rel STA:izy *JAM:imp *SHA:izy STY:zpx STA:zpx STX:zpy *SAX:zpy TYA:imp STA:aby TXS:imp *SHS:aby *SHY:abx STA:abx *SHX:aby *SHA:aby
+	LDY:imm LDA:izx LDX:imm *LAX:izx LDY:zp LDA:zp LDX:zp *LAX:zp TAY:imp LDA:imm TAX:imp *LXA:imm LDY:abs LDA:abs LDX:abs *LAX:abs
+	BCS:rel LDA:izy *JAM:imp *LAX:izy LDY:zpx LDA:zpx LDX:zpy *LAX:zpy CLV:imp LDA:aby TSX:imp *LAS:aby LDY:abx LDA:abx LDX:aby *LAX:aby
+	CPY:imm CMP:izx *NOOP:imm *DCP:izx CPY:zp CMP:zp DEC:zp *DCP:zp INY:imp CMP:imm DEX:imp *SBX:imm CPY:abs CMP:abs DEC:abs *DCP:abs
+	BNE:rel CMP:izy *JAM:imp *DCP:izy *NOOP:zpx CMP:zpx DEC:zpx *DCP:zpx CLD:imp CMP:aby *NOOP:imp *DCP:aby *NOOP:abx CMP:abx DEC:abx *DCP:abx
+	CPX:imm SBC:izx *NOOP:imm *ISB:izx CPX:zp SBC:zp INC:zp *ISB:zp INX:imp SBC:imm NOP:imp *USBC:imm CPX:abs SBC:abs INC:abs *ISB:abs
+	BEQ:rel SBC:izy *JAM:imp *ISB:izy *NOOP:zpx SBC:zpx INC:zpx *ISB:zpx SED:imp SBC:aby *NOOP:imp *ISB:aby *NOOP:abx SBC:abx INC:abx *ISB:abx
+	"""
+	_MODES = {
+		"imp": (1, ""), "acc": (1, " A"), "imm": (2, " #${0:02X}"), "zp": (2, " ${0:02X}"), "zpx": (2, " ${0:02X},X"),
+		"zpy": (2, " ${0:02X},Y"), "izx": (2, " (${0:02X},X)"), "izy": (2, " (${0:02X}),Y"), "rel": (2, " ${0:04X}"),
+		"abs": (3, " ${0:04X}"), "abx": (3, " ${0:04X},X"), "aby": (3, " ${0:04X},Y"), "ind": (3, " (${0:04X})"),
+	}
+	_ops = None
+
+	@classmethod
+	def _operations(cls):
+		if cls._ops is None:
+			cls._ops = [(name, *cls._MODES[mode], mode) for name, mode in (entry.split(":") for entry in cls._TABLE.split())]
+		return cls._ops
+
+	@classmethod
+	def lines(cls, data, address, starts=()):
+		"""Disassembles bytes that are loaded at this address. An instruction always begins at the addresses in starts."""
+		operations = cls._operations()
+		out, pos, starts = [], 0, sorted((start - address) & 0xFFFF for start in starts)
+		while pos < len(data):
+			while starts and starts[0] <= pos:
+				starts.pop(0)
+			name, size, shape, mode = operations[data[pos]]
+			limit = min(len(data), starts[0]) if starts else len(data)
+			at = address + pos & 0xFFFF
+			if pos + size > limit: # Cut off by the end of the file, or by code that is known to start here
+				size = limit - pos
+				raw = data[pos : pos + size]
+				text = ".BYTE " + ",".join(f"${byte:02X}" for byte in raw)
+			else:
+				raw = data[pos : pos + size]
+				value = raw[1] if size == 2 else raw[1] | raw[2] << 8 if size == 3 else 0
+				if mode == "rel":
+					value = at + 2 + (value - 256 if value > 127 else value) & 0xFFFF
+				text = name + shape.format(value)
+			out.append(f"${at:04X}  {' '.join(f'{byte:02X}' for byte in raw):<8}  {'' if text[0] == '*' else ' '}{text}")
+			pos += size
+		return out
+
+	@classmethod
+	def list_file(cls, found):
+		"""Returns the lines for a file, as looked at by BasicProgram.find. BASIC in front of the code is only named."""
+		data, load = found["data"], found["load"]
+		if load is None:
+			return ["; This file is too short to hold machine language."]
+		code_at, out = 2, [f"; Load address ${load:04X}, last byte at ${load + len(data) - 3 & 0xFFFF:04X}"]
+		entry = found["sys"] - load + 2 if found["sys"] is not None else -1
+		starts = [found["sys"]] if 2 <= entry < len(data) else []
+		if found["kind"] == "MIX":
+			# Some programs hide the code behind a REM, inside the BASIC part
+			code_at = min(found["end"], entry) if entry >= 6 else found["end"]
+			shown = [line for line in found["lines"] if line[2] < code_at]
+			out.append(f"; ${load:04X}-${load + code_at - 3 & 0xFFFF:04X} is BASIC:")
+			for number, text, _ in shown[:5]:
+				out.append(f";   {number} {BasicProgram.list_line(text, found['dialect'])}"[:74])
+			if len(shown) > 5:
+				out.append(f";   and {len(shown) - 5} more lines")
+			out.append(";")
+		elif found["kind"] == "BASIC":
+			out += ["; This file only holds BASIC, so what follows is not real machine language", ";"]
+		if starts:
+			out.append(f"; SYS {found['sys']} starts at ${found['sys']:04X}")
+		return out + cls.lines(data[code_at:], load + code_at - 2 & 0xFFFF, starts)
+
+# ----------------------------------------------------------------------------
+# MODULE: src/01_core/04_editormouse.py
+# ----------------------------------------------------------------------------
+
+class EditorMouse:
+	"""Mouse support for the BAM editor and the sector editor, shared by text mode and Pygame.
+
+	The code that draws an editor notes where things are, in the units the mouse is reported in
+	(text cells or pixels). The clicks are looked up there, so both always agree.
+	"""
+	EDITOR_MODES = ("EDITOR", "BAM_EDITOR")
+	_normal_interval = None
+
+	# --- Scroll bars. A bar is (start, length, arrow size, first shown, number shown, total), counting from 0 ---
+	@staticmethod
+	def thumb(bar):
+		"""Returns where the thumb of a scroll bar starts and how long it is."""
+		start, length, arrow, first, shown, total = bar
+		track = max(1, length - 2 * arrow)
+		if total <= shown:
+			return start + arrow, track
+		size = max(1, min(track - 1, max(arrow, track * shown // total)))
+		first = max(0, min(first, total - shown))
+		return start + arrow + round((track - size) * first / (total - shown)), size
+
+	@staticmethod
+	def _first_for(bar, thumb_start):
+		"""Returns what to show first when the thumb is dragged to this place."""
+		start, length, arrow, first, shown, total = bar
+		room = max(1, length - 2 * arrow) - EditorMouse.thumb(bar)[1]
+		if total <= shown or room <= 0:
+			return 0
+		return max(0, min(total - shown, round((total - shown) * (thumb_start - start - arrow) / room)))
+
+	# --- BAM editor ---
+	@staticmethod
+	def bam_grid(ctx, left, top, cell_w, cell_h, cols, rows, bar_x, bar_y, bar_w, bar_h, slack=0):
+		"""Notes where the BAM grid is drawn. Slack makes a thin vertical bar easier to hit."""
+		ctx["mouse_grid"] = {
+			"left": left, "top": top, "cell_w": cell_w, "cell_h": cell_h, "cols": cols, "rows": rows,
+			"bar_x": bar_x, "bar_y": bar_y, "bar_w": bar_w, "bar_h": bar_h, "slack": slack,
+		}
+
+	@staticmethod
+	def bam_bars(ctx):
+		"""Returns the vertical (sectors) and the horizontal (tracks) scroll bar."""
+		grid = ctx["mouse_grid"]
+		max_t = ctx.get("max_track", 35)
+		sectors = max([n for t, n in ctx.get("sector_map", {}).items() if t <= max_t] or [1])
+		return (
+			(grid["top"], grid["rows"] * grid["cell_h"], grid["bar_h"], ctx.get("top_visible_sector", 0), grid["rows"], sectors),
+			(grid["left"], grid["cols"] * grid["cell_w"], grid["bar_w"], ctx.get("left_visible_track", 1) - 1, grid["cols"], max_t),
+		)
+
+	@staticmethod
+	def bam_show_cursor(ctx):
+		"""Scrolls the grid just enough to show the cursor. Used after the cursor was moved."""
+		grid = ctx.get("mouse_grid", {})
+		rows, cols = grid.get("rows", 16), grid.get("cols", 8)
+		track, sector = ctx["cursor_track"], ctx["cursor_sector"]
+		ctx["left_visible_track"] = max(track - cols + 1, min(ctx.get("left_visible_track", 1), track))
+		ctx["top_visible_sector"] = max(sector - rows + 1, min(ctx.get("top_visible_sector", 0), sector))
+
+	@staticmethod
+	def _bam_scroll(ctx, first, vertical):
+		"""Scrolls the grid, and takes the cursor along when it would go out of view."""
+		grid = ctx["mouse_grid"]
+		bar = EditorMouse.bam_bars(ctx)[0 if vertical else 1]
+		first = max(0, min(first, bar[5] - bar[4]))
+		if vertical:
+			ctx["top_visible_sector"] = first
+		else:
+			ctx["left_visible_track"] = first + 1
+		top, left = ctx.get("top_visible_sector", 0), ctx.get("left_visible_track", 1)
+		track = max(left, min(ctx["cursor_track"], left + grid["cols"] - 1, ctx.get("max_track", 35)))
+		sector = max(top, min(ctx["cursor_sector"], top + grid["rows"] - 1))
+		ctx["cursor_track"] = track
+		ctx["cursor_sector"] = max(0, min(sector, ctx.get("sector_map", {}).get(track, 21) - 1))
+
+	@staticmethod
+	def bam_event(ctx, kind, x, y):
+		"""Handles "press", "move", "release", "wheel_up" or "wheel_down" in the BAM editor."""
+		grid = ctx.get("mouse_grid")
+		if not grid:
+			return
+		bars = EditorMouse.bam_bars(ctx)
+		if kind in ("wheel_up", "wheel_down"):
+			EditorMouse._bam_scroll(ctx, bars[0][3] + (3 if kind == "wheel_down" else -3), True)
+			return
+		if kind in ("move", "release"):
+			drag = ctx.get("mouse_drag")
+			if drag:
+				vertical, grab, last = drag
+				pos = y if vertical else x
+				if pos != last: # A press and release in one place is not a drag
+					EditorMouse._bam_scroll(ctx, EditorMouse._first_for(bars[0 if vertical else 1], pos - grab), vertical)
+					ctx["mouse_drag"] = (vertical, grab, pos)
+				if kind == "release":
+					ctx["mouse_drag"] = None
+			return
+
+		ctx["mouse_drag"] = None
+		right, bottom = grid["left"] + grid["cols"] * grid["cell_w"], grid["top"] + grid["rows"] * grid["cell_h"]
+		if grid["left"] <= x < right and grid["top"] <= y < bottom:
+			track = ctx.get("left_visible_track", 1) + (x - grid["left"]) // grid["cell_w"]
+			sector = ctx.get("top_visible_sector", 0) + (y - grid["top"]) // grid["cell_h"]
+			if track <= ctx.get("max_track", 35) and sector < ctx.get("sector_map", {}).get(track, 0):
+				ctx["cursor_track"], ctx["cursor_sector"] = track, sector
+			return
+		if grid["bar_x"] - grid["slack"] <= x < grid["bar_x"] + grid["bar_w"] + grid["slack"] and grid["top"] <= y < bottom:
+			vertical, pos = True, y
+		elif grid["left"] <= x < right and grid["bar_y"] <= y < grid["bar_y"] + grid["bar_h"]:
+			vertical, pos = False, x
+		else:
+			return
+		bar = bars[0 if vertical else 1]
+		start, length, arrow, first, shown, total = bar
+		if total <= shown:
+			return
+		if pos < start + arrow:
+			EditorMouse._bam_scroll(ctx, first - 1, vertical)
+		elif pos >= start + length - arrow:
+			EditorMouse._bam_scroll(ctx, first + 1, vertical)
+		else:
+			thumb_start, size = EditorMouse.thumb(bar)
+			if thumb_start <= pos < thumb_start + size:
+				grab = pos - thumb_start
+			else: # Next to the thumb: bring it here
+				grab = size // 2
+				EditorMouse._bam_scroll(ctx, EditorMouse._first_for(bar, pos - grab), vertical)
+			ctx["mouse_drag"] = (vertical, grab, pos)
+
+	# --- Sector editor ---
+	@staticmethod
+	def sector_areas(ctx, hex_left, char_left, top, char_w, char_h, lines):
+		"""Notes where the bytes and the [+], [-] and [J] options are drawn. Lines holds (x, y, text)."""
+		buttons = []
+		for left, line_top, text in lines:
+			offset = 0
+			for part in text.split("│"):
+				label = part.strip()
+				if label[:3] in ("[+]", "[-]", "[J]"):
+					start = left + (offset + part.index(label)) * char_w
+					buttons.append((start, start + len(label) * char_w, line_top, line_top + char_h, label[1].lower()))
+				offset += len(part) + 1
+		ctx["mouse_areas"] = (hex_left, char_left, top, char_w, char_h, buttons)
+
+	@staticmethod
+	def sector_press(ctx, x, y):
+		"""Moves the cursor to the clicked byte. Returns the key to act on when an option was clicked."""
+		areas = ctx.get("mouse_areas")
+		if not areas:
+			return None
+		hex_left, char_left, top, char_w, char_h, buttons = areas
+		for x1, x2, y1, y2, key in buttons:
+			if x1 <= x < x2 and y1 <= y < y2:
+				return key
+		row = (y - top) // char_h
+		if 0 <= row < 16:
+			for left, width in ((hex_left, 3 * char_w), (char_left, char_w)):
+				col = (x - left) // width
+				if 0 <= col < 16:
+					ctx["cursor_offset"] = row * 16 + col
+					break
+		return None
+
+	# --- Text mode input ---
+	@staticmethod
+	def set_text_mouse(in_editor):
+		"""In the editors every press and release counts at once, and moving with the button down is reported."""
+		dragging = getattr(curses, "REPORT_MOUSE_POSITION", 0) if in_editor else 0
+		try:
+			curses.mousemask(curses.ALL_MOUSE_EVENTS | dragging)
+			if in_editor:
+				before = curses.mouseinterval(0)
+				if EditorMouse._normal_interval is None:
+					EditorMouse._normal_interval = before if before and before > 0 else 200
+			elif EditorMouse._normal_interval is not None:
+				curses.mouseinterval(EditorMouse._normal_interval)
+		except Exception:
+			pass
+		if os.name != "nt":
+			# Curses only asks the terminal for clicks. 1002 adds moves with the button down; 1000 is clicks only
+			if in_editor and not getattr(EditorMouse, "_undo_at_exit", False):
+				import atexit
+				EditorMouse._undo_at_exit = True
+				atexit.register(lambda: (sys.stdout.write("\033[?1002l"), sys.stdout.flush()))
+			sys.stdout.write("\033[?1002h" if in_editor else "\033[?1002l\033[?1000h")
+			sys.stdout.flush()
+
+	@staticmethod
+	def label_key(text, column):
+		"""Returns the key named in the part of a line that was clicked, such as C for "[C]: Casing", or None."""
+		start = 0
+		for part in re.split(r"[│|]", text):
+			if start <= column < start + len(part):
+				label = re.search(r"\[(ESC|ENTER|TAB|[A-Z0-9])\]", part)
+				return label.group(1) if label else None
+			start += len(part) + 1
+		return None
+
+	@staticmethod
+	def text_getch(stdscr):
+		"""Waits for a key. The built-in curses replacement only reports clicks when it is asked to."""
+		if hasattr(stdscr, "getch_or_wheel"):
+			return stdscr.getch_or_wheel(buttons=True)
+		return stdscr.getch()
+
+	@staticmethod
+	def text_click():
+		"""Returns (column, row) if the mouse event that curses just reported is a left click, or None."""
+		try:
+			_, x, y, _, bstate = curses.getmouse()
+		except Exception:
+			return None
+		return (x, y) if "press" in EditorMouse.text_kinds(bstate) else None
+
+	@staticmethod
+	def text_label_key(line, x):
+		"""Like label_key, but gives the key as the number that curses uses."""
+		key = EditorMouse.label_key(line, x)
+		return {None: -1, "ESC": 27, "ENTER": 10, "TAB": 9}.get(key) or ord(key.lower())
+
+	@staticmethod
+	def text_kinds(bstate):
+		"""Returns what a curses mouse event means here."""
+		if bstate & getattr(curses, "BUTTON4_PRESSED", 0x00010000):
+			return ["wheel_up"]
+		if bstate & getattr(curses, "BUTTON5_PRESSED", 0x00200000):
+			return ["wheel_down"]
+		whole = getattr(curses, "BUTTON1_CLICKED", 0x0004) | getattr(curses, "BUTTON1_DOUBLE_CLICKED", 0x0008) | getattr(curses, "BUTTON1_TRIPLE_CLICKED", 0)
+		if bstate & whole:
+			return ["press", "release"]
+		if bstate & getattr(curses, "BUTTON1_PRESSED", 0x0002):
+			return ["press"]
+		if bstate & getattr(curses, "BUTTON1_RELEASED", 0x0001):
+			return ["release"]
+		# The curses for Windows reports a move with no state at all
+		return ["move"] if not bstate or bstate & getattr(curses, "REPORT_MOUSE_POSITION", 0) else []
+
+# ----------------------------------------------------------------------------
+# MODULE: src/01_core/04_geosengine.py
+# ----------------------------------------------------------------------------
+
+class GEOSEngine:
+	"""Shared GEOS file support for every writable CBM disk driver (.d64, .g64, .d71, .d81, .dnp and
+	the matching CMD partitions). GEOS files travel between drivers as standard Convert (.CVT) streams:
+	  254B signature block (30B directory entry + "PRG formatted GEOS file V1.0")
+	  254B info block (without its 00 FF sector link)
+	  254B record block, VLIR only: 127 x (sector count, last byte index); 00 FF = empty, 00 00 = unused.
+	                   Convert 2.5 handles all 127 slots, so records after an unused slot count too
+	  254B high block, only in GeoConvert 98 streams: the high byte of each sector count (then 00), laid out like
+	                   the record block. GeoConvert marks these "PRG GeoConvert98-format V2.0" and only writes
+	                   them when a record needs 256 or more sectors, which the standard format cannot hold
+	  file data, each VLIR record padded to a whole number of 254B blocks
+	"""
+	CVT_SIGNATURE = b"PRG formatted GEOS file V1.0"
+	CVT_LARGE_SIGNATURE = b"PRG GeoConvert98-format V2.0"
+	DISK_SIGNATURE = b"GEOS format V1.0"
+
+	# --- FILE FORMAT -----------------------------------------------------------------------------
+
+	@staticmethod
+	def slot_label(slot):
+		"""Returns 'VLIR' or 'GSEQ' for a GEOS directory slot (starting at its file type byte), else None."""
+		if len(slot) < 23 or (slot[0] & 0x0F) not in (0x01, 0x02, 0x03):
+			return None
+		if slot[19] == 0 or slot[21] not in (0, 1) or slot[22] == 0:
+			return None
+		return "VLIR" if slot[21] == 1 else "GSEQ"
+
+	@classmethod
+	def file_label(cls, handler, slot):
+		"""Like slot_label, but confirms the info block of SEQ and PRG entries. Most GEOS files are USR; on the
+		other types, stray directory bytes must not turn a plain file into a GEOS file."""
+		label = cls.slot_label(slot)
+		if label and (slot[0] & 0x0F) != 0x03:
+			try:
+				if bytes(cls._read_sector(handler, slot[19], slot[20])[2:5]) != b"\x03\x15\xBF":
+					return None
+			except ValueError:
+				return None
+		return label
+
+	@classmethod
+	def build_cvt(cls, dir_ent, info_blk, payload):
+		"""Builds a .CVT stream. payload is bytes (GSEQ) or a list of (record_no, bytes or None) (VLIR).
+		Records of 256 or more blocks switch the stream to the GeoConvert 98 format."""
+		header = bytearray(254)
+		header[0:30] = bytes(dir_ent[0:30])
+		header[30 : 30 + len(cls.CVT_SIGNATURE)] = cls.CVT_SIGNATURE
+		out = bytearray(header) + bytes(info_blk[0:254]).ljust(254, b"\x00")
+		if dir_ent[21] != 0x01:
+			return bytes(out + payload)
+
+		index = bytearray(254)
+		high = bytearray(254)
+		data = bytearray()
+		for rec_no, rec in payload:
+			if rec is None:
+				index[rec_no * 2 + 1] = 0xFF
+				continue
+			blocks = max(1, (len(rec) + 253) // 254)
+			if blocks > 0xFFFF:
+				raise ValueError(f"GEOS record {rec_no} is too large for a CVT file.")
+			# Pad the previous record only now, so the final record keeps its exact length
+			data.extend(b"\x00" * (-len(data) % 254))
+			index[rec_no * 2] = blocks & 0xFF
+			high[rec_no * 2] = blocks >> 8
+			index[rec_no * 2 + 1] = len(rec) - (blocks - 1) * 254 + 1
+			data.extend(rec if rec else b"\x00" * 254)
+		if any(high):
+			out[30 : 30 + len(cls.CVT_LARGE_SIGNATURE)] = cls.CVT_LARGE_SIGNATURE
+			index += high
+		return bytes(out + index + data)
+
+	@classmethod
+	def parse_cvt(cls, cvt):
+		"""Splits a .CVT stream into (dir_ent, info_blk, is_vlir, payload), or None if it is not valid."""
+		# The first 3 characters vary (PRG or SEQ), so only the rest identifies the format
+		signature = bytes(cvt[33:58])
+		large = signature == cls.CVT_LARGE_SIGNATURE[3:]
+		if len(cvt) < 508 or not (large or signature == cls.CVT_SIGNATURE[3:]):
+			return None
+		dir_ent, info_blk = bytes(cvt[0:30]), bytes(cvt[254:508])
+		if dir_ent[21] != 0x01:
+			return dir_ent, info_blk, False, bytes(cvt[508:])
+		cursor = 1016 if large else 762
+		if len(cvt) < cursor:
+			return None
+		records = []
+		for rec_no in range(127):
+			blocks, last = cvt[508 + rec_no * 2], cvt[509 + rec_no * 2]
+			if large:
+				blocks += cvt[762 + rec_no * 2] << 8
+			if blocks == 0:
+				if last != 0:
+					records.append((rec_no, None))
+				continue
+			size = (blocks - 1) * 254 + last - 1
+			if last == 0 or cursor + size > len(cvt):
+				return None
+			records.append((rec_no, bytes(cvt[cursor : cursor + size])))
+			cursor += blocks * 254
+		return dir_ent, info_blk, True, records
+
+	# --- READING ---------------------------------------------------------------------------------
+
+	@staticmethod
+	def _read_sector(handler, track, sector):
+		"""Reads one sector, raising ValueError for anything that is not a real, readable sector."""
+		fmt = getattr(handler, "format_type", "DNP") # The inner DNP directory reader carries no format name
+		max_track = {"D71": 70, "D81": 80, "DNP": 255}.get(fmt, 35)
+		readable = 1 <= track <= max_track and sector < ImageGeometryRegistry.get_sectors_in_track(fmt, track)
+		if readable and fmt == "G64":
+			readable = handler.get_cached_sector_bit_offset(track, sector) is not None
+		if readable:
+			try:
+				sec = handler.read_virtual_sector(track, sector)
+				if sec and len(sec) >= 256:
+					return sec
+			except IndexError:
+				pass
+		raise ValueError(f"damaged GEOS file, bad sector T:{track} S:{sector}")
+
+	@classmethod
+	def _read_chain(cls, handler, track, sector):
+		"""Reads a linked sector chain. Damage raises ValueError, so a partial file is never copied."""
+		data = bytearray()
+		visited = set()
+		while True:
+			if (track, sector) in visited:
+				raise ValueError(f"damaged GEOS file, looping chain at T:{track} S:{sector}")
+			visited.add((track, sector))
+			sec = cls._read_sector(handler, track, sector)
+			if sec[0] == 0:
+				if sec[1] == 0:
+					raise ValueError(f"damaged GEOS file, empty sector at T:{track} S:{sector}")
+				data.extend(sec[2 : sec[1] + 1])
+				return bytes(data)
+			data.extend(sec[2:256])
+			track, sector = int(sec[0]), int(sec[1])
+
+	@classmethod
+	def read_file(cls, handler, slot):
+		"""Reads a GEOS file off a disk image (directory entry, info block, data or VLIR records) as a .CVT stream."""
+		info_blk = cls._read_sector(handler, slot[19], slot[20])[2:256]
+		if slot[21] != 0x01:
+			return cls.build_cvt(slot, info_blk, cls._read_chain(handler, slot[1], slot[2]))
+		index = cls._read_sector(handler, slot[1], slot[2])
+		records = []
+		for rec_no in range(127):
+			track, sector = int(index[2 + rec_no * 2]), int(index[3 + rec_no * 2])
+			if track == 0 and sector == 0:
+				continue # Unused slot: stays 00 00 in the .CVT
+			records.append((rec_no, cls._read_chain(handler, track, sector) if track else None))
+		return cls.build_cvt(slot, info_blk, records)
+
+	# --- DISK FORMAT -----------------------------------------------------------------------------
+
+	@staticmethod
+	def _layout(handler):
+		"""Describes where the active directory, disk header and data tracks live for a driver."""
+		fmt = handler.format_type
+		if fmt in ("D64", "G64", "D71"):
+			tracks = []
+			for center, low, high in ((18, 1, 35), (53, 36, 70)) if fmt == "D71" else ((18, 1, 35),):
+				for delta in range(1, 35):
+					tracks.extend(t for t in (center - delta, center + delta) if low <= t <= high)
+			return {
+				"header": (18, 0), "dir_start": (18, 1), "tracks": tracks,
+				"interleave": 6 if fmt == "D71" else 10,
+				"dir_candidates": [(18, s) for s in range(1, 19)], "bam": BAMManager(handler),
+			}
+		if fmt == "D81":
+			dir_t = int(getattr(handler, "current_dir_track", 40))
+			tracks = []
+			for delta in range(1, 80):
+				tracks.extend(t for t in (dir_t - delta, dir_t + delta) if 1 <= t <= 80 and t != 40)
+			return {
+				"header": (dir_t, 0), "dir_start": (dir_t, 3), "tracks": tracks, "interleave": 1,
+				"dir_candidates": [(dir_t, s) for s in range(3, 40)],
+				"bam": BAMManager(handler, bam_track=dir_t),
+			}
+		if fmt == "DNP":
+			hdr_t = int(getattr(handler.dnp_h, "current_track", 1))
+			hdr_s = int(getattr(handler.dnp_h, "current_sector", 1))
+			hdr = handler.read_virtual_sector(hdr_t, hdr_s)
+			tracks = list(range(1, max(1, len(handler.payload) // 65536) + 1))
+			# The root directory grows inside T1 S34..S63 first; subdirectories use any free block
+			return {
+				"header": (1, 1), "dir_start": (int(hdr[0]), int(hdr[1])), "tracks": tracks, "interleave": 1,
+				"dir_candidates": [(1, s) for s in range(34, 64)] if (hdr_t, hdr_s) == (1, 1) else [],
+				"dir_anywhere": True, "bam": BAMManager(handler),
+			}
+		return None
+
+	@staticmethod
+	def _is_writable(handler, layout, track, sector):
+		if not layout["bam"].check_sector_status(track, sector):
+			return False
+		# G64 images can only store sectors that already have a formatted GCR data block
+		if handler.format_type == "G64":
+			return handler.get_cached_sector_bit_offset(track, sector) is not None
+		return True
+
+	@classmethod
+	def _reserve(cls, handler, layout, count):
+		"""Reserves count free data sectors in the in-memory BAM. Returns None if they do not fit."""
+		bam = layout["bam"]
+		is_dnp = handler.format_type == "DNP"
+		chain = []
+		cur_s = 0
+		while layout["tracks"]:
+			track = layout["tracks"][0]
+			max_s = bam.params["sector_map"][track]
+			for step in range(max_s):
+				sector = (cur_s + (layout["interleave"] if step == 0 else step)) % max_s
+				if is_dnp and track == 1 and sector < 64:
+					continue
+				if cls._is_writable(handler, layout, track, sector):
+					bam.allocate_sector(track, sector)
+					chain.append((track, sector))
+					cur_s = sector
+					break
+			else:
+				layout["tracks"].pop(0) # Track is full: never scan it again
+				cur_s = 0
+				continue
+			if len(chain) == count:
+				return chain
+		return None
+
+	@classmethod
+	def _find_dir_slot(cls, handler, layout):
+		"""Finds a free directory slot. Returns (track, sector, offset, previous sector when a new one is needed)."""
+		cur = layout["dir_start"]
+		last = None
+		visited = set()
+		while cur[0] != 0 and cur not in visited:
+			visited.add(cur)
+			sec = handler.read_virtual_sector(*cur)
+			for off in range(2, 256, 32):
+				if sec[off] == 0x00:
+					return cur[0], cur[1], off, None
+			last = cur
+			cur = (int(sec[0]), int(sec[1]))
+		if last is None:
+			return None
+		for cand in layout["dir_candidates"]:
+			if cand not in visited and cls._is_writable(handler, layout, *cand):
+				layout["bam"].allocate_sector(*cand)
+				return cand[0], cand[1], 2, last
+		if layout.get("dir_anywhere"):
+			chain = cls._reserve(handler, layout, 1)
+			if chain:
+				return chain[0][0], chain[0][1], 2, last
+		return None
+
+	@staticmethod
+	def _chain_sectors(chain, data):
+		"""Yields (track, sector, 256 raw bytes) for a linked sector chain."""
+		for idx, (track, sector) in enumerate(chain):
+			chunk = data[idx * 254 : (idx + 1) * 254]
+			link = chain[idx + 1] if idx + 1 < len(chain) else (0x00, len(chunk) + 1)
+			yield track, sector, bytes(link) + bytes(chunk).ljust(254, b"\x00")
+
+	@classmethod
+	def is_disk_formatted(cls, handler):
+		"""True if the disk header carries the GEOS ID string at $AD."""
+		layout_header = {"D81": (int(getattr(handler, "current_dir_track", 40)), 0), "DNP": (1, 1)}
+		header = handler.read_virtual_sector(*layout_header.get(handler.format_type, (18, 0)))
+		return bytes(header[173:186]) == cls.DISK_SIGNATURE[:13]
+
+	@classmethod
+	def _commit(cls, handler, layout, writes, slot_pos, slot, border=None):
+		"""Writes a new file: its sectors, then the BAM, then the directory entry. Returns an error text, or "" if all went well."""
+		dir_t, dir_s, dir_off, link_from = slot_pos
+		if link_from:
+			writes.append((dir_t, dir_s, b"\x00\xFF" + bytes(254)))
+		previous_defer = getattr(handler, "_defer_disk_flush", False)
+		handler._defer_disk_flush = True
+		try:
+			for track, sector, raw in writes:
+				if not handler.write_virtual_sector(track, sector, raw):
+					return f"ERROR: Sector write failed at T:{track} S:{sector}."
+			layout["bam"].flush_bam_changes_to_media()
+			if border:
+				header = bytearray(handler.read_virtual_sector(*layout["header"]))
+				header[171:173] = bytes(border[0])
+				header[173:189] = cls.DISK_SIGNATURE
+				handler.write_virtual_sector(*layout["header"], bytes(header))
+			if link_from:
+				prev = bytearray(handler.read_virtual_sector(*link_from))
+				prev[0:2] = bytes((dir_t, dir_s))
+				handler.write_virtual_sector(*link_from, bytes(prev))
+		finally:
+			handler._defer_disk_flush = previous_defer
+
+		# The directory entry goes last and undeferred, which saves the whole image exactly once
+		dir_buf = bytearray(handler.read_virtual_sector(dir_t, dir_s))
+		dir_buf[dir_off : dir_off + 30] = slot
+		if not handler.write_virtual_sector(dir_t, dir_s, bytes(dir_buf)):
+			return f"ERROR: Directory write failed at T:{dir_t} S:{dir_s}."
+		return ""
+
+	@classmethod
+	def write_file(cls, handler, filename, cvt, convert_disk=False):
+		"""Writes a .CVT stream as a native GEOS file. Every sector is reserved before anything is written,
+		so a disk that is too full is left untouched."""
+		fmt = handler.format_type
+		if getattr(handler, "read_only", False):
+			return (False, f"ERROR: Target {fmt} image is read-only.")
+		parsed = cls.parse_cvt(cvt)
+		layout = cls._layout(handler)
+		if not parsed or not layout:
+			return (False, "ERROR: Invalid GEOS file or unsupported target disk.")
+		dir_ent, info_blk, is_vlir, payload = parsed
+		add_border = convert_disk and not cls.is_disk_formatted(handler)
+		full = (False, "ERROR: Disk full. GEOS file was not copied.")
+
+		# --- STEP 1: RESERVE EVERYTHING IN MEMORY ---
+		slot_pos = cls._find_dir_slot(handler, layout)
+		if not slot_pos:
+			return (False, "ERROR: Directory is full.")
+
+		border = cls._reserve(handler, layout, 1) if add_border else None
+		if add_border and not border:
+			return full
+
+		writes = []
+		total_blocks = 0
+
+		def add_chain(data):
+			nonlocal total_blocks
+			chain = cls._reserve(handler, layout, max(1, (len(data) + 253) // 254))
+			if not chain:
+				return None
+			total_blocks += len(chain)
+			writes.extend(cls._chain_sectors(chain, data))
+			return chain[0]
+
+		info_ts = add_chain(info_blk)
+		if not info_ts:
+			return full
+		if is_vlir:
+			index = bytearray(254)
+			for rec_no, rec in payload:
+				rec_ts = (0x00, 0xFF) if rec is None else add_chain(rec)
+				if not rec_ts:
+					return full
+				index[rec_no * 2 : rec_no * 2 + 2] = bytes(rec_ts)
+			start_ts = add_chain(index)
+		else:
+			start_ts = add_chain(payload)
+		if not start_ts:
+			return full
+
+		# GEOS names are mixed-case ASCII, so keep the original bytes instead of the uppercased CBM name
+		name = bytes(dir_ent[3:19])
+		if not name.strip(b"\x00\x20\xA0"):
+			name = str(filename).upper()[:16].encode("ascii", "replace").ljust(16, b"\xA0")
+		slot = bytearray(30)
+		slot[0] = dir_ent[0] | 0x80
+		slot[1:3] = bytes(start_ts)
+		slot[3:19] = name
+		slot[19:21] = bytes(info_ts)
+		slot[21:28] = dir_ent[21:28]
+		slot[28], slot[29] = total_blocks & 0xFF, total_blocks >> 8
+
+		# --- STEP 2: WRITE DATA, THEN BAM, THEN DIRECTORY ---
+		if border:
+			writes.append((border[0][0], border[0][1], b"\x00\xFF" + bytes(254)))
+		failure = cls._commit(handler, layout, writes, slot_pos, slot, border)
+		if failure:
+			return (False, failure)
+		kind = "VLIR" if is_vlir else "GSEQ"
+		return (True, f"SUCCESS: Copied GEOS {kind} '{filename}' ({total_blocks} blocks) to {fmt}.")
+
+	@classmethod
+	def free_linked_chains(cls, handler, bam_mgr, slot):
+		"""Frees a scratched GEOS file's info block and VLIR record chains, or a REL file's side sectors
+		(the main chain is freed by the driver)."""
+		is_rel = len(slot or b"") > 21 and (slot[0] & 0x0F) == 0x04
+		label = cls.file_label(handler, slot or b"")
+		if not label and not is_rel:
+			return
+		starts = [(slot[19], slot[20])]
+		if label == "VLIR":
+			index = handler.read_virtual_sector(slot[1], slot[2])
+			starts.extend((index[off], index[off + 1]) for off in range(2, 256, 2))
+		visited = set()
+		for track, sector in starts:
+			while track in bam_mgr.grid and sector in bam_mgr.grid[track] and (track, sector) not in visited:
+				visited.add((track, sector))
+				bam_mgr.free_sector(track, sector)
+				sec = handler.read_virtual_sector(track, sector)
+				track, sector = int(sec[0]), int(sec[1])
+
+
 
 # ----------------------------------------------------------------------------
 # MODULE: src/01_core/04_hostfileblockstream.py
@@ -2185,6 +3658,261 @@ class HostSystemScanner:
 
 
 # ----------------------------------------------------------------------------
+# MODULE: src/01_core/04_petsciiansimap.py
+# ----------------------------------------------------------------------------
+
+class PETSCIIAnsiMap:
+	"""Shows PETSCII with ordinary Unicode characters, for terminals without the C64 Pro Mono font.
+
+	The block graphics were matched pixel by pixel with the C64 character ROM and are exact. Outlines, checkerboards
+	and card symbols are the closest characters that normal terminal fonts have.
+	"""
+	# One entry per code, $A0 to $DF. "~" in front swaps the foreground and background colors: Unicode has a block for
+	# "bottom 6/8 filled", but none for "top 2/8 filled".
+	_A0_BF = (
+		"  ▌ ▄ ▔ ▁ ▎ ▒ ~▊ ░ {A9} ~▊ ├ ▗ └ ┐ ▂ "
+		"┌ ┴ ┬ ┤ ▎ ▍ ~▋ ~▆ ~▅ ▃ {BA} ▖ ▝ ┘ ▘ ▚"
+	)
+	_A0_BF_WIDE = (
+		"   █_ ▄▄ ▔▔ ▁▁ ▌_ ▒▒ _▐ ░░ {A9} _▐ ├─ _▄ └─ ┐_ ▂▂ "
+		"┌─ ┴─ ┬─ ┤_ ▌_ ▊_ _~▎ ~▆~▆ ~▅~▅ ▃▃ {BA} ▄_ _▀ ┘_ ▀_ ▀▄"
+	)
+	_UPPER_C0_DF = "─ ♠ │ ─ ─ ▔ ▂ ▎ │ ╮ ╰ ╯ └ ╲ ╱ ┌ ┐ ● ▂ ♥ ▎ ╭ ╳ ○ ♣ ~▊ ♦ ┼ ░ │ π ▜"
+	_UPPER_C0_DF_WIDE = (
+		"── ♠_ │_ ── ── ▔▔ ▂▂ _▌ ▌_ ╮_ ╰─ ╯_ └─ ▀▄ ▄▀ ┌─ ─┐ ●_ ▂▂ ♥_ ▌_ ╭─ ╳_ ○_ ♣_ _▐ ♦_ ┼─ ▒_ │_ π_ ▝▜"
+	)
+	# Characters missing from old console fonts, with the nearest one that is there
+	_PLAIN = str.maketrans({
+		"▘": "▀", "▝": "▀", "▔": "▀", "▖": "▄", "▗": "▄", "▁": "_", "▂": "▄", "▃": "▄", "▅": "▄", "▆": "▄",
+		"▎": "▌", "▍": "▌", "▋": "▌", "▊": "▌", "▚": "▌", "▛": "█", "▜": "█", "▙": "█", "▟": "█", "▞": "▐",
+		"╭": "┌", "╮": "┐", "╰": "└", "╯": "┘", "╱": "/", "╲": "\\", "╳": "X", "●": "•", "○": "o", "✓": "√",
+	})
+	# Two solid shapes that fill each other's gaps: showing the other one looks better than swapping the colors
+	_OPPOSITE = dict(zip(" █▀▄▌▐▘▟▝▜▖▙▗▛▚▞", "█ ▄▀▐▌▟▘▙▖▜▝▛▗▞▚"))
+	_tables = {}
+
+	@classmethod
+	def _build(cls, lowercase, wide):
+		"""Returns {code: [(character, swapped), ...]} for every code that prints something."""
+		def cells(text):
+			out, swap = [], False
+			for ch in text:
+				if ch == "~":
+					swap = True
+				else:
+					out.append((" " if ch == "_" and wide else ch, swap))
+					swap = False
+			return out
+
+		if wide:
+			special = {"A9": "▒▒" if lowercase else "▛▘", "BA": "✓_" if lowercase else "─┘"}
+			graphics = cls._A0_BF_WIDE
+		else:
+			special = {"A9": "▒" if lowercase else "▛", "BA": "✓" if lowercase else "┘"}
+			graphics = cls._A0_BF
+		upper = cls._UPPER_C0_DF_WIDE if wide else cls._UPPER_C0_DF
+		table = {0xA0: [(" ", False)] * (2 if wide else 1)}
+		for code, text in enumerate(graphics.format(**special).split(), 0xA1):
+			table[code] = cells(text)
+		for code, text in enumerate(upper.split(), 0xC0):
+			table[code] = cells(text)
+
+		pad = [(" ", False)] if wide else []
+		letters = {code: chr(code) for code in range(0x20, 0x5C)}
+		letters.update({0x5C: "£", 0x5D: "]", 0x5E: "↑", 0x5F: "←"})
+		if lowercase:
+			for i in range(26):
+				letters[0x41 + i] = chr(0x61 + i)
+				letters[0xC1 + i] = chr(0x41 + i)
+			table[0xDE] = cells("▒▒" if wide else "▒")
+			table[0xDF] = cells("▒▒" if wide else "▒")
+		for code, ch in letters.items():
+			table[code] = [(ch, False)] + pad
+		# The same characters appear a second time under other codes
+		for code in range(0x60, 0x80):
+			table[code] = table[code + 0x60]
+		for code in range(0xE0, 0xFF):
+			table[code] = table[code - 0x40]
+		table[0xFF] = table[0xDE]
+		return table
+
+	@classmethod
+	def cells(cls, code, lowercase, reverse=False, wide=False):
+		"""The terminal characters for one PETSCII code, as [(character, colors swapped), ...]. Control codes give []."""
+		key = (bool(lowercase), bool(wide))
+		if key not in cls._tables:
+			cls._tables[key] = cls._build(*key)
+		out = []
+		for ch, swap in cls._tables[key].get(code, []):
+			swap ^= bool(reverse)
+			if swap and ch in cls._OPPOSITE:
+				ch, swap = cls._OPPOSITE[ch], False
+			out.append((ch, swap))
+		return out
+
+	_NO_SPACE = frozenset(range(0x00, 0x20)) - {0x1D} | frozenset(range(0x80, 0xA0))
+	_COLORS = frozenset((0x05, 0x1C, 0x1E, 0x1F, 0x81, 0x90)) | frozenset(range(0x95, 0xA0)) - {0x9D}
+
+	@classmethod
+	def guess_columns(cls, payload, ascii_text=False):
+		"""Returns 40 or 80: the screen width a text or picture was most likely made for. Files do not say it anywhere."""
+		if ascii_text:
+			lines = payload[:65536].replace(b"\r", b"\n").split(b"\n")
+			return 80 if max(map(len, lines)) > 40 else 40
+		lines, line, color, reverse = [], [], 5, False
+		for b in payload[:65536]:
+			if b in (0x0D, 0x8D):
+				lines.append(line)
+				line, reverse = [], False
+			elif b in (0x12, 0x92):
+				reverse = b == 0x12
+			elif b in cls._COLORS:
+				color = b
+			elif b not in cls._NO_SPACE:
+				line.append(None if b in (0x20, 0x1D, 0xA0) and not reverse else (b, reverse, color))
+		lines.append(line)
+		longest = max(map(len, lines))
+		if longest <= 40:
+			return 40
+
+		def lined_up(width):
+			"""How often an edge in the picture has one right above it, which is most common at the right width.
+			Plain areas such as a sky are left out, as they match at any width."""
+			rows = [ln[i : i + width] for ln in lines for i in range(0, max(1, len(ln)), width)]
+			same = seen = 0
+			for above, row in zip(rows, rows[1:]):
+				for x in range(1, len(row)):
+					if row[x] != row[x - 1]:
+						seen += 1
+						same += x < len(above) and above[x] != above[x - 1]
+			return same / seen if seen else 0
+
+		at_40, at_80 = lined_up(40), lined_up(80)
+		if longest <= 80:
+			# Lines that end by themselves before column 80 speak for 80, unless there are only a few of them (a full
+			# row of 40 that goes on in the next one) or 40 fits clearly better
+			filled = [len(ln) for ln in lines if ln]
+			few = sum(n > 40 for n in filled) * 3 < len(filled)
+			return 40 if few or at_40 > at_80 * 1.05 else 80
+		return 80 if at_80 > at_40 * 1.05 else 40
+
+	@classmethod
+	def starts_lowercase(cls, payload, rows):
+		"""True if a file is best shown with the lowercase set, False for uppercase and graphics. rows is from lay_out.
+
+		The last set the file switches to counts for the whole screen, as on the C64. Most files never name one: then
+		shifted letters that form words speak for lowercase, and shifted letters used as line pieces for uppercase.
+		"""
+		to_upper, to_lower = payload.rfind(b"\x8e"), payload.rfind(b"\x0e")
+		if to_upper != to_lower:
+			return to_lower > to_upper
+
+		def is_drawing(cell):
+			return cell and (cell[1] or 0x7B <= cell[0] <= 0x7F or 0xA1 <= cell[0] <= 0xC0 or cell[0] >= 0xDB)
+
+		plain_text = not any(is_drawing(cell) for row in rows[:1000] for cell in row)
+		words = pieces = 0
+		for row in rows[:1000]:
+			run = [] # Letters next to each other: (letter, shifted, reversed)
+			for cell in row + [None]:
+				code = cell[0] if cell else 0
+				shifted = 0x61 <= code <= 0x7A or 0xC1 <= code <= 0xDA
+				is_letter = shifted or 0x41 <= code <= 0x5A
+				if run and (not is_letter or run[-1][2] != cell[1]):
+					text = "".join(letter for letter, _, _ in run)
+					caps = [shift for _, shift, _ in run]
+					vowels = sum(text.count(v) for v in "AEIOUY") / len(text)
+					if caps[0] and not any(caps[1:]) and len(text) > 1 and vowels: # "Hello"
+						words += 2 * len(text)
+					elif all(caps) and len(text) > 3 and 0.2 <= vowels <= 0.67 and len(set(text)) * 2 > len(text) and max(map(text.count, text)) <= max(2, len(text) // 3): # "HELLO"
+						words += len(text)
+					elif text in ("I", "A") or (plain_text and len(set(text)) * 2 > len(text)):
+						pass # A word as well as a line piece, or an abbreviation such as "BBS" in a letter
+					else:
+						pieces += sum(caps)
+					run = []
+				if is_letter:
+					run.append((chr(0x40 + (code & 0x1F)), shifted, cell[1]))
+				elif code in (0x7F, 0xA9, 0xDF, 0xE9): # Triangles, which are only a rough pattern in lowercase
+					pieces += 1
+		return words >= pieces
+
+	@classmethod
+	def lay_out(cls, payload, columns):
+		"""Prints a file on an endless screen the way the C64 does, cursor movements included.
+
+		Returns the rows. Every cell is (PETSCII code, reversed, color code), or None where nothing was printed.
+		"""
+		rows = [[None] * columns]
+		row = col = top = 0 # top: the first row of the current screen page, which the cursor cannot leave
+		color, reverse = 0x05, False
+
+		def go_to(new_row):
+			while len(rows) <= new_row:
+				rows.append([None] * columns)
+			return new_row
+
+		for b in payload:
+			if b in (0x0D, 0x8D):
+				row, col, reverse = go_to(row + 1), 0, False
+			elif b in (0x12, 0x92):
+				reverse = b == 0x12
+			elif b in cls._COLORS:
+				color = b
+			elif b == 0x11:
+				row = go_to(row + 1)
+			elif b == 0x91:
+				row = max(top, len(rows) - 25, row - 1)
+			elif b == 0x9D:
+				if col:
+					col -= 1
+				elif row > max(top, len(rows) - 25):
+					row, col = row - 1, columns - 1
+			elif b == 0x13:
+				row, col = max(top, len(rows) - 25), 0
+			elif b == 0x93:
+				# The C64 forgets the old screen here. It stays above the new one, so that it can still be read
+				if any(any(line) for line in rows[top:]):
+					top = go_to(len(rows))
+				row, col = top, 0
+			elif b == 0x14:
+				if col:
+					col -= 1
+					rows[row][col:] = rows[row][col + 1 :] + [None]
+			elif b == 0x94:
+				rows[row][col:] = [None] + rows[row][col:-1]
+			elif b == 0x1D or b not in cls._NO_SPACE:
+				if b != 0x1D:
+					rows[row][col] = (b, reverse, color)
+				col += 1
+				if col == columns:
+					row, col = go_to(row + 1), 0
+		while len(rows) > 1 and not any(rows[-1]):
+			rows.pop()
+		return rows
+
+	@staticmethod
+	def needs_plain():
+		"""True where the usual fonts have only the few old block characters, or the terminal cannot print the others."""
+		if "utf" not in (getattr(sys.stdout, "encoding", None) or "utf-8").lower():
+			return True
+		if os.name != "nt":
+			return os.environ.get("TERM", "") == "linux" # The text console without a desktop
+		try:
+			# The old console has a real window of this class; Windows Terminal and others give a stand-in
+			name = ctypes.create_unicode_buffer(64)
+			get_window = ctypes.windll.kernel32.GetConsoleWindow
+			get_window.restype = ctypes.c_void_p
+			ctypes.windll.user32.GetClassNameW(ctypes.c_void_p(get_window()), name, 64)
+			return name.value == "ConsoleWindowClass"
+		except Exception:
+			return False
+
+	@classmethod
+	def plain(cls, text):
+		return text.translate(cls._PLAIN)
+
+# ----------------------------------------------------------------------------
 # MODULE: src/01_core/04_petsciidecoder.py
 # ----------------------------------------------------------------------------
 
@@ -2284,6 +4012,17 @@ class PygameVisualEngine:
 		return screencodes
 		
 	@staticmethod
+	def format_file_row(item):
+		"""One line of a file panel. The types of PC files and folders are the same as in text mode."""
+		kind = item.get("type_display")
+		if kind == "UP-DIR" or (not kind and item.get("is_directory")):
+			kind = "DIR"
+		elif not kind:
+			kind = "CBM" if item.get("is_virtual_container") else "FILE"
+		mark = ">" if item.get("is_default_partition") else " "
+		return f"{mark}{item['name'][:18]:<18} │ {kind[:4]:<4} │ {str(item.get('size_display', '0'))[:9]:>7}"
+
+	@staticmethod
 	def launch_graphical_mirror(global_tui_state, stdscr):
 		"""Spawns an interactive mirror environment displaying dual panels natively inside Pygame."""
 		global sys
@@ -2318,7 +4057,10 @@ class PygameVisualEngine:
 			global_tui_state["command_buffer"] = f"C64 GRAPHICS FAULT: {str(font_load_err)}"
 			c64_font_obj = pygame.font.SysFont("monospace", 14, bold=True)
 
-		font_obj = pygame.font.SysFont("monospace", 14, bold=True)
+		# The font a Mac gives for "monospace" has no line characters. Courier New has, and is what Windows gives
+		font_obj = pygame.font.SysFont("couriernew,menlo" if sys.platform == "darwin" else "monospace", 14, bold=True)
+		# How far apart the letters are drawn. The size of a single letter can be larger than that
+		letter_w = max(1, round((font_obj.size("0" * 20)[0] - font_obj.size("0" * 10)[0]) / 10))
 		clock = pygame.time.Clock()
 		
 		def pg_show_copy_progress(cur_num, total_num, filename):
@@ -2341,7 +4083,7 @@ class PygameVisualEngine:
 			screen.blit(font_obj.render(title, True, (255, 255, 85)), (px + char_w * 2, py + char_h))
 			for idx_l, l_txt in enumerate(lines):
 				screen.blit(font_obj.render(l_txt[:64], True, (255, 255, 255)), (px + char_w * 2, py + char_h * (3 + idx_l)))
-			screen.blit(font_obj.render(" [Y] Yes	   [N / ESC] No ", True, (255, 255, 85)), (px + char_w * 2, py + char_h * (4 + len(lines))))
+			screen.blit(font_obj.render(" [Y] Yes      [N / ESC] No ", True, (255, 255, 85)), (px + char_w * 2, py + char_h * (4 + len(lines))))
 			pygame.display.flip()
 			while True:
 				for ev in pygame.event.get():
@@ -2357,15 +4099,46 @@ class PygameVisualEngine:
 						if ev.key == pygame.K_y: return True
 						if ev.key in (pygame.K_n, pygame.K_ESCAPE): return False
 
+		def pg_prompt_overwrite(filename):
+			"""Asks what to do with a file that already exists. Returns "REPLACE", "SKIP" or "CANCEL"."""
+			px, py, pw, ph = char_w * 6, char_h * 9, char_w * 68, char_h * 7
+			options = " [R] Replace   [S] Skip   [ESC/C] Cancel "
+			pygame.draw.rect(screen, (136, 0, 0), (px, py, pw, ph))
+			pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
+			screen.blit(font_obj.render(f"DUPLICATE FILE: '{filename[:44]}'", True, (255, 255, 85)), (px + char_w * 2, py + char_h))
+			screen.blit(font_obj.render("File already exists in destination panel.", True, (255, 255, 255)), (px + char_w * 2, py + char_h * 3))
+			screen.blit(font_obj.render(options, True, (255, 255, 85)), (px + char_w * 2, py + char_h * 5))
+			pygame.display.flip()
+			while True:
+				for ev in pygame.event.get():
+					if ev.type == pygame.QUIT:
+						return "CANCEL"
+					if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1 and py + char_h * 5 <= ev.pos[1] < py + char_h * 6:
+						col = (ev.pos[0] - px) // char_w - 2
+						if 0 <= col < len(options):
+							return "REPLACE" if col < options.index("[S]") else "SKIP" if col < options.index("[ESC") else "CANCEL"
+					if ev.type == pygame.KEYDOWN:
+						if ev.key == pygame.K_r:
+							return "REPLACE"
+						if ev.key == pygame.K_s:
+							return "SKIP"
+						if ev.key in (pygame.K_c, pygame.K_ESCAPE):
+							return "CANCEL"
+				clock.tick(30)
+
 		def pg_create_image_wizard(target_side):
 			panel = global_tui_state[target_side]
 			all_specs, free_b, _ = ImageCreatorEngine.get_all_formats_with_fit(panel)
 
 			fmt_idx = next((i for i, s in enumerate(all_specs) if s["can_fit"]), 0)
 			active_field = 0
-			fname_buf, label_buf, id_buf = [], list("NEW DISK"), list("2A")
+			form = FieldForm()
+			name_field = TextField("", 24, allowed=lambda char: char not in '\\/:*?"<>|')
+			label_field = TextField("NEW DISK", 16, str.upper)
+			id_field = TextField("2A", 2, str.upper)
 			dnp_tracks = min(255, max(2, free_b // 65536))
-			dhd_mb_buf, dhd_res_buf = list("20MB"), list("384")
+			size_field = TextField("20MB", 8, str.upper, lambda char: char.isdigit() or char in "KMGB")
+			res_field = TextField("384", 5, allowed=str.isdigit)
 			dhd_dynamic = True
 			err_msg = ""
 			px, py, pw, ph = char_w * 6, char_h * 6, char_w * 68, char_h * 18
@@ -2377,56 +4150,63 @@ class PygameVisualEngine:
 				ext_suffix = "." + ext.lower()
 
 				rows = [
-					(0, f" Format	  : < {spec['label']} > "),
-					(1, f" File Name  : [ {''.join(fname_buf):<16} ]{ext_suffix} "),
+					(0, f" Format     : < {spec['label']} > ", None),
+					(1, f" File Name  : [ {name_field.show(24)}]{ext_suffix} ", name_field),
 				]
-				if ext not in ("D2M", "D4M", "DHD"):
-					rows.append((2, f" Disk Label : [ {''.join(label_buf)} ] "))
-					rows.append((3, f" Disk ID	  : [ {''.join(id_buf)} ] "))
+				if ext not in ("D2M", "D4M", "DHD") and not spec.get("cpm"):
+					rows.append((2, f" Disk Label : [ {label_field.show(16)}] ", label_field))
+					rows.append((3, f" Disk ID    : [ {id_field.show(2)}] ", id_field))
 				if ext == "DNP":
 					max_t = min(255, max(2, free_b // 65536))
 					dnp_tracks = max(2, min(max_t, dnp_tracks))
 					file_cbm_blks = (dnp_tracks * 65536 + 253) // 254
 					inner_free_blks = max(0, (dnp_tracks * 256) - 64)
-					rows.append((4, f" Tracks	  : < {dnp_tracks:>3} > (2-{max_t} | {file_cbm_blks}B file, {inner_free_blks} free) "))
+					rows.append((4, f" Tracks     : < {dnp_tracks:>3} > (2-{max_t} | {file_cbm_blks}B file, {inner_free_blks} free) ", None))
 				elif ext == "DHD":
-					rows.append((4, f" Drive Size : [ {''.join(dhd_mb_buf)} ] (75KB - 8G) "))
-					rows.append((5, f" Sys Start  : [ {''.join(dhd_res_buf)} ] (128-blk step, 384=def) "))
+					rows.append((4, f" Drive Size : [ {size_field.show(8)}] (75KB - 8G) ", size_field))
+					rows.append((5, f" Sys Start  : [ {res_field.show(5)}] (128-blk step, 384=def) ", res_field))
 					mode_lbl = "Dynamic (Expanding)" if dhd_dynamic else "Full Size (Pre-allocated)"
-					rows.append((6, f" Image Mode : < {mode_lbl} > "))
+					rows.append((6, f" Image Mode : < {mode_lbl} > ", None))
 
 				valid_fields = [0] if not can_fit else [r[0] for r in rows]
 				if active_field not in valid_fields:
 					active_field = 0
 
+				form.start(px, px + pw)
 				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
 				pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
 				screen.blit(font_obj.render(f" CREATE DISK IMAGE ({target_side.upper()} PANEL) ", True, (255, 255, 85)), (px + char_w * 2, py + char_h))
 				screen.blit(font_obj.render("-" * 64, True, (170, 255, 238)), (px + char_w * 2, py + char_h * 2))
 
-				for idx, (f_id, txt) in enumerate(rows):
+				for idx, (f_id, txt, field) in enumerate(rows):
 					ry = py + char_h * (4 + idx)
 					if not can_fit and f_id != 0:
 						screen.blit(font_obj.render(txt[:64], True, (130, 130, 155)), (px + char_w * 2, ry))
 					elif active_field == f_id:
 						pygame.draw.rect(screen, (255, 255, 255), (px + char_w * 2, ry, pw - char_w * 4, char_h))
-						screen.blit(font_obj.render(txt[:64], True, (0, 0, 0)), (px + char_w * 2, ry))
+						form.put_pygame(screen, font_obj, f_id, px + char_w * 2, ry, txt[:64], (0, 0, 0), letter_w, char_h, field, True)
 					else:
-						screen.blit(font_obj.render(txt[:64], True, (255, 255, 255)), (px + char_w * 2, ry))
+						form.put_pygame(screen, font_obj, f_id, px + char_w * 2, ry, txt[:64], (255, 255, 255), letter_w, char_h, field)
 
 				if not can_fit:
 					screen.blit(font_obj.render(f" {spec['req_text'][:62]}", True, (255, 119, 119)), (px + char_w * 2, py + char_h * 12))
-				elif ext == "DHD" and int("".join(dhd_res_buf) or "0") < 384:
+				elif spec.get("cpm"):
+					screen.blit(font_obj.render(f" {ImageCreatorEngine.CPM_HINT}", True, (170, 255, 238)), (px + char_w * 2, py + char_h * 12))
+				elif ext == "DHD" and int(res_field.text or "0") < 384:
 					screen.blit(font_obj.render(" Warning: < 384 reserved blocks may fail in VICE.", True, (255, 255, 85)), (px + char_w * 2, py + char_h * 12))
 				if err_msg:
 					screen.blit(font_obj.render(f" {err_msg[:62]}", True, (255, 119, 119)), (px + char_w * 2, py + char_h * 13))
 
 				screen.blit(font_obj.render(" [UP/DN] Field | [L/R] Opt | [ENTER] Create | [ESC] Cancel ", True, (170, 255, 255)), (px + char_w * 3, py + char_h * 15))
+				form.footer(px + char_w * 3, py + char_h * 15, " [UP/DN] Field | [L/R] Opt | [ENTER] Create | [ESC] Cancel ")
 				pygame.display.flip()
 
 				for ev in pygame.event.get():
 					if ev.type == pygame.QUIT:
 						return False
+					ev, clicked = form.read_pygame(ev, letter_w, char_h)
+					if clicked is not None:
+						active_field = clicked
 					if ev.type == pygame.KEYDOWN:
 						err_msg = ""
 						if ev.key == pygame.K_ESCAPE:
@@ -2453,19 +4233,13 @@ class PygameVisualEngine:
 							else:
 								dnp_tracks = 2 if dnp_tracks >= max_t else (dnp_tracks + 1)
 						elif active_field == 5 and ext == "DHD" and ev.key in (pygame.K_LEFT, pygame.K_RIGHT):
-							cur_s = (int("".join(dhd_res_buf) or "384") // 128) * 128
+							cur_s = (int(res_field.text or "384") // 128) * 128
 							cur_s = max(0, cur_s + (-128 if ev.key == pygame.K_LEFT else 128))
-							dhd_res_buf[:] = list(str(cur_s))
+							res_field.text = str(cur_s)
 						elif active_field == 6 and ext == "DHD" and ev.key in (pygame.K_LEFT, pygame.K_RIGHT, pygame.K_SPACE):
 							dhd_dynamic = not dhd_dynamic
-						elif ev.key == pygame.K_BACKSPACE:
-							buf_map = {1: fname_buf, 2: label_buf, 3: id_buf, 5: dhd_res_buf}
-							if ext == "DHD":
-								buf_map[4] = dhd_mb_buf
-							if active_field in buf_map and buf_map[active_field]:
-								buf_map[active_field].pop()
 						elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
-							raw_fn = "".join(fname_buf).strip()
+							raw_fn = name_field.text.strip()
 							if not raw_fn:
 								err_msg = "ERROR: Please enter a file name first."
 								continue
@@ -2476,9 +4250,11 @@ class PygameVisualEngine:
 								err_msg = "ERROR: Please enter a file name first."
 								continue
 
-							lbl = "".join(label_buf).strip() or "NEW DISK"
-							did = ("".join(id_buf).strip() or spec["dos_ver"])[:2]
-							if ext == "D64":
+							lbl = label_field.text.strip() or "NEW DISK"
+							did = (id_field.text.strip() or spec["dos_ver"])[:2]
+							if spec.get("cpm"):
+								img_bytes = CPMFileSystem.build_image(spec["cpm"])
+							elif ext == "D64":
 								img_bytes = ImageCreatorEngine.build_d64_bytes(lbl, did)
 							elif ext == "G64":
 								img_bytes = ImageCreatorEngine.build_g64_bytes(lbl, did)
@@ -2492,11 +4268,11 @@ class PygameVisualEngine:
 								img_bytes = ImageCreatorEngine.build_cmd_container_bytes(ext, lbl)
 							else:
 								avail_limit = free_b if panel.get("is_in_container") else ((16777213 * 512) if dhd_dynamic else free_b)
-								ok_sz, blocks_val, sz_err = ImageCreatorEngine.validate_dhd_size("".join(dhd_mb_buf), avail_limit, (int("".join(dhd_res_buf) or "384") // 128) * 128)
+								ok_sz, blocks_val, sz_err = ImageCreatorEngine.validate_dhd_size(size_field.text, avail_limit, (int(res_field.text or "384") // 128) * 128)
 								if not ok_sz:
 									err_msg = sz_err
 									continue
-								res_v = (int("".join(dhd_res_buf) or "384") // 128) * 128
+								res_v = (int(res_field.text or "384") // 128) * 128
 								img_bytes = None
 
 							raw_fn += ext_dot
@@ -2536,18 +4312,85 @@ class PygameVisualEngine:
 								FileCopyEngine._refresh_panel_view(panel)
 							pygame.event.clear()
 							return True
-						elif ev.unicode and ev.unicode.isprintable():
-							ch = ev.unicode
-							if active_field == 1 and len(fname_buf) < 24 and ch not in '\\/:*?"<>|':
-								fname_buf.append(ch)
-							elif active_field == 2 and len(label_buf) < 16:
-								label_buf.append(ch.upper())
-							elif active_field == 3 and len(id_buf) < 2:
-								id_buf.append(ch.upper())
-							elif active_field == 4 and ext == "DHD" and (ch.isdigit() or ch.upper() in ("K", "M", "G", "B")) and len(dhd_mb_buf) < 8:
-								dhd_mb_buf.append(ch.upper())
-							elif active_field == 5 and ext == "DHD" and ch.isdigit() and len(dhd_res_buf) < 5:
-								dhd_res_buf.append(ch)
+						else:
+							field = next((row[2] for row in rows if row[0] == active_field), None)
+							if field:
+								field.pygame_key(ev)
+
+		def pg_choose_disk_id(choices):
+			"""Asks which of a 4-pack's two disk IDs the .D64 gets. Returns the ID bytes, or None if cancelled."""
+			sel = 0
+			px, py, pw, ph = char_w * 6, char_h * 6, char_w * 68, char_h * 14
+			while True:
+				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
+				pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
+				screen.blit(font_obj.render(f" {DISK_ID_CHOICE_TITLE}", True, (255, 255, 85)), (px + char_w * 2, py + char_h))
+				screen.blit(font_obj.render("-" * 64, True, (170, 255, 238)), (px + char_w * 2, py + char_h * 2))
+				for row, txt in enumerate(DISK_ID_CHOICE_TEXT):
+					screen.blit(font_obj.render(f" {txt}", True, (255, 255, 255)), (px + char_w * 2, py + char_h * (3 + row)))
+				for row, (_, txt) in enumerate(choices):
+					ry = py + char_h * (8 + row)
+					if row == sel:
+						pygame.draw.rect(screen, (255, 255, 255), (px + char_w * 2, ry, pw - char_w * 4, char_h))
+					screen.blit(font_obj.render(f" {txt}"[:64], True, (0, 0, 0) if row == sel else (255, 255, 255)), (px + char_w * 2, ry))
+				screen.blit(font_obj.render(" [UP/DN] Select | [ENTER] Copy with this ID | [ESC] Cancel ", True, (170, 255, 255)), (px + char_w * 2, py + char_h * 12))
+				pygame.display.flip()
+				for ev in pygame.event.get():
+					if ev.type == pygame.QUIT:
+						return None
+					if ev.type == pygame.KEYDOWN:
+						if ev.key == pygame.K_ESCAPE:
+							return None
+						if ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+							return choices[sel][0]
+						if ev.key == pygame.K_UP:
+							sel = max(0, sel - 1)
+						elif ev.key == pygame.K_DOWN:
+							sel = min(len(choices) - 1, sel + 1)
+				clock.tick(30)
+
+		def pg_choose_default_partition(handler, title, start_id=None, exclude_id=None):
+			"""Lets the user pick the partition the drive starts in. Returns its id, or None if cancelled."""
+			choices = CMDPartitionManager.get_default_choices(handler, exclude_id)
+			if not choices:
+				return None
+			ids = [c[0] for c in choices]
+			current = getattr(handler, "default_partition_id", None)
+			sel = ids.index(start_id) if start_id in ids else ids.index(current) if current in ids else 0
+			vis, top = 10, 0
+			px, py, pw, ph = char_w * 6, char_h * 6, char_w * 68, char_h * 18
+			while True:
+				top = max(0, min(top, sel), sel - vis + 1)
+				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
+				pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
+				screen.blit(font_obj.render(f" {title}"[:64], True, (255, 255, 85)), (px + char_w * 2, py + char_h))
+				screen.blit(font_obj.render("-" * 64, True, (170, 255, 238)), (px + char_w * 2, py + char_h * 2))
+				for row, (_, txt) in enumerate(choices[top : top + vis]):
+					ry = py + char_h * (4 + row)
+					is_cur = (top + row == sel)
+					if is_cur:
+						pygame.draw.rect(screen, (255, 255, 255), (px + char_w * 2, ry, pw - char_w * 4, char_h))
+					screen.blit(font_obj.render(f" {txt}"[:64], True, (0, 0, 0) if is_cur else (255, 255, 255)), (px + char_w * 2, ry))
+				screen.blit(font_obj.render(f" {sel + 1} of {len(choices)}" + ("   (> = current default)" if current in ids else ""), True, (170, 255, 238)), (px + char_w * 2, py + char_h * 14))
+				screen.blit(font_obj.render(" [UP/DN] Select | [ENTER] Set as Default | [ESC] Cancel ", True, (170, 255, 255)), (px + char_w * 2, py + char_h * 16))
+				pygame.display.flip()
+				for ev in pygame.event.get():
+					if ev.type == pygame.QUIT:
+						return None
+					if ev.type == pygame.KEYDOWN:
+						if ev.key == pygame.K_ESCAPE:
+							return None
+						if ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+							return ids[sel]
+						if ev.key == pygame.K_UP:
+							sel = max(0, sel - 1)
+						elif ev.key == pygame.K_DOWN:
+							sel = min(len(ids) - 1, sel + 1)
+						elif ev.key == pygame.K_PAGEUP:
+							sel = max(0, sel - vis)
+						elif ev.key == pygame.K_PAGEDOWN:
+							sel = min(len(ids) - 1, sel + vis)
+				clock.tick(30)
 
 		def pg_cmd_partition_wizard(target_side):
 			panel = global_tui_state[target_side]
@@ -2563,8 +4406,9 @@ class PygameVisualEngine:
 
 			max_nat_cbm = min(65280, (max_gap // 256) * 256)
 			t_idx, active_field = 0, 0
-			name_buf = []
-			size_buf = list(str(max(512, max_nat_cbm)))
+			form = FieldForm()
+			name_field = TextField("", 16, str.upper)
+			size_field = TextField(str(max(512, max_nat_cbm)), 8, allowed=str.isdigit)
 			err_msg = ""
 			px, py, pw, ph = char_w * 7, char_h * 7, char_w * 66, char_h * 16
 
@@ -2575,6 +4419,7 @@ class PygameVisualEngine:
 				max_field = 1 if fixed_b is not None else 2
 				active_field = min(active_field, max_field)
 
+				form.start(px, px + pw)
 				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
 				pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
 				screen.blit(font_obj.render(f" CREATE CMD PARTITION ({getattr(handler, 'format_type', '')}) ", True, (255, 255, 85)), (px + char_w * 2, py + char_h))
@@ -2584,33 +4429,37 @@ class PygameVisualEngine:
 				if fixed_b is not None:
 					size_disp = f"{fixed_b} CBM blocks (Fixed)"
 				elif is_nat:
-					size_disp = f"< {''.join(size_buf)} > CBM blks (512-{max_nat_cbm}, 256/trk)"
+					size_disp = f"< {size_field.text} > CBM blks (512-{max_nat_cbm}, 256/trk)"
 				else:
-					size_disp = f"[ {''.join(size_buf)} ] CBM blocks (2-{max_gap})"
+					size_disp = f"[ {size_field.show(8)}] CBM blocks (2-{max_gap})"
 
 				rows = [
-					(0, f" Type : < {spec['label']} > "),
-					(1, f" Name : [ {''.join(name_buf):<16} ] "),
-					(2, f" Size : {size_disp} "),
+					(0, f" Type : < {spec['label']} > ", None),
+					(1, f" Name : [ {name_field.show(16)}] ", name_field),
+					(2, f" Size : {size_disp} ", size_field if fixed_b is None and not is_nat else None),
 				]
 
-				for idx, (f_id, txt) in enumerate(rows):
+				for idx, (f_id, txt, field) in enumerate(rows):
 					ry = py + char_h * (5 + idx)
 					if active_field == f_id:
 						pygame.draw.rect(screen, (255, 255, 255), (px + char_w * 2, ry, pw - char_w * 4, char_h))
-						screen.blit(font_obj.render(txt[:62], True, (0, 0, 0)), (px + char_w * 2, ry))
+						form.put_pygame(screen, font_obj, f_id, px + char_w * 2, ry, txt[:62], (0, 0, 0), letter_w, char_h, field, True)
 					else:
-						screen.blit(font_obj.render(txt[:62], True, (255, 255, 255)), (px + char_w * 2, ry))
+						form.put_pygame(screen, font_obj, f_id if f_id <= max_field else None, px + char_w * 2, ry, txt[:62], (255, 255, 255), letter_w, char_h, field)
 
 				if err_msg:
 					screen.blit(font_obj.render(f" {err_msg[:60]}", True, (255, 119, 119)), (px + char_w * 2, py + char_h * 10))
 
 				screen.blit(font_obj.render(" [UP/DN] Field | [L/R] Adjust | [ENTER] Create | [ESC] Cancel ", True, (170, 255, 255)), (px + char_w * 2, py + char_h * 13))
+				form.footer(px + char_w * 2, py + char_h * 13, " [UP/DN] Field | [L/R] Adjust | [ENTER] Create | [ESC] Cancel ")
 				pygame.display.flip()
 
 				for ev in pygame.event.get():
 					if ev.type == pygame.QUIT:
 						return False
+					ev, clicked = form.read_pygame(ev, letter_w, char_h)
+					if clicked is not None:
+						active_field = clicked
 					if ev.type == pygame.KEYDOWN:
 						err_msg = ""
 						if ev.key == pygame.K_ESCAPE:
@@ -2624,31 +4473,26 @@ class PygameVisualEngine:
 							t_idx = (t_idx + (-1 if ev.key == pygame.K_LEFT else 1)) % len(allowed)
 							new_short = allowed[t_idx]["short"]
 							if new_short == "NAT":
-								size_buf = list(str(max(512, max_nat_cbm)))
+								size_field.text = str(max(512, max_nat_cbm))
 							elif allowed[t_idx]["fixed_cbm"] is None:
-								size_buf = list(str(min(256, max_gap)))
+								size_field.text = str(min(256, max_gap))
 						elif active_field == 2 and is_nat and ev.key in (pygame.K_LEFT, pygame.K_RIGHT, pygame.K_SPACE):
 							if max_nat_cbm >= 512:
-								cur_cbm = max(512, min(max_nat_cbm, (int("".join(size_buf) or str(max_nat_cbm)) // 256) * 256))
+								cur_cbm = max(512, min(max_nat_cbm, (int(size_field.text or str(max_nat_cbm)) // 256) * 256))
 								if ev.key == pygame.K_LEFT:
 									cur_cbm = max_nat_cbm if cur_cbm <= 512 else (cur_cbm - 256)
 								else:
 									cur_cbm = 512 if cur_cbm >= max_nat_cbm else (cur_cbm + 256)
-								size_buf = list(str(cur_cbm))
-						elif ev.key == pygame.K_BACKSPACE:
-							if active_field == 1 and name_buf:
-								name_buf.pop()
-							elif active_field == 2 and fixed_b is None and not is_nat and size_buf:
-								size_buf.pop()
+								size_field.text = str(cur_cbm)
 						elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
-							p_name = "".join(name_buf).strip()
+							p_name = name_field.text.strip()
 							if not p_name:
 								err_msg = "ERROR: Please enter a partition name first."
 								continue
 							if is_nat and max_nat_cbm < 512:
 								err_msg = "ERROR: Needs >= 512 CBM blocks (2 tracks) for Native."
 								continue
-							req_blks = fixed_b if fixed_b is not None else int("".join(size_buf) or "0")
+							req_blks = fixed_b if fixed_b is not None else int(size_field.text or "0")
 							if req_blks > max_gap:
 								err_msg = f"ERROR: Needs {req_blks} CBM blks (max gap is {max_gap})."
 								continue
@@ -2659,12 +4503,8 @@ class PygameVisualEngine:
 							FileCopyEngine._refresh_panel_view(panel)
 							global_tui_state["command_buffer"] = msg
 							return True
-						elif ev.unicode and ev.unicode.isprintable():
-							ch = ev.unicode
-							if active_field == 1 and len(name_buf) < 16:
-								name_buf.append(ch.upper())
-							elif active_field == 2 and fixed_b is None and not is_nat and ch.isdigit() and len(size_buf) < 8:
-								size_buf.append(ch)
+						elif rows[active_field][2]:
+							rows[active_field][2].pygame_key(ev)
 
 		def pg_make_subdir_wizard(target_side):
 			panel = global_tui_state[target_side]
@@ -2678,40 +4518,40 @@ class PygameVisualEngine:
 
 			max_len = 16 if mode == "DNP" else 48
 			title_lbl = " CREATE NATIVE SUBDIRECTORY (DNP) " if mode == "DNP" else " CREATE HOST OS FOLDER "
-			name_buf = []
+			form = FieldForm()
+			name_field = TextField("", max_len, str.upper if mode == "DNP" else None, lambda char: char not in '\\/:*?"<>|')
 			err_msg = ""
 			px, py, pw, ph = char_w * 9, char_h * 9, char_w * 62, char_h * 11
 
 			while True:
+				form.start(px, px + pw)
 				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
 				pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
 				screen.blit(font_obj.render(title_lbl, True, (255, 255, 85)), (px + char_w * 2, py + char_h))
 				screen.blit(font_obj.render("-" * 58, True, (170, 255, 238)), (px + char_w * 2, py + char_h * 2))
 
-				disp_nm = "".join(name_buf)[-36:]
 				ry = py + char_h * 4
 				pygame.draw.rect(screen, (255, 255, 255), (px + char_w * 2, ry, pw - char_w * 4, char_h))
-				screen.blit(font_obj.render(f" Folder Name : [ {disp_nm:<36} ] ", True, (0, 0, 0)), (px + char_w * 2, ry))
+				form.put_pygame(screen, font_obj, 0, px + char_w * 2, ry, f" Folder Name : [ {name_field.show(36)}] ", (0, 0, 0), letter_w, char_h, name_field, True)
 
 				if err_msg:
 					screen.blit(font_obj.render(f" {err_msg[:56]}", True, (255, 119, 119)), (px + char_w * 2, py + char_h * 6))
 
 				screen.blit(font_obj.render(" [ENTER] Create | [ESC] Cancel ", True, (170, 255, 255)), (px + char_w * 15, py + char_h * 8))
+				form.footer(px + char_w * 15, py + char_h * 8, " [ENTER] Create | [ESC] Cancel ")
 				pygame.display.flip()
 
 				for ev in pygame.event.get():
 					if ev.type == pygame.QUIT:
 						return False
+					ev, clicked = form.read_pygame(ev, letter_w, char_h)
 					if ev.type == pygame.KEYDOWN:
 						err_msg = ""
 						if ev.key == pygame.K_ESCAPE:
 							global_tui_state["command_buffer"] = "Make Subdir cancelled."
 							return False
-						elif ev.key == pygame.K_BACKSPACE:
-							if name_buf:
-								name_buf.pop()
 						elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
-							raw_nm = "".join(name_buf).strip()
+							raw_nm = name_field.text.strip()
 							if mode == "DNP":
 								ok, msg = SubdirCreatorEngine.create_dnp_subdir(panel.get("vfs_handler"), raw_nm)
 							else:
@@ -2719,15 +4559,330 @@ class PygameVisualEngine:
 							if not ok:
 								err_msg = msg
 								continue
-							FileCopyEngine._refresh_panel_view(panel)
+							FileCopyEngine.refresh_after_host_change(global_tui_state, target_side)
 							if panel.get("vfs_handler"):
 								panel["free_sectors_count"] = getattr(panel["vfs_handler"], "free_sectors_count", panel.get("free_sectors_count", 0))
 							global_tui_state["command_buffer"] = msg
 							return True
-						elif ev.unicode and ev.unicode.isprintable():
-							ch = ev.unicode
-							if len(name_buf) < max_len and ch not in '\\/:*?"<>|':
-								name_buf.append(ch.upper() if mode == "DNP" else ch)
+						else:
+							name_field.pygame_key(ev)
+
+		def pg_show_archive_progress(cur_num, total_num, text):
+			px, py, pw, ph = char_w * 13, char_h * 10, char_w * 54, char_h * 5
+			pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
+			pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
+			screen.blit(font_obj.render(f"MAKING ARCHIVE ({cur_num} OF {total_num})", True, (255, 255, 85)), (px + char_w * 2, py + char_h))
+			screen.blit(font_obj.render(f"{str(text)[:32]} - please wait...", True, (255, 255, 255)), (px + char_w * 2, py + char_h * 3))
+			pygame.display.flip()
+			pygame.event.pump()
+
+		def pg_create_archive_wizard(target_side):
+			"""The Make Archive pop-up: pick a type, type a name, and the archive is made in this panel from the other one."""
+			import textwrap
+			panel = global_tui_state[target_side]
+			info = ArchiveCreateEngine.get_dialog(global_tui_state, target_side)
+			rows, sel = info["rows"], info["first_row"]
+			name_field, message = TextField(info["name"], 255, allowed=ArchiveCreateEngine.is_name_char), ""
+			form = FieldForm()
+			footer = "    [UP/DN] Type | [ENTER] Make archive | [ESC] Cancel"
+			px, py, pw, ph = char_w * 6, char_h * 2, char_w * 68, char_h * 21
+			white, yellow, cyan, gray, black = (255, 255, 255), (255, 255, 85), (170, 255, 238), (136, 136, 170), (0, 0, 0)
+
+			def put(text, row, color):
+				screen.blit(font_obj.render(text, True, color), (px + char_w * 3, py + char_h * row))
+
+			while True:
+				form.start(px, px + pw)
+				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
+				pygame.draw.rect(screen, white, (px, py, pw, ph), 2)
+				put(f"MAKE ARCHIVE IN {target_side.upper()} PANEL", 1, yellow)
+				put(info["source_text"][:62], 2, white)
+				put(info["free_text"][:62], 3, white)
+				put("-" * 62, 4, cyan)
+				for idx, row in enumerate(rows):
+					color = white if row["enabled"] else gray
+					if idx == sel:
+						pygame.draw.rect(screen, white, (px + char_w * 3, py + char_h * (5 + idx), char_w * 62, char_h))
+						color = black if row["enabled"] else gray
+					form.put_pygame(screen, font_obj, idx, px + char_w * 3, py + char_h * (5 + idx), f" {' ' if row['enabled'] else 'x'} {row['label']}", color, letter_w, char_h)
+				put("-" * 62, 13, cyan)
+				for idx, line in enumerate(textwrap.wrap(message or rows[sel]["note"], 60)[:3]):
+					put(line, 14 + idx, (255, 119, 119) if message else white)
+				pygame.draw.rect(screen, white, (px + char_w * 3, py + char_h * 17, char_w * 62, char_h))
+				form.put_pygame(screen, font_obj, -1, px + char_w * 3, py + char_h * 17, f" Name : [ {name_field.show(47)}] ", black, letter_w, char_h, name_field, True)
+				put(footer, 19, cyan)
+				form.footer(px + char_w * 3, py + char_h * 19, footer)
+				pygame.display.flip()
+
+				for ev in pygame.event.get():
+					if ev.type == pygame.QUIT:
+						return False
+					ev, clicked = form.read_pygame(ev, letter_w, char_h)
+					if clicked is not None and clicked >= 0:
+						sel, message = clicked, ""
+					if ev.type != pygame.KEYDOWN:
+						continue
+					message = ""
+					if ev.key == pygame.K_ESCAPE:
+						global_tui_state["command_buffer"] = "Create Archive cancelled."
+						return False
+					if ev.key == pygame.K_UP:
+						sel = (sel - 1) % len(rows)
+					elif ev.key == pygame.K_DOWN:
+						sel = (sel + 1) % len(rows)
+					elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+						if not rows[sel]["enabled"]:
+							message = rows[sel]["note"]
+							continue
+						done, result = ArchiveCreateEngine.create(
+							global_tui_state, target_side, rows[sel]["key"], name_field.text,
+							pg_prompt_overwrite, pg_confirm_delete, pg_show_archive_progress,
+						)
+						if done or not result.startswith("ERROR"):
+							global_tui_state["command_buffer"] = result
+							return done
+						message = result
+					else:
+						name_field.limit = ArchiveCreateEngine.max_name_length(rows[sel]["key"], panel)
+						name_field.pygame_key(ev)
+				clock.tick(30)
+
+		def pg_program_file_wizard(v_ctx, export):
+			"""Asks for the name of an exported listing or a converted program, and writes the file. Returns (done, message)."""
+			import textwrap
+			info = ProgramViewEngine.get_dialog(global_tui_state, v_ctx, export)
+			targets, at, message = info["targets"], 0, ""
+			name_field, form = TextField(info["name"], 255, allowed=ArchiveCreateEngine.is_name_char), FieldForm()
+			if not targets:
+				return False, "There is no folder or disk image that can be written to in either panel."
+			px, py, pw, ph = char_w * 6, char_h * 6, char_w * 68, char_h * 17
+			white, yellow, cyan, black = (255, 255, 255), (255, 255, 85), (170, 255, 238), (0, 0, 0)
+
+			def put(text, row, color):
+				screen.blit(font_obj.render(text, True, color), (px + char_w * 3, py + char_h * row))
+
+			while True:
+				name_field.set_limit(ProgramViewEngine.name_limit(targets[at], export))
+				form.start(px, px + pw)
+				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
+				pygame.draw.rect(screen, white, (px, py, pw, ph), 2)
+				put(info["title"], 1, yellow)
+				put("-" * 62, 2, cyan)
+				for idx, line in enumerate([row for note in info["notes"] for row in textwrap.wrap(note, 60)][:3]):
+					put(line, 3 + idx, white)
+				form.put_pygame(screen, font_obj, 7, px + char_w * 3, py + char_h * 7, f"Goes to  {ProgramViewEngine.target_text(targets[at])}"[:62], white, letter_w, char_h)
+				pygame.draw.rect(screen, white, (px + char_w * 3, py + char_h * 9, char_w * 62, char_h))
+				form.put_pygame(screen, font_obj, 9, px + char_w * 3, py + char_h * 9, f" Name : [ {name_field.show(47)}] ", black, letter_w, char_h, name_field, True)
+				saved_as = ProgramViewEngine.final_name(name_field.text, targets[at], export) if name_field.text.strip() else ""
+				for idx, line in enumerate(textwrap.wrap(message or f"Will be saved as: {saved_as}", 60)[:3]):
+					put(line, 11 + idx, (255, 119, 119) if message else white)
+				footer = "[ENTER] Save |" + (" [TAB] Other place |" if len(targets) > 1 else "") + " [ESC] Cancel"
+				put(footer.center(62), 15, cyan)
+				form.footer(px + char_w * 3, py + char_h * 15, footer.center(62))
+				pygame.display.flip()
+
+				for ev in pygame.event.get():
+					if ev.type == pygame.QUIT:
+						return False, ""
+					ev, clicked = form.read_pygame(ev, letter_w, char_h)
+					if clicked == 7:
+						ev = pygame.event.Event(pygame.KEYDOWN, key=pygame.K_TAB, unicode="", mod=0)
+					if ev.type != pygame.KEYDOWN:
+						continue
+					message = ""
+					if ev.key == pygame.K_ESCAPE:
+						return False, "Export cancelled." if export else "Convert cancelled."
+					if ev.key == pygame.K_TAB:
+						at = (at + 1) % len(targets)
+						name_field.set_limit(ProgramViewEngine.name_limit(targets[at], export))
+					elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+						done, message = ProgramViewEngine.save(global_tui_state, v_ctx, export, name_field.text, targets[at], pg_prompt_overwrite)
+						if done:
+							return True, message
+					else:
+						name_field.pygame_key(ev)
+				clock.tick(30)
+
+		def pg_browse_vice(path):
+			"""Lets the user go to the folder with x64sc. Returns that folder, or "" if cancelled."""
+			browser, message = ViceBrowser(ViceEngine.browse_start(path)), ""
+			px, py, pw, ph = char_w * 6, char_h * 4, char_w * 68, char_h * 22
+			height, chars = 14, 62 * char_w // letter_w
+			white, yellow, cyan, black = (255, 255, 255), (255, 255, 85), (170, 255, 238), (0, 0, 0)
+			footer = "[UP/DN] Move | [ENTER] Open or pick | [ESC] Cancel"
+
+			def put(text, row, color):
+				screen.blit(font_obj.render(text[:chars], True, color), (px + char_w * 3, py + char_h * row))
+
+			while True:
+				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
+				pygame.draw.rect(screen, white, (px, py, pw, ph), 2)
+				put("GO TO THE FOLDER WITH X64SC", 1, yellow)
+				put(browser.title(chars), 2, white)
+				put("-" * chars, 3, cyan)
+				top, shown = browser.visible(height)
+				for idx, (label, kind, _) in enumerate(shown):
+					if top + idx == browser.at:
+						pygame.draw.rect(screen, white, (px + char_w * 3, py + char_h * (4 + idx), char_w * 62, char_h))
+					put(f" {label}", 4 + idx, black if top + idx == browser.at else yellow if kind == "USE" else white)
+				put(message, 18, (255, 119, 119))
+				put(footer, 20, cyan)
+				pygame.display.flip()
+
+				for ev in pygame.event.get():
+					if ev.type == pygame.QUIT:
+						return ""
+					if ev.type == pygame.MOUSEWHEEL:
+						browser.move(-3 * ev.y)
+						break
+					key = ev.key if ev.type == pygame.KEYDOWN else None
+					if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1 and px <= ev.pos[0] < px + pw:
+						row_ev = (ev.pos[1] - py) // char_h
+						if row_ev == 20:
+							label = EditorMouse.label_key(footer, (ev.pos[0] - px - 3 * char_w) // letter_w)
+							key = {"ESC": pygame.K_ESCAPE, "ENTER": pygame.K_RETURN}.get(label)
+						elif 0 <= row_ev - 4 < len(shown):
+							browser.at, key = top + row_ev - 4, pygame.K_RETURN
+					if key is None:
+						continue
+					message = ""
+					if key == pygame.K_ESCAPE:
+						return ""
+					if key in (pygame.K_UP, pygame.K_DOWN):
+						browser.move(-1 if key == pygame.K_UP else 1)
+					elif key in (pygame.K_PAGEUP, pygame.K_PAGEDOWN):
+						browser.move(-height if key == pygame.K_PAGEUP else height)
+					elif key in (pygame.K_HOME, pygame.K_END):
+						browser.move(-len(browser.entries) if key == pygame.K_HOME else len(browser.entries))
+					elif key == pygame.K_BACKSPACE:
+						message = browser.up()
+					elif key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+						picked, message = browser.choose()
+						if picked and not message:
+							return picked
+					break # Draw the list again before the next event, as a click goes by what is on the screen
+				clock.tick(30)
+
+		def pg_recovery_dialog(side):
+			"""Repairs the highlighted .d2m, .d4m or .dhd image."""
+			dialog, form = RecoveryDialog(global_tui_state, side), FieldForm()
+			px, py, pw, ph = char_w * 6, char_h * 4, char_w * 68, char_h * 22
+			chars = 62 * char_w // letter_w
+			white, yellow, cyan, red, black = (255, 255, 255), (255, 255, 85), (170, 255, 238), (255, 119, 119), (0, 0, 0)
+			looks = {"text": white, "item": white, "head": yellow, "good": (170, 255, 102), "bad": red}
+			names = {
+				pygame.K_ESCAPE: "ESC", pygame.K_RETURN: "ENTER", pygame.K_KP_ENTER: "ENTER", pygame.K_UP: "UP", pygame.K_DOWN: "DOWN",
+				pygame.K_PAGEUP: "PGUP", pygame.K_PAGEDOWN: "PGDN", pygame.K_HOME: "HOME", pygame.K_END: "END",
+			}
+
+			def put(text, row, color):
+				screen.blit(font_obj.render(text[:chars], True, color), (px + char_w * 3, py + char_h * row))
+
+			while not dialog.closed:
+				dialog.tick()
+				form.start(px, px + pw)
+				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
+				pygame.draw.rect(screen, white, (px, py, pw, ph), 2)
+				put(dialog.title or "RECOVER CMD IMAGE", 1, yellow)
+				put(dialog.subtitle(), 2, white)
+				put("-" * chars, 3, cyan)
+				busy = dialog.busy()
+				if busy:
+					for idx, text in enumerate(busy):
+						put(text, 6 + idx, yellow)
+					footer = "[ESC] Cancel" if dialog.plan is None else ""
+				else:
+					for idx, (text, kind, chosen) in enumerate(dialog.visible()):
+						if chosen:
+							pygame.draw.rect(screen, white, (px + char_w * 3, py + char_h * (4 + idx), char_w * 62, char_h))
+						put(f" {text}", 4 + idx, black if chosen else looks[kind])
+					if dialog.field:
+						pygame.draw.rect(screen, white, (px + char_w * 3, py + char_h * 12, char_w * 62, char_h))
+						form.put_pygame(screen, font_obj, -1, px + char_w * 3, py + char_h * 12, f" Name : [ {dialog.field.show(47)}] ", black, letter_w, char_h, dialog.field, True)
+					put(dialog.message, 18, red)
+					footer = dialog.footer
+				put(footer, 20, cyan)
+				form.footer(px + char_w * 3, py + char_h * 20, footer)
+				pygame.display.flip()
+
+				for ev in pygame.event.get():
+					if ev.type == pygame.QUIT and (not busy or dialog.plan is None): # A file that is being written gets finished first
+						dialog._close()
+						break
+					if ev.type == pygame.MOUSEWHEEL:
+						dialog.move(-3 * ev.y)
+						break
+					if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
+						_, label = form.click(*ev.pos, letter_w, char_h)
+						if label:
+							dialog.press(label)
+						elif not dialog.field and px <= ev.pos[0] < px + pw:
+							dialog.click((ev.pos[1] - py) // char_h - 4)
+						break # Draw the list again before the next event, as a click goes by what is on the screen
+					if ev.type != pygame.KEYDOWN:
+						continue
+					if dialog.field and not busy and names.get(ev.key) not in ("ESC", "ENTER"):
+						dialog.message = ""
+						dialog.field.pygame_key(ev)
+						continue
+					key = names.get(ev.key) or (ev.unicode or "").upper()
+					if key:
+						dialog.press(key)
+						break
+				clock.tick(30)
+
+		def pg_vice_disk_dialog(disk):
+			"""Asks how to start VICE with a disk image, and does it. Returns a message."""
+			import textwrap
+			rows, sel = ViceEngine.START_CHOICES, 0
+			px, py, pw, ph = char_w * 6, char_h * 7, char_w * 68, char_h * 15
+			white, yellow, cyan, black = (255, 255, 255), (255, 255, 85), (170, 255, 238), (0, 0, 0)
+			footer = "[UP/DN] Choose | [ENTER] Start VICE | [ESC] Cancel"
+
+			def put(text, row, color):
+				screen.blit(font_obj.render(text, True, color), (px + char_w * 3, py + char_h * row))
+
+			while True:
+				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
+				pygame.draw.rect(screen, white, (px, py, pw, ph), 2)
+				put(f"OPEN IN VICE: {disk['name'][:46]}", 1, yellow)
+				put("-" * 62, 2, cyan)
+				for idx, row in enumerate(rows):
+					if idx == sel:
+						pygame.draw.rect(screen, white, (px + char_w * 3, py + char_h * (4 + idx), char_w * 62, char_h))
+					put(f" {idx + 1}. {row[0]}", 4 + idx, black if idx == sel else white)
+				for idx, line in enumerate(textwrap.wrap(ViceEngine.disk_notes(global_tui_state, disk), 60)[:3]):
+					put(line, 9 + idx, white)
+				put(footer, 13, cyan)
+				pygame.display.flip()
+
+				for ev in pygame.event.get():
+					if ev.type == pygame.QUIT:
+						return "VICE was not started."
+					key = ev.key if ev.type == pygame.KEYDOWN else None
+					if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1 and px <= ev.pos[0] < px + pw:
+						row_ev = (ev.pos[1] - py) // char_h
+						if row_ev == 13:
+							label = EditorMouse.label_key(footer, (ev.pos[0] - px - 3 * char_w) // letter_w)
+							key = {"ESC": pygame.K_ESCAPE, "ENTER": pygame.K_RETURN}.get(label)
+						elif 0 <= row_ev - 4 < len(rows):
+							key = pygame.K_1 + row_ev - 4
+					if key is None:
+						continue
+					if key == pygame.K_ESCAPE:
+						return "VICE was not started."
+					if key in (pygame.K_UP, pygame.K_DOWN):
+						sel = (sel + (1 if key == pygame.K_DOWN else -1)) % len(rows)
+					elif pygame.K_1 <= key < pygame.K_1 + len(rows):
+						return ViceEngine.open_disk(global_tui_state, disk, *rows[key - pygame.K_1][1:])
+					elif key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+						return ViceEngine.open_disk(global_tui_state, disk, *rows[sel][1:])
+				clock.tick(30)
+
+		def pg_run_in_vice(side):
+			"""Runs the highlighted program, or asks how to start the highlighted disk image."""
+			disk = ViceEngine.highlighted_disk(global_tui_state[side])
+			global_tui_state["command_buffer"] = pg_vice_disk_dialog(disk) if disk else ViceEngine.run_file(global_tui_state, side)
 
 		def pg_file_info_modal(target_side):
 			panel = global_tui_state[target_side]
@@ -2761,12 +4916,12 @@ class PygameVisualEngine:
 				screen.blit(font_obj.render("-" * 64, True, (170, 255, 238)), (px + char_w * 2, py + char_h * 2))
 
 				meta_lines = [
-					f" File Name	 : {info['name'][:44]}",
-					f" Size (Bytes)	 : {info['byte_size']:,} bytes",
+					f" File Name     : {info['name'][:44]}",
+					f" Size (Bytes)  : {info['byte_size']:,} bytes",
 					f" Size (Blocks) : {info['cbm_blocks']} CBM blocks",
-					f" Assumed Load	 : {info['load_str']}",
-					f" Memory Range	 : {info['range_str']}",
-					f" File Type	 : {info['type_str']}",
+					f" Assumed Load  : {info['load_str']}",
+					f" Memory Range  : {info['range_str']}",
+					f" File Type     : {info['type_str']}",
 				]
 				for idx, m_txt in enumerate(meta_lines):
 					screen.blit(font_obj.render(m_txt[:64], True, (255, 255, 255)), (px + char_w * 2, py + char_h * (3 + idx)))
@@ -2786,7 +4941,7 @@ class PygameVisualEngine:
 				if selecting_type:
 					ry = py + char_h * 12
 					pygame.draw.rect(screen, (255, 255, 255), (px + char_w * 2, ry, pw - char_w * 4, char_h))
-					screen.blit(font_obj.render(f" Select New Type : < {type_opts[type_idx]['label']} >	 [ENTER=Apply] ", True, (0, 0, 0)), (px + char_w * 2, ry))
+					screen.blit(font_obj.render(f" Select New Type : < {type_opts[type_idx]['label']} >  [ENTER=Apply] ", True, (0, 0, 0)), (px + char_w * 2, ry))
 				elif show_chain:
 					if loop_ts:
 						warn_txt = f" File Loop detected at Track {loop_ts[0]:02d} Sector {loop_ts[1]:02d}"
@@ -2883,18 +5038,18 @@ class PygameVisualEngine:
 
 		def pg_help_modal():
 			lines = [
-				" [TAB]			 Switch Active Left / Right Panel",
-				" [ENTER]		 Open Folder / Mount Image / Run Action",
-				" [ESC] / [..]	 Step Back / Unmount Container",
-				" [F1]			 Show This Quick Reference Help",
-				" [F2] / [F9]	 Open Left / Right Context Pull-Down Menu",
-				" [F3]			 View File (ASCII / Commodore PETSCII / Hex)",
-				" [F4]			 Open Sector Editor (Mounted Disk / Partition)",
-				" [F5]			 Copy File(s) Across Panels",
-				" [F7]			 Make Subdir (Host/DNP) or 1581 Partition (D81)",
-				" [F8] / [DEL]	 Delete File / Subdir / 1581 Partition",
-				" [CTRL+G]		 File Info Inspector / Change Type / Trace Chain",
-				" [F10]			 Exit Application",
+				" [TAB]          Switch Active Left / Right Panel",
+				" [ENTER]        Open Folder / Mount Image / Run Action",
+				" [ESC] / [..]   Step Back / Unmount Container",
+				" [F1]           Show This Quick Reference Help",
+				" [F2] / [F9]    Open Left / Right Context Pull-Down Menu",
+				" [F3]           View File (ASCII / PETSCII / Hex / BASIC / M/L)",
+				" [F4]           Open Sector Editor (Mounted Disk / Partition)",
+				" [F5]           Copy File(s) Across Panels",
+				" [F7]           Make Subdir (Host/DNP) or 1581 Partition (D81)",
+				" [F8] / [DEL]   Delete File / Subdir / 1581 Partition",
+				" [CTRL+G]       File Info Inspector / Change Type / Trace Chain",
+				" [F10]          Exit Application",
 			]
 			px, py, pw, ph = char_w * 5, char_h * 5, char_w * 70, char_h * 20
 			pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
@@ -3022,30 +5177,39 @@ class PygameVisualEngine:
 						elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER) and end_elig.get(end_cur) == ".":
 							end_t = end_cur
 
-			f_buf, l_buf, id_buf = list("PARTITION"), list("PART TITLE"), list("82")
+			form = FieldForm()
+			fields = (
+				TextField("PARTITION", 16, str.upper, lambda char: char not in '\\/:*?"<>|'),
+				TextField("PART TITLE", 16, str.upper), TextField("82", 2, str.upper),
+			)
 			fld = 0
 			while True:
+				form.start(px, px + pw)
 				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
 				pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
 				screen.blit(font_obj.render(" STEP 3: 1581 PARTITION METADATA", True, (255, 255, 85)), (px + char_w * 2, py + char_h))
 				screen.blit(font_obj.render("-" * 66, True, (170, 255, 238)), (px + char_w * 2, py + char_h * 2))
 				m_rows = [
-					(0, f" Partition Filename : [ {''.join(f_buf):<16} ] "),
-					(1, f" Volume Disk Label  : [ {''.join(l_buf):<16} ] "),
-					(2, f" 2-Char Disk ID	  : [ {''.join(id_buf):<2} ] "),
+					(0, f" Partition Filename : [ {fields[0].show(16)}] "),
+					(1, f" Volume Disk Label  : [ {fields[1].show(16)}] "),
+					(2, f" 2-Char Disk ID     : [ {fields[2].show(2)}] "),
 				]
 				for idx_m, (fid, ftxt) in enumerate(m_rows):
 					ry_m = py + char_h * (5 + idx_m * 2)
 					if fld == fid:
 						pygame.draw.rect(screen, (255, 255, 255), (px + char_w * 2, ry_m, pw - char_w * 4, char_h))
-						screen.blit(font_obj.render(ftxt, True, (0, 0, 0)), (px + char_w * 2, ry_m))
+						form.put_pygame(screen, font_obj, fid, px + char_w * 2, ry_m, ftxt, (0, 0, 0), letter_w, char_h, fields[fid], True)
 					else:
-						screen.blit(font_obj.render(ftxt, True, (255, 255, 255)), (px + char_w * 2, ry_m))
+						form.put_pygame(screen, font_obj, fid, px + char_w * 2, ry_m, ftxt, (255, 255, 255), letter_w, char_h, fields[fid])
 				screen.blit(font_obj.render(" [UP/DN] Field | [ENTER] Create | [ESC] Cancel ", True, (170, 255, 255)), (px + char_w * 10, py + char_h * 17))
+				form.footer(px + char_w * 10, py + char_h * 17, " [UP/DN] Field | [ENTER] Create | [ESC] Cancel ")
 				pygame.display.flip()
 				for ev in pygame.event.get():
 					if ev.type == pygame.QUIT:
 						return False
+					ev, clicked = form.read_pygame(ev, letter_w, char_h)
+					if clicked is not None:
+						fld = clicked
 					if ev.type == pygame.KEYDOWN:
 						if ev.key == pygame.K_ESCAPE:
 							global_tui_state["command_buffer"] = "Create 1581 Partition cancelled."
@@ -3055,14 +5219,10 @@ class PygameVisualEngine:
 							fld = (fld - 1) % 3
 						elif ev.key == pygame.K_DOWN:
 							fld = (fld + 1) % 3
-						elif ev.key == pygame.K_BACKSPACE:
-							target_b = [f_buf, l_buf, id_buf][fld]
-							if target_b:
-								target_b.pop()
 						elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
-							p_fn = "".join(f_buf).strip() or "PARTITION"
-							p_lb = "".join(l_buf).strip() or "PART TITLE"
-							p_id = ("".join(id_buf).strip() or "82")[:2]
+							p_fn = fields[0].text.strip() or "PARTITION"
+							p_lb = fields[1].text.strip() or "PART TITLE"
+							p_id = (fields[2].text.strip() or "82")[:2]
 							ok = h_inst.create_1581_partition_sectors(start_t, end_t, p_fn, p_lb, p_id)
 							res_fl = h_inst.list_directory()
 							if isinstance(res_fl, list):
@@ -3072,14 +5232,8 @@ class PygameVisualEngine:
 							global_tui_state["command_buffer"] = f"SUCCESS: Created 1581 partition '{p_fn}' (T{start_t:02d}-T{end_t:02d})." if ok else "ERROR: Failed to create 1581 partition."
 							pygame.event.clear()
 							return ok
-						elif ev.unicode and ev.unicode.isprintable():
-							ch = ev.unicode.upper()
-							if fld == 0 and len(f_buf) < 16 and ch not in '\\/:*?"<>|':
-								f_buf.append(ch)
-							elif fld == 1 and len(l_buf) < 16:
-								l_buf.append(ch)
-							elif fld == 2 and len(id_buf) < 2:
-								id_buf.append(ch)
+						else:
+							fields[fld].pygame_key(ev)
 
 		def pg_rename_item_wizard(target_side):
 			panel = global_tui_state[target_side]
@@ -3093,50 +5247,51 @@ class PygameVisualEngine:
 				global_tui_state["command_buffer"] = "ALERT: Cannot rename system or parent '..' entry."
 				return False
 
-			is_vfs = bool(panel.get("is_in_container") and panel.get("vfs_handler"))
+			is_vfs = bool(panel.get("is_in_container") and panel.get("vfs_handler")) and not getattr(panel["vfs_handler"], "has_pc_names", False)
 			max_len = 16 if is_vfs else 48
-			name_buf = list((old_nm.replace("_", " ").lower() if is_vfs else old_nm)[:max_len])
+			form = FieldForm()
+			name_field = TextField(
+				(old_nm.replace("_", " ").lower() if is_vfs else old_nm)[:max_len], max_len, str.lower if is_vfs else None,
+				lambda char: char not in '\\/:*?"<>|',
+			)
 			err_msg = ""
 			px, py, pw, ph = char_w * 9, char_h * 9, char_w * 62, char_h * 11
 			while True:
+				form.start(px, px + pw)
 				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
 				pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
 				screen.blit(font_obj.render(f" RENAME: '{old_nm[:36]}'", True, (255, 255, 85)), (px + char_w * 2, py + char_h))
 				screen.blit(font_obj.render("-" * 58, True, (170, 255, 238)), (px + char_w * 2, py + char_h * 2))
-				disp_nm = "".join(name_buf)[-36:]
 				ry = py + char_h * 4
 				pygame.draw.rect(screen, (255, 255, 255), (px + char_w * 2, ry, pw - char_w * 4, char_h))
-				screen.blit(font_obj.render(f" New Name : [ {disp_nm:<36} ] ", True, (0, 0, 0)), (px + char_w * 2, ry))
+				form.put_pygame(screen, font_obj, 0, px + char_w * 2, ry, f" New Name : [ {name_field.show(36)}] ", (0, 0, 0), letter_w, char_h, name_field, True)
 				if err_msg:
 					screen.blit(font_obj.render(f" {err_msg[:56]}", True, (255, 119, 119)), (px + char_w * 2, py + char_h * 6))
 				screen.blit(font_obj.render(" [ENTER] Rename | [ESC] Cancel ", True, (170, 255, 255)), (px + char_w * 15, py + char_h * 8))
+				form.footer(px + char_w * 15, py + char_h * 8, " [ENTER] Rename | [ESC] Cancel ")
 				pygame.display.flip()
 				for ev in pygame.event.get():
 					if ev.type == pygame.QUIT:
 						return False
+					ev, clicked = form.read_pygame(ev, letter_w, char_h)
 					if ev.type == pygame.KEYDOWN:
 						err_msg = ""
 						if ev.key == pygame.K_ESCAPE:
 							global_tui_state["command_buffer"] = "Rename cancelled."
 							pygame.event.clear()
 							return False
-						elif ev.key == pygame.K_BACKSPACE:
-							if name_buf:
-								name_buf.pop()
 						elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
-							ok, msg = RenameEngine.rename_selected_item(panel, "".join(name_buf))
+							ok, msg = RenameEngine.rename_selected_item(panel, name_field.text)
 							if not ok:
 								err_msg = msg
 								continue
 							global_tui_state["command_buffer"] = msg
 							pygame.event.clear()
 							return True
-						elif ev.unicode and ev.unicode.isprintable():
-							ch = ev.unicode
-							if len(name_buf) < max_len and ch not in '\\/:*?"<>|':
-								name_buf.append(ch.lower() if is_vfs else ch)
+						else:
+							name_field.pygame_key(ev)
 
-		def pg_rename_disk_wizard(target_side):
+		def pg_rename_disk_wizard(target_side, do_format=False):
 			panel = global_tui_state[target_side]
 			if not RenameEngine.can_rename_disk_header(panel):
 				global_tui_state["command_buffer"] = "ERROR: Active disk/partition header cannot be modified."
@@ -3161,54 +5316,56 @@ class PygameVisualEngine:
 			except Exception:
 				pass
 
-			lbl_buf = list(cur_lbl[:16])
-			id_buf = list(cur_id[:2])
+			form = FieldForm()
+			fields = (TextField(cur_lbl[:16], 16, str.lower), TextField(cur_id[:2], 2, str.upper))
 			fld = 0
 			px, py, pw, ph = char_w * 9, char_h * 8, char_w * 62, char_h * 13
 			while True:
+				form.start(px, px + pw)
 				pygame.draw.rect(screen, (0, 0, 170), (px, py, pw, ph))
 				pygame.draw.rect(screen, (255, 255, 255), (px, py, pw, ph), 2)
-				screen.blit(font_obj.render(f" RENAME {fmt} DISK HEADER & ID", True, (255, 255, 85)), (px + char_w * 2, py + char_h))
+				screen.blit(font_obj.render(f" FORMAT {fmt} DISK" if do_format else f" RENAME {fmt} DISK HEADER & ID", True, (255, 255, 85)), (px + char_w * 2, py + char_h))
 				screen.blit(font_obj.render("-" * 58, True, (170, 255, 238)), (px + char_w * 2, py + char_h * 2))
 				rows = [
-					(0, f" Disk Label (16 max): [ {''.join(lbl_buf):<16} ] "),
-					(1, f" Disk ID	  (2 max) : [ {''.join(id_buf):<2} ] "),
+					(0, f" Disk Label (16 max): [ {fields[0].show(16)}] "),
+					(1, f" Disk ID    (2 max) : [ {fields[1].show(2)}] "),
 				]
 				for fid, ftxt in rows:
 					ry = py + char_h * (4 + fid * 2)
 					if fld == fid:
 						pygame.draw.rect(screen, (255, 255, 255), (px + char_w * 2, ry, pw - char_w * 4, char_h))
-						screen.blit(font_obj.render(ftxt, True, (0, 0, 0)), (px + char_w * 2, ry))
+						form.put_pygame(screen, font_obj, fid, px + char_w * 2, ry, ftxt, (0, 0, 0), letter_w, char_h, fields[fid], True)
 					else:
-						screen.blit(font_obj.render(ftxt, True, (255, 255, 255)), (px + char_w * 2, ry))
-				screen.blit(font_obj.render(" [UP/DN] Field | [ENTER] Save | [ESC] Cancel ", True, (170, 255, 255)), (px + char_w * 10, py + char_h * 9))
+						form.put_pygame(screen, font_obj, fid, px + char_w * 2, ry, ftxt, (255, 255, 255), letter_w, char_h, fields[fid])
+				footer = f" [UP/DN] Field | [ENTER] {'Format' if do_format else 'Save'} | [ESC] Cancel "
+				screen.blit(font_obj.render(footer, True, (170, 255, 255)), (px + char_w * 10, py + char_h * 9))
+				form.footer(px + char_w * 10, py + char_h * 9, footer)
 				pygame.display.flip()
 				for ev in pygame.event.get():
 					if ev.type == pygame.QUIT:
 						return False
+					ev, clicked = form.read_pygame(ev, letter_w, char_h)
+					if clicked is not None:
+						fld = clicked
 					if ev.type == pygame.KEYDOWN:
 						if ev.key == pygame.K_ESCAPE:
-							global_tui_state["command_buffer"] = "Disk header rename cancelled."
+							global_tui_state["command_buffer"] = "Format Disk cancelled." if do_format else "Disk header rename cancelled."
 							pygame.event.clear()
 							return False
 						elif ev.key in (pygame.K_UP, pygame.K_DOWN, pygame.K_TAB):
 							fld = 1 - fld
-						elif ev.key == pygame.K_BACKSPACE:
-							if fld == 0 and lbl_buf:
-								lbl_buf.pop()
-							elif fld == 1 and id_buf:
-								id_buf.pop()
 						elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
-							_, msg = RenameEngine.rename_disk_header(panel, "".join(lbl_buf), "".join(id_buf))
+							if do_format and not pg_confirm_delete("Warning: formatting erases everything on this disk image. This cannot be undone. Format it?"):
+								msg = "Format Disk cancelled."
+							elif do_format:
+								_, msg = ImageCreatorEngine.format_disk(panel, fields[0].text, fields[1].text)
+							else:
+								_, msg = RenameEngine.rename_disk_header(panel, fields[0].text, fields[1].text)
 							global_tui_state["command_buffer"] = msg
 							pygame.event.clear()
 							return True
-						elif ev.unicode and ev.unicode.isprintable():
-							ch = ev.unicode.lower() if fld == 0 else ev.unicode.upper()
-							if fld == 0 and len(lbl_buf) < 16:
-								lbl_buf.append(ch)
-							elif fld == 1 and len(id_buf) < 2:
-								id_buf.append(ch)
+						else:
+							fields[fld].pygame_key(ev)
 
 		last_updir_click = {"side": None, "ts": 0}
 		running_mirror = True
@@ -3246,15 +5403,15 @@ class PygameVisualEngine:
 				
 				c_choice_l = PygameVisualEngine.C64_PALETTE.get(1) if left_active else PygameVisualEngine.C64_PALETTE.get(12)
 				screen.blit(font_obj.render(f"[{path_lbl_l.center(panel_width_chars)}]", True, c_choice_l), (left_x, char_h * 5))
-				screen.blit(font_obj.render(" Name │ Type │ Size ", True, PygameVisualEngine.C64_PALETTE.get(1)), (left_x, char_h * 6))
-				screen.blit(font_obj.render("────────────────────┼──────┼──────", True, PygameVisualEngine.C64_PALETTE.get(1)), (left_x, char_h * 7))
+				screen.blit(font_obj.render(f" {'Name':<18} │ Type │ {'Size':>7}", True, PygameVisualEngine.C64_PALETTE.get(1)), (left_x, char_h * 6))
+				screen.blit(font_obj.render("────────────────────┼──────┼─────────", True, PygameVisualEngine.C64_PALETTE.get(1)), (left_x, char_h * 7))
 
 				has_hdr_l = bool(left_state.get("is_in_container") and left_state.get("disk_label_msg"))
 				start_row_l = 9 if has_hdr_l else 8
 				vis_rows_l = 15 if has_hdr_l else 16
 				if has_hdr_l:
 					hdr_col_l = PygameVisualEngine.C64_PALETTE.get(7) if left_active else PygameVisualEngine.C64_PALETTE.get(1)
-					hdr_txt_l = f"{left_state.get('disk_label_msg', ''):<33}Blks"[:37]
+					hdr_txt_l = f"{left_state.get('disk_label_msg', ''):<33}{getattr(left_state.get('vfs_handler'), 'size_heading', 'Blks')}"[:37]
 					screen.blit(font_obj.render(hdr_txt_l, True, hdr_col_l), (left_x, 8 * char_h))
 
 				file_items_l = left_state["file_list"]
@@ -3266,10 +5423,7 @@ class PygameVisualEngine:
 						break
 					item = file_items_l[f_idx]
 					px_y = (start_row_l + r_idx) * char_h
-					c_nm = f"{item['name']:<18}"[:18]
-					t_lb = f"{item.get('type_display', 'PRG'):<4}"[:4]
-					s_lb = f"{str(item.get('size_display', '0')):>4}"[:4]
-					row_str = f" {c_nm} │ {t_lb} │ {s_lb} "
+					row_str = PygameVisualEngine.format_file_row(item)
 					is_sel_l = bool(item.get("selected"))
 					if left_active and f_idx == highlight_idx_l:
 						pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE.get(1), (left_x, px_y, panel_width_chars * char_w, char_h))
@@ -3282,9 +5436,12 @@ class PygameVisualEngine:
 				sel_cnt_l = sum(1 for f in file_items_l if f.get("selected") and f.get("name") not in ("..", "SYSTEM"))
 				sel_tag_l = f"[{sel_cnt_l} SEL] " if sel_cnt_l > 0 else ""
 				if left_state.get("is_in_container"):
-					free_lbl_l = f"{sel_tag_l}{left_state.get('free_sectors_count', 0)} BLOCKS FREE"
+					free_lbl_l = f"{sel_tag_l}{CPMFileSystem.free_text(left_state)}"
 				else:
 					free_lbl_l = f"{sel_tag_l}{left_state.get('free_space_msg', 'SCANNING HOST...')}"
+				def_lbl_l = CMDPartitionManager.get_default_label(left_state.get("vfs_handler")) if left_state.get("is_in_container") else ""
+				if def_lbl_l and len(free_lbl_l) + len(def_lbl_l) + 1 <= 35:
+					free_lbl_l = f"{free_lbl_l}{def_lbl_l:>{35 - len(free_lbl_l)}}"
 				screen.blit(font_obj.render(f" {free_lbl_l:<35}", True, PygameVisualEngine.C64_PALETTE.get(3)), (left_x, 24 * char_h))
 
 				# --- RIGHT COLUMN FILE PANEL SURFACES ---
@@ -3297,15 +5454,15 @@ class PygameVisualEngine:
 
 				c_choice_r = PygameVisualEngine.C64_PALETTE.get(1) if right_active else PygameVisualEngine.C64_PALETTE.get(12)
 				screen.blit(font_obj.render(f"[{path_lbl_r.center(panel_width_chars)}]", True, c_choice_r), (right_x, char_h * 5))
-				screen.blit(font_obj.render(" Name │ Type │ Size ", True, PygameVisualEngine.C64_PALETTE.get(1)), (right_x, char_h * 6))
-				screen.blit(font_obj.render("────────────────────┼──────┼──────", True, PygameVisualEngine.C64_PALETTE.get(1)), (right_x, char_h * 7))
+				screen.blit(font_obj.render(f" {'Name':<18} │ Type │ {'Size':>7}", True, PygameVisualEngine.C64_PALETTE.get(1)), (right_x, char_h * 6))
+				screen.blit(font_obj.render("────────────────────┼──────┼─────────", True, PygameVisualEngine.C64_PALETTE.get(1)), (right_x, char_h * 7))
 
 				has_hdr_r = bool(right_state.get("is_in_container") and right_state.get("disk_label_msg"))
 				start_row_r = 9 if has_hdr_r else 8
 				vis_rows_r = 15 if has_hdr_r else 16
 				if has_hdr_r:
 					hdr_col_r = PygameVisualEngine.C64_PALETTE.get(7) if right_active else PygameVisualEngine.C64_PALETTE.get(1)
-					hdr_txt_r = f"{right_state.get('disk_label_msg', ''):<33}Blks"[:37]
+					hdr_txt_r = f"{right_state.get('disk_label_msg', ''):<33}{getattr(right_state.get('vfs_handler'), 'size_heading', 'Blks')}"[:37]
 					screen.blit(font_obj.render(hdr_txt_r, True, hdr_col_r), (right_x, 8 * char_h))
 
 				file_items_r = right_state["file_list"]
@@ -3317,10 +5474,7 @@ class PygameVisualEngine:
 						break
 					item = file_items_r[f_idx]
 					px_y = (start_row_r + r_idx) * char_h
-					c_nm = f"{item['name']:<18}"[:18]
-					t_lb = f"{item.get('type_display', 'PRG'):<4}"[:4]
-					s_lb = f"{str(item.get('size_display', '0')):>4}"[:4]
-					row_str = f" {c_nm} │ {t_lb} │ {s_lb} "
+					row_str = PygameVisualEngine.format_file_row(item)
 					is_sel_r = bool(item.get("selected"))
 					if right_active and f_idx == highlight_idx_r:
 						pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE.get(1), (right_x, px_y, panel_width_chars * char_w, char_h))
@@ -3333,9 +5487,12 @@ class PygameVisualEngine:
 				sel_cnt_r = sum(1 for f in file_items_r if f.get("selected") and f.get("name") not in ("..", "SYSTEM"))
 				sel_tag_r = f"[{sel_cnt_r} SEL] " if sel_cnt_r > 0 else ""
 				if right_state.get("is_in_container"):
-					free_lbl_r = f"{sel_tag_r}{right_state.get('free_sectors_count', 0)} BLOCKS FREE"
+					free_lbl_r = f"{sel_tag_r}{CPMFileSystem.free_text(right_state)}"
 				else:
 					free_lbl_r = f"{sel_tag_r}{right_state.get('free_space_msg', 'SCANNING HOST...')}"
+				def_lbl_r = CMDPartitionManager.get_default_label(right_state.get("vfs_handler")) if right_state.get("is_in_container") else ""
+				if def_lbl_r and len(free_lbl_r) + len(def_lbl_r) + 1 <= 35:
+					free_lbl_r = f"{free_lbl_r}{def_lbl_r:>{35 - len(free_lbl_r)}}"
 				screen.blit(font_obj.render(f" {free_lbl_r:<35}", True, PygameVisualEngine.C64_PALETTE.get(3)), (right_x, 24 * char_h))
 
 				# --- DUAL VECTOR CORE DRIVER DISK ROUTER MENU COUPLER ---
@@ -3380,8 +5537,19 @@ class PygameVisualEngine:
 						global_tui_state["custom_cmd_hd_size_str"] = str(cfg_live.get("custom_cmd_hd_size_str", "8G")).strip().upper()
 					if "disable_file_delete_warning" not in global_tui_state:
 						global_tui_state["disable_file_delete_warning"] = cfg_live.get("disable_file_delete_warning", False)
+					if "vice_support" not in global_tui_state:
+						global_tui_state["vice_support"] = bool(cfg_live.get("vice_support", False))
+						global_tui_state["vice_path"] = str(cfg_live.get("vice_path", "") or "")
+					if "_settings_fields" not in global_tui_state:
+						global_tui_state["_settings_fields"] = {
+							4: TextField(global_tui_state["custom_cmd_hd_size_str"], 8, str.upper, lambda char: char.isdigit() or char in "MGB"),
+							7: TextField(global_tui_state["vice_path"], 400),
+						}
+						global_tui_state["_settings_form"] = FieldForm()
+					set_fields, set_form = global_tui_state["_settings_fields"], global_tui_state["_settings_form"]
 
 					px, py, pw, ph = 6 * char_w, 4 * char_h, 68 * char_w, 20 * char_h
+					set_form.start(px, px + pw)
 					pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE.get(1), (px, py, pw, ph))
 					pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE.get(0), (px + 2, py + 2, pw - 4, ph - 4))
 					screen.blit(font_obj.render(f" GLOBAL EXPLORER CONFIGURATION (v{ConfigurationManager.VERSION})", True, PygameVisualEngine.C64_PALETTE.get(1)), (px + 3 * char_w, py + 1 * char_h))
@@ -3389,26 +5557,34 @@ class PygameVisualEngine:
 
 					active_row = global_tui_state["pygame_settings_row"]
 					curr_ov = global_tui_state.get("override_cmd_hd_max_size", False)
-					sz_str = global_tui_state.get("custom_cmd_hd_size_str", "8G")
-					cur_p = "_" if active_row == 4 else ""
+					vice_on, vice_path = global_tui_state["vice_support"], global_tui_state["vice_path"]
+					# Looking for the files for every picture would be slow on a network drive
+					if global_tui_state.get("_vice_seen") != (vice_on, vice_path):
+						global_tui_state["_vice_seen"] = (vice_on, vice_path)
+						global_tui_state["_vice_note"] = ViceEngine.status(vice_path) if vice_on else (False, "")
+					vice_ok, vice_text = global_tui_state["_vice_note"]
 					s_rows = [
 						(0, 4, f" {'[X]' if global_tui_state.get('visual_mode') == 'PETSCII' else '[ ]'} Switch visual mode to PETSCII ", True),
-						(1, 6, f" {'[X]' if global_tui_state.get('respect_cbm_extensions', True) else '[ ]'} Respect CBM file name extensions (.prg/.seq) ", True),
-						(2, 8, f" [ ] Default Fallback Filetype Selector: < {global_tui_state.get('default_cbm_filetype', 'PRG')} > ", True),
-						(3, 10, f" {'[X]' if curr_ov else '[ ]'} Override CMD-HD Max Size Setting ", True),
-						(4, 11, f"	   Target Disk Image Max Size: [ {sz_str}{cur_p} ] ", curr_ov),
-						(5, 14, f" {'[X]' if global_tui_state.get('disable_file_delete_warning', False) else '[ ]'} Disable file delete warning ", True),
+						(1, 5, f" {'[X]' if global_tui_state.get('respect_cbm_extensions', True) else '[ ]'} Respect CBM file name extensions (.prg/.seq) ", True),
+						(2, 6, f" [ ] Default Fallback Filetype Selector: < {global_tui_state.get('default_cbm_filetype', 'PRG')} > ", True),
+						(3, 7, f" {'[X]' if curr_ov else '[ ]'} Override CMD-HD Max Size Setting ", True),
+						(4, 8, f"     Target Disk Image Max Size: [ {set_fields[4].show(8)}] ", curr_ov),
+						(5, 11, f" {'[X]' if global_tui_state.get('disable_file_delete_warning', False) else '[ ]'} Disable file delete warning ", True),
+						(6, 13, f" {'[X]' if vice_on else '[ ]'} VICE emulator support ", True),
+						(7, 14, f"     Path: [ {set_fields[7].show(46)}] ", vice_on),
+						(8, 15, "     [ Browse... ] ", vice_on),
 					]
 					for r_id, y_off, r_txt, is_en in s_rows:
 						if active_row == r_id:
 							pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE.get(1), (px + 3 * char_w, py + y_off * char_h, 62 * char_w, char_h))
-							screen.blit(font_obj.render(r_txt, True, PygameVisualEngine.C64_PALETTE.get(0)), (px + 3 * char_w, py + y_off * char_h))
+							set_form.put_pygame(screen, font_obj, r_id, px + 3 * char_w, py + y_off * char_h, r_txt, PygameVisualEngine.C64_PALETTE.get(0), letter_w, char_h, set_fields.get(r_id), is_en)
 						else:
 							col = PygameVisualEngine.C64_PALETTE.get(1) if is_en else PygameVisualEngine.C64_PALETTE.get(12)
-							screen.blit(font_obj.render(r_txt, True, col), (px + 3 * char_w, py + y_off * char_h))
+							set_form.put_pygame(screen, font_obj, r_id, px + 3 * char_w, py + y_off * char_h, r_txt, col, letter_w, char_h, set_fields.get(r_id))
 
-					screen.blit(font_obj.render("Accepts 'G'/'GB' or 'MB' (20MB - 8G).", True, PygameVisualEngine.C64_PALETTE.get(12)), (px + 3 * char_w, py + 12 * char_h))
-					screen.blit(font_obj.render(" [UP/DN] Move | [ENTER/SPACE] Toggle/Edit | [ESC] Save & Exit ", True, PygameVisualEngine.C64_PALETTE.get(1)), (px + 3 * char_w, py + 17 * char_h))
+					screen.blit(font_obj.render("     Accepts 'G'/'GB' or 'MB' (20MB - 8G).", True, PygameVisualEngine.C64_PALETTE.get(12)), (px + 3 * char_w, py + 9 * char_h))
+					screen.blit(font_obj.render(f"       {vice_text}", True, PygameVisualEngine.C64_PALETTE.get(13 if vice_ok else 7)), (px + 3 * char_w, py + 16 * char_h))
+					screen.blit(font_obj.render(" [UP/DN] Move | [ENTER/SPACE] Toggle/Edit | [ESC] Save & Exit ", True, PygameVisualEngine.C64_PALETTE.get(1)), (px + 3 * char_w, py + 18 * char_h))
 
 				elif global_tui_state.get("menu_mode") == "PYGAME_DEV_MODE":
 					insp_side = global_tui_state.get("dev_inspect_side", global_tui_state.get("active_side", "left"))
@@ -3417,7 +5593,7 @@ class PygameVisualEngine:
 					h = p.get("vfs_handler")
 					d_rows = [
 						("Target Panel Side", f"< {insp_side.upper()} > (ENTER/SPACE switch)", True),
-						("panel['is_in_container']", str(p.get("is_in_container", False)), True),
+						("panel['is_in_container']", str(p.get("is_in_container", False)), False),
 						("panel['read_only_container']", str(p.get("read_only_container", False)), True),
 						("panel['no_sector_editor']", str(p.get("no_sector_editor", False)), True),
 						("handler.read_only", str(getattr(h, "read_only", False) if h else False), h is not None),
@@ -3432,7 +5608,7 @@ class PygameVisualEngine:
 					screen.blit(font_obj.render(" DEV MODE: LIVE PANEL & VFS STATE INSPECTOR", True, PygameVisualEngine.C64_PALETTE.get(1)), (px + 2 * char_w, py + 1 * char_h))
 					screen.blit(font_obj.render("-" * 70, True, PygameVisualEngine.C64_PALETTE.get(12)), (px + 2 * char_w, py + 2 * char_h))
 					for idx_d, (lbl_d, val_d, ed_d) in enumerate(d_rows):
-						tag_d = "[TOGGLE]" if ed_d else "[READ]	 "
+						tag_d = "[TOGGLE]" if ed_d else "[READ]  "
 						txt_d = f"{tag_d} {lbl_d:<26}: {val_d}"[:70]
 						ry_d = py + (4 + idx_d) * char_h
 						if idx_d == dev_row:
@@ -3493,9 +5669,12 @@ class PygameVisualEngine:
 					pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE[1], (px, py, pw, ph))
 					pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE[0], (px + 2, py + 2, pw - 4, ph - 4))
 					screen.blit(font_obj.render(ctx.get("prompt_title", "ENTER VALUE:"), True, PygameVisualEngine.C64_PALETTE[1]), (px + 2 * char_w, py + 1 * char_h))
-					screen.blit(font_obj.render(f"> {ctx.get('user_input_buffer', '')}_", True, PygameVisualEngine.C64_PALETTE[3]), (px + 2 * char_w, py + 3 * char_h))
+					ctx["prompt_form"].start(px, px + pw)
+					ctx["prompt_form"].put_pygame(screen, font_obj, 0, px + 2 * char_w, py + 3 * char_h, f"[ {ctx['prompt_field'].show(min(60, ctx['prompt_field'].limit))}]", PygameVisualEngine.C64_PALETTE[3], letter_w, char_h, ctx["prompt_field"], True)
 
-				screen.blit(font_obj.render(" [R] Read Sec │ [W] Write Sec │ [J] Context Jump │ [+/-] Next/Prev Sec ", True, PygameVisualEngine.C64_PALETTE[1]), (2 * char_w, 25 * char_h))
+				ed_options = " [R] Read Sec │ [W] Write Sec │ [J] Context Jump │ [+] Next │ [-] Prev"
+				screen.blit(font_obj.render(ed_options, True, PygameVisualEngine.C64_PALETTE[1]), (2 * char_w, 25 * char_h))
+				EditorMouse.sector_areas(ctx, 11 * char_w, 61 * char_w, 8 * char_h, char_w, char_h, [(2 * char_w, 25 * char_h, ed_options)])
 				screen.blit(font_obj.render(" [T] Type Text │ [@] Change Hex │ [Q/ESC] Exit Editor to Panels ", True, PygameVisualEngine.C64_PALETTE[1]), (2 * char_w, 26 * char_h))
 				screen.blit(font_obj.render(f" STATUS: {ctx.get('status_msg', 'Active.')}"[:76], True, PygameVisualEngine.C64_PALETTE[1]), (2 * char_w, 28 * char_h))
 			elif global_tui_state.get("menu_mode") == "PYGAME_BAM":
@@ -3538,7 +5717,26 @@ class PygameVisualEngine:
 						else:
 							screen.blit(font_obj.render(f" {glyph} ", True, g_col), (cx_b, ry_b))
 
-				screen.blit(font_obj.render(" [-] = Free | [*] = Used | ARROWS = Move | SPACE = Toggle", True, PygameVisualEngine.C64_PALETTE[1]), (3 * char_w, 25 * char_h))
+				# Scroll bars, right of and below the grid
+				EditorMouse.bam_grid(b_ctx, 9 * char_w, 8 * char_h, 5 * char_w, char_h, 12, 16, 70 * char_w, 24 * char_h, char_w, char_h)
+				for is_vertical, bar in zip((True, False), EditorMouse.bam_bars(b_ctx)):
+					b_start, b_len, b_arrow = bar[:3]
+					thumb, t_size = EditorMouse.thumb(bar)
+					for p_from, p_size, p_col in ((b_start, b_len, 11), (thumb, t_size, 15)):
+						if is_vertical:
+							p_rect = (70 * char_w, p_from, char_w, p_size)
+						else:
+							p_rect = (p_from, 24 * char_h, p_size, char_h)
+						pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE[p_col], p_rect)
+					for p_from, points in ((b_start, (0.75, 0.25)), (b_start + b_len - b_arrow, (0.25, 0.75))):
+						base, tip = p_from + points[0] * b_arrow, p_from + points[1] * b_arrow
+						if is_vertical:
+							arrow_pts = [(70.15 * char_w, base), (70.85 * char_w, base), (70.5 * char_w, tip)]
+						else:
+							arrow_pts = [(base, 24.2 * char_h), (base, 24.8 * char_h), (tip, 24.5 * char_h)]
+						pygame.draw.polygon(screen, PygameVisualEngine.C64_PALETTE[1], arrow_pts)
+
+				screen.blit(font_obj.render(" [-] = Free | [*] = Used | ARROWS/MOUSE = Move | SPACE = Toggle", True, PygameVisualEngine.C64_PALETTE[1]), (3 * char_w, 25 * char_h))
 				screen.blit(font_obj.render(" [R] = Reverse BAM | [W] = Write to Disk | [Q/ESC] = Exit", True, PygameVisualEngine.C64_PALETTE[1]), (3 * char_w, 26 * char_h))
 				screen.blit(font_obj.render(f" STATUS: {b_ctx.get('status_msg', 'Active.')}"[:74], True, PygameVisualEngine.C64_PALETTE[7]), (3 * char_w, 28 * char_h))
 
@@ -3571,18 +5769,58 @@ class PygameVisualEngine:
 				
 				v_char_w, v_char_h = 16, 16
 				start_row = v_ctx.get("scroll_row", 0)
+				if disp_m == "PETSCII":
+					if "columns" not in v_ctx:
+						v_ctx["columns"] = PETSCIIAnsiMap.guess_columns(raw_payload)
+					if v_ctx.get("layout_columns") != v_ctx["columns"]:
+						v_ctx["layout"] = PETSCIIAnsiMap.lay_out(raw_payload, v_ctx["columns"])
+						v_ctx["layout_columns"] = v_ctx["columns"]
+					if not v_ctx.get("case_known"):
+						v_ctx["case_known"] = True
+						v_ctx["lowercase_toggle"] = PETSCIIAnsiMap.starts_lowercase(raw_payload, v_ctx["layout"])
 				status_str = "LOWERCASE: TEXT" if v_ctx.get("lowercase_toggle", True) else "UPPERCASE: GRAPHICS"
-				screen.blit(c64_font_obj.render(f"| Casing Status: {status_str:<45}|", True, PygameVisualEngine.C64_PALETTE[1], PygameVisualEngine.C64_PALETTE[0]), (2 * char_w, 2 * char_h))
+				program_view = disp_m in ProgramViewEngine.MODES
+				top_line = f"| Casing Status: {status_str:<45}|"
+				if program_view: # Also counts the rows, for the next line
+					v_ctx["program_width"] = 75 * char_w // letter_w
+					v_ctx["max_computed_rows"] = max(1, len(ProgramViewEngine.rows(v_ctx, v_ctx["program_width"])))
+					top_line = f"| {ProgramViewEngine.summary(v_ctx, short=True)[:43]:<43} |"
+				mode_name = {"BASIC_LIST": "BASIC", "ML_LIST": "M/L"}.get(disp_m, disp_m)
+				screen.blit(c64_font_obj.render(top_line, True, PygameVisualEngine.C64_PALETTE[1], PygameVisualEngine.C64_PALETTE[0]), (2 * char_w, 2 * char_h))
 				screen.blit(c64_font_obj.render(f"| [ARROWS]: Scroll View Up/Down │ Rows: {v_ctx.get('max_computed_rows', 1):<4} |", True, PygameVisualEngine.C64_PALETTE[1], PygameVisualEngine.C64_PALETTE[0]), (2 * char_w, 3 * char_h))
-				screen.blit(c64_font_obj.render(f"| File: '{v_ctx.get('file_name', 'UNKNOWN').upper()}' ({disp_m:<6})	  |", True, PygameVisualEngine.C64_PALETTE[1], PygameVisualEngine.C64_PALETTE[0]), (2 * char_w, 4 * char_h))
+				screen.blit(c64_font_obj.render(f"| File: '{v_ctx.get('file_name', 'UNKNOWN').upper()}' ({mode_name:<6})     |", True, PygameVisualEngine.C64_PALETTE[1], PygameVisualEngine.C64_PALETTE[0]), (2 * char_w, 4 * char_h))
 				screen.blit(c64_font_obj.render("-" * 47, True, PygameVisualEngine.C64_PALETTE[1]), (2 * char_w, 5 * char_h))
 
 				if disp_m == "PROMPT":
-					px, py, pw, ph = 14 * char_w, 11 * char_h, 52 * char_w, 7 * char_h
+					px, py, pw, ph = 6 * char_w, 8 * char_h, 68 * char_w, 18 * char_h
 					pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE[0], (px, py, pw, ph))
 					pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE[1], (px, py, pw, ph), 2)
 					screen.blit(font_obj.render(" SELECT TEXT TRANSLATION REPRESENTATION MODE: ", True, PygameVisualEngine.C64_PALETTE[1]), (px + 2 * char_w, py + 1 * char_h))
-					screen.blit(font_obj.render(" [A] ASCII | [P] Commodore PETSCII | [H] Hex Dump ", True, PygameVisualEngine.C64_PALETTE[1]), (px + 2 * char_w, py + 3 * char_h))
+					no_basic = ProgramViewEngine.program(v_ctx)["kind"] == "NONE"
+					v_ctx["click_rows"] = []
+					for row_p, text_p, usable in (
+						(3, "[A] ASCII | [P] Commodore PETSCII | [H] Hex Dump", True),
+						(5, "[B] BASIC program listing (with export to a text file)", not no_basic),
+						(6, "[M] Machine language disassembly", True),
+						(8, "[I] Convert this text listing into a BASIC program (.prg)", no_basic),
+						(10, "This file:", True),
+						(11, ProgramViewEngine.summary(v_ctx), True),
+						(16, "[ESC] Back to the panels", True),
+					):
+						screen.blit(font_obj.render(f" {text_p}", True, PygameVisualEngine.C64_PALETTE[1 if usable else 11]), (px + 2 * char_w, py + row_p * char_h))
+						if row_p not in (10, 11):
+							v_ctx["click_rows"].append((8 + row_p, 8, f" {text_p}"))
+					import textwrap
+					for idx_p, line_p in enumerate(textwrap.wrap(v_ctx.get("notice", ""), 62)[:2]):
+						screen.blit(font_obj.render(f" {line_p}", True, PygameVisualEngine.C64_PALETTE[7]), (px + 2 * char_w, py + (13 + idx_p) * char_h))
+				elif program_view:
+					kind_colors = {"N": 7, "B": 3, "T": 1, "C": 13, "A": 10}
+					for row_p, parts_p in enumerate(ProgramViewEngine.rows(v_ctx, v_ctx["program_width"])[start_row : start_row + 21]):
+						col_p = 0
+						for kind, text_p in parts_p:
+							if text_p.strip():
+								screen.blit(font_obj.render(text_p, True, PygameVisualEngine.C64_PALETTE[kind_colors[kind]]), (2 * char_w + col_p * letter_w, (6 * char_h) + (row_p * v_char_h)))
+							col_p += len(text_p)
 				elif disp_m == "HEX":
 					total_h_rows = max(1, (len(raw_payload) + 15) // 16)
 					v_ctx["max_computed_rows"] = total_h_rows
@@ -3597,63 +5835,52 @@ class PygameVisualEngine:
 						line_h = f"${off_h:04X}: {hex_h:<48} | {asc_h}"
 						screen.blit(font_obj.render(line_h[:76], True, PygameVisualEngine.C64_PALETTE[1]), (2 * char_w, (6 + r_h) * char_h))
 				else:
-					col_cnt, row_cnt = 0, 0
-					curr_fg = 15
-					reverse_mode = False
+					if "columns" not in v_ctx:
+						v_ctx["columns"] = PETSCIIAnsiMap.guess_columns(raw_payload, disp_m == "ASCII")
+					columns = v_ctx["columns"]
+
+					def draw_cell(font_used, text, color, where):
+						glyph = font_used.render(text, True, color)
+						if columns == 80: # Half as wide, like the C128 80-column screen
+							glyph = pygame.transform.scale(glyph, (8, 16)) if font_used is c64_font_obj else pygame.transform.smoothscale(glyph, (8, 16))
+						screen.blit(glyph, where)
+
+					if columns == 80:
+						v_char_w = 8
 					lowercase_mode = v_ctx.get("lowercase_toggle", True)
-					idx = 0
-					while idx < len(raw_payload) and row_cnt < (start_row + 21):
-						b = raw_payload[idx]
-						idx += 1
-						if b == 13:
-							col_cnt = 0
-							row_cnt += 1
-							reverse_mode = False
-							continue
-						elif b == 18:
-							reverse_mode = True
-							continue
-						elif b == 146:
-							reverse_mode = False
-							continue
-						elif b == 14:
-							lowercase_mode = True
-							continue
-						elif b == 142:
-							lowercase_mode = False
-							continue
-						C64_CODES = {144:0, 5:1, 28:2, 159:3, 156:4, 30:5, 31:6, 158:7, 129:8, 149:9, 150:10, 151:11, 152:12, 153:13, 154:14, 155:15}
-						if b in C64_CODES:
-							curr_fg = C64_CODES[b]
-							continue
-						
-						if row_cnt >= start_row:
-							render_y = (6 * char_h) + ((row_cnt - start_row) * v_char_h)
-							render_x = (2 * char_w) + (col_cnt * v_char_w)
-							
-							if disp_m == "ASCII":
-								# FIXED: Use a clean, modern monospace system font for perfect readability
+					if disp_m == "ASCII":
+						# FIXED: Use a clean, modern monospace system font for perfect readability, in a single color
+						if v_ctx.get("ascii_columns") != columns: # Counting the rows of a large file once is enough
+							v_ctx["ascii_columns"] = columns
+							v_ctx["ascii_rows"] = sum(len(ln) // columns + 1 for ln in raw_payload.split(b"\r"))
+						col_cnt, row_cnt = 0, 0
+						idx = 0
+						while idx < len(raw_payload) and row_cnt < (start_row + 21):
+							b = raw_payload[idx]
+							idx += 1
+							if b == 13:
+								col_cnt = 0
+								row_cnt += 1
+								continue
+							if row_cnt >= start_row:
 								char_str = chr(b) if 32 <= b <= 126 else "."
 								if not lowercase_mode:
 									char_str = char_str.upper()
-									
-								# FIXED: Explicitly force a static, single-tint color registry palette (White = Index 1) to eliminate color leaks!
-								screen.blit(font_obj.render(char_str, True, PygameVisualEngine.C64_PALETTE[1]), (render_x, render_y))
-							else:
-								# Keep your beautiful PETSCII custom mapping and dynamic color variables perfectly running!
-								if b == 0x00:
-									screen.blit(c64_font_obj.render(" ", True, PygameVisualEngine.C64_PALETTE[curr_fg]), (render_x, render_y))
-								else:
-									q_base = 0xE100 if lowercase_mode else 0xE000
-									if reverse_mode:
-										q_base += 0x0200
-									screen.blit(c64_font_obj.render(chr(q_base + b), True, PygameVisualEngine.C64_PALETTE[curr_fg]), (render_x, render_y))
-
-
-						col_cnt += 1
-						if col_cnt == 40:
-							col_cnt = 0
-							row_cnt += 1
+								draw_cell(font_obj, char_str, PygameVisualEngine.C64_PALETTE[1], ((2 * char_w) + (col_cnt * v_char_w), (6 * char_h) + ((row_cnt - start_row) * v_char_h)))
+							col_cnt += 1
+							if col_cnt == columns:
+								col_cnt = 0
+								row_cnt += 1
+						row_cnt = v_ctx["ascii_rows"]
+					else:
+						C64_CODES = {144:0, 5:1, 28:2, 159:3, 156:4, 30:5, 31:6, 158:7, 129:8, 149:9, 150:10, 151:11, 152:12, 153:13, 154:14, 155:15}
+						row_cnt = len(v_ctx["layout"])
+						for row_no, row_cells in enumerate(v_ctx["layout"][start_row : start_row + 21]):
+							for col_no, cell in enumerate(row_cells):
+								if cell:
+									code, reverse_mode, color_code = cell
+									q_base = (0xE100 if lowercase_mode else 0xE000) + (0x0200 if reverse_mode else 0)
+									draw_cell(c64_font_obj, chr(q_base + code), PygameVisualEngine.C64_PALETTE[C64_CODES.get(color_code, 1)], ((2 * char_w) + (col_no * v_char_w), (6 * char_h) + (row_no * v_char_h)))
 					v_ctx["max_computed_rows"] = max(row_cnt, 1)
 
 				pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE.get(0), (char_w * 2, char_h * 27, 76 * char_w, 4 * char_h))
@@ -3661,15 +5888,19 @@ class PygameVisualEngine:
 				
 				# Safe properties check: falls back smoothly to row 1 if the calculation engine hasn't initialized the key yet
 				max_computed = v_ctx.get("max_computed_rows", 1)
-				screen.blit(font_obj.render(f" LINE: {start_row}/{max_computed} │ STATUS: View Layer active. "[:76], True, PygameVisualEngine.C64_PALETTE.get(1)), (3 * char_w, 28 * char_h))
+				status_p = v_ctx.get("notice") or (f"Text shown as {ProgramViewEngine.text_codes(v_ctx)}" if disp_m == "ML_LIST" else "View Layer active. ")
+				screen.blit(font_obj.render(f" LINE: {start_row}/{max_computed} │ STATUS: {status_p if disp_m != 'PROMPT' else 'View Layer active. '}"[:76], True, PygameVisualEngine.C64_PALETTE.get(1)), (3 * char_w, 28 * char_h))
 				
-				screen.blit(font_obj.render(" [UP/DOWN] Scroll File │ [PAGE UP/DOWN] Large Leap │ [C] Toggle Casing ", True, PygameVisualEngine.C64_PALETTE.get(1)), (3 * char_w, 29 * char_h))
-				screen.blit(font_obj.render(" [ESC] Exit Viewer File and Return cleanly to Dual Explorer Panel Dashboards ", True, PygameVisualEngine.C64_PALETTE.get(1)), (3 * char_w, 30 * char_h))
+				keys_line = (" [UP/DN/WHEEL/PGUP/PGDN/HOME/END] Scroll" + (" │ [C] Casing" if disp_m in ("ASCII", "PETSCII") else "") + (f" │ [8] {40 if v_ctx['columns'] == 80 else 80} Columns" if disp_m in ("ASCII", "PETSCII") else "") + (f" │ [C] {'petcat' if v_ctx.get('magazine', True) else 'Magazine'} │ [E] Export" if disp_m == "BASIC_LIST" else "") + (f" │ [C] {ProgramViewEngine.text_codes(v_ctx, True)}" if disp_m == "ML_LIST" else ""))
+				exit_line = " [ESC] Exit Viewer File and Return cleanly to Dual Explorer Panel Dashboards "
+				v_ctx["click_rows"] = (v_ctx["click_rows"] if disp_m == "PROMPT" else []) + [(29, 3, keys_line), (30, 3, exit_line)]
+				screen.blit(font_obj.render(keys_line, True, PygameVisualEngine.C64_PALETTE.get(1)), (3 * char_w, 29 * char_h))
+				screen.blit(font_obj.render(exit_line, True, PygameVisualEngine.C64_PALETTE.get(1)), (3 * char_w, 30 * char_h))
 
 			if global_tui_state.get("menu_mode") not in ["PYGAME_VIEWER", "PYGAME_EDITOR", "PYGAME_BAM", "PYGAME_GCR"]:
 				screen.blit(font_obj.render(f" SYSTEM: {global_tui_state['command_buffer']}"[:76], True, PygameVisualEngine.C64_PALETTE.get(1)), (char_w * 3, char_h * 25))
 				pygame.draw.rect(screen, PygameVisualEngine.C64_PALETTE.get(1), (char_w * 2, char_h * 27, 76 * char_w, char_h))
-				screen.blit(font_obj.render(" 1 Help  2 Left   3 View  4 Edit  5 Copy  6 Rename 7 Mkdir	 8 Delete 9 Right 10 Quit ", True, PygameVisualEngine.C64_PALETTE.get(0)), (char_w * 2, char_h * 27))
+				screen.blit(font_obj.render(" 1 Help  2 Left   3 View  4 Edit  5 Copy  6 Rename 7 Mkdir  8 Delete 9 Right 10 Quit ", True, PygameVisualEngine.C64_PALETTE.get(0)), (char_w * 2, char_h * 27))
 				screen.blit(font_obj.render(" [F2/F9/M] Dropdown Menu │ [TAB] Swap Panel │ [Arrows] Move Highlight ", True, PygameVisualEngine.C64_PALETTE.get(1)), (char_w * 3, char_h * 29))
 
 
@@ -3685,14 +5916,40 @@ class PygameVisualEngine:
 						cur_mm = global_tui_state.get("menu_mode", "PANELS")
 						is_panel_mode = cur_mm in ("PANELS", "PYGAME_PANELS", "NORMAL")
 
+						# 0. The editors have their own mouse areas
+						if cur_mm == "PYGAME_BAM":
+							EditorMouse.bam_event(global_tui_state.get("bam_editor_state", {}), "press", mx_px, my_px)
+							continue
+						if cur_mm == "PYGAME_VIEWER":
+							for row_l, col_l, text_l in global_tui_state.get("viewer_runtime_context", {}).get("click_rows", []):
+								label = EditorMouse.label_key(text_l, (mx_px - col_l * char_w) // letter_w) if row_c == row_l else None
+								if label:
+									pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE if label == "ESC" else ord(label.lower()), unicode="" if label == "ESC" else label.lower()))
+							continue
+						if cur_mm == "PYGAME_EDITOR":
+							ctx = global_tui_state.get("editor_runtime_context", {})
+							if ctx.get("input_prompt_active"):
+								ctx["prompt_form"].click(*event.pos, letter_w, char_h)
+							else:
+								option = EditorMouse.sector_press(ctx, mx_px, my_px)
+								if option:
+									option_key = {"+": pygame.K_PLUS, "-": pygame.K_MINUS, "j": pygame.K_j}[option]
+									pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=option_key, unicode=option))
+							continue
+
 						# 1. Pygame Settings Popup Mouse Clicks (px=6, py=4, pw=68, ph=20)
 						if cur_mm == "PYGAME_SETTINGS":
-							settings_rows = {8: 0, 10: 1, 12: 2, 14: 3, 15: 4, 18: 5}
+							settings_rows = {8: 0, 9: 1, 10: 2, 11: 3, 12: 4, 15: 5, 17: 6}
+							if global_tui_state.get("vice_support"):
+								settings_rows.update({18: 7, 19: 8})
 							if 9 <= col_c < 71 and row_c in settings_rows:
 								global_tui_state["pygame_settings_row"] = settings_rows[row_c]
-								pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN))
-							elif row_c == 21 or not (6 <= col_c < 74 and 4 <= row_c < 24):
-								pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE))
+								if settings_rows[row_c] in (4, 7): # Puts the cursor where the text was clicked
+									global_tui_state["_settings_form"].click(*event.pos, letter_w, char_h)
+									continue
+								pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN, unicode="", mod=0))
+							elif row_c == 22 or not (6 <= col_c < 74 and 4 <= row_c < 24):
+								pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE, unicode="", mod=0))
 							continue
 
 						# 2. Pygame Credits Popup Click Anywhere to Close
@@ -3718,7 +5975,7 @@ class PygameVisualEngine:
 							sx_c = menu_cols.get(m_hdr, 2)
 							if sx_c <= col_c <= sx_c + 54 and 5 <= row_c < 5 + len(items):
 								global_tui_state["active_menu_item_idx"] = row_c - 5
-								pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN))
+								pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN, unicode="", mod=0))
 							else:
 								global_tui_state["menu_mode"] = "PANELS"
 							continue
@@ -3739,17 +5996,17 @@ class PygameVisualEngine:
 								global_tui_state["menu_mode"] = "MENU"
 								global_tui_state["active_menu_header_idx"] = 1
 								global_tui_state["active_menu_item_idx"] = 0
-								pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN))
+								pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN, unicode="", mod=0))
 							elif 23 <= col_c < 30:							# 4 Edit (only when disk mounted)
 								if cur_p.get("is_in_container") and not cur_p.get("no_sector_editor", False):
 									global_tui_state["menu_mode"] = "MENU"
 									global_tui_state["active_menu_header_idx"] = 0 if cur_side == "left" else 4
 									global_tui_state["active_menu_item_idx"] = 1
-									pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN))
+									pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN, unicode="", mod=0))
 								else:
-									global_tui_state["command_buffer"] = "ALERT: Mount a disk image first to open Sector Editor."
+									global_tui_state["command_buffer"] = CPMFileSystem.no_editor_text(global_tui_state)
 							elif 30 <= col_c < 37:							# 5 Copy
-								FileCopyEngine.execute_copy(global_tui_state)
+								FileCopyEngine.execute_copy(global_tui_state, pg_prompt_overwrite)
 							elif 37 <= col_c < 41: # 6 RenMov
 								pg_rename_item_wizard(global_tui_state.get("active_side", "left"))
 							elif 41 <= col_c < 47:							# 7 Mkdir
@@ -3821,6 +6078,11 @@ class PygameVisualEngine:
 											)
 										continue
 
+				elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
+					if global_tui_state.get("menu_mode") == "PYGAME_BAM":
+						EditorMouse.bam_event(global_tui_state.get("bam_editor_state", {}), "release", *event.pos)
+					continue
+
 				elif event.type == pygame.MOUSEWHEEL:
 					if global_tui_state.get("menu_mode", "PANELS") in ("PANELS", "PYGAME_PANELS", "NORMAL"):
 						mx_px, _ = pygame.mouse.get_pos()
@@ -3829,9 +6091,25 @@ class PygameVisualEngine:
 						direction = "UP" if event.y > 0 else "DOWN"
 						for _ in range(3):
 							TUIController.process_scrolling_movement(global_tui_state[wheel_side], direction, (24, 80))
+					elif global_tui_state.get("menu_mode") == "PYGAME_BAM":
+						if event.y:
+							EditorMouse.bam_event(global_tui_state.get("bam_editor_state", {}), "wheel_up" if event.y > 0 else "wheel_down", 0, 0)
+					elif global_tui_state.get("menu_mode") == "PYGAME_VIEWER":
+						v_ctx = global_tui_state.get("viewer_runtime_context", {})
+						if v_ctx.get("display_mode", "PROMPT") != "PROMPT":
+							cur_scroll = v_ctx.get("scroll_row", 0)
+							rows_in_view = 20 if v_ctx["display_mode"] == "HEX" else 21
+							if event.y > 0:
+								v_ctx["scroll_row"] = max(0, cur_scroll - 3 * event.y)
+							elif event.y < 0:
+								# Stops when the last row is in view, but never jumps back if the keys went further
+								v_ctx["scroll_row"] = max(cur_scroll, min(cur_scroll - 3 * event.y, v_ctx.get("max_computed_rows", 1) - rows_in_view))
 					continue
 
 				elif event.type == pygame.MOUSEMOTION and event.buttons[0]:
+					if global_tui_state.get("menu_mode") == "PYGAME_BAM":
+						EditorMouse.bam_event(global_tui_state.get("bam_editor_state", {}), "move", *event.pos)
+						continue
 					if global_tui_state.get("menu_mode", "PANELS") in ("PANELS", "PYGAME_PANELS", "NORMAL"):
 						mx_px, my_px = event.pos
 						col_c = mx_px // char_w
@@ -3865,19 +6143,15 @@ class PygameVisualEngine:
 					if mm_mode == "PYGAME_EDITOR":
 						ctx = global_tui_state.get("editor_runtime_context", {})
 						c_off = ctx.get("cursor_offset", 0)
-						active_handler = left_state.get("vfs_handler") if (global_tui_state["active_side"] == "left") else right_state.get("vfs_handler")
+						active_handler = ctx.get("vfs_handler") # Always the disk the editor was opened on
 						if ctx.get("input_prompt_active"):
 							if event.key == pygame.K_ESCAPE:
 								ctx["input_prompt_active"] = False
-								ctx["user_input_buffer"] = ""
 								ctx["status_msg"] = "Prompt aborted cleanly."
-							elif event.key == pygame.K_BACKSPACE:
-								ctx["user_input_buffer"] = ctx.get("user_input_buffer", "")[:-1]
 							elif event.key in [pygame.K_RETURN, pygame.K_KP_ENTER]:
-								input_raw = ctx.get("user_input_buffer", "").strip()
+								input_raw = ctx["prompt_field"].text.strip()
 								p_type = ctx.get("prompt_type", "")
 								ctx["input_prompt_active"] = False
-								ctx["user_input_buffer"] = ""
 								if p_type == "READ":
 									try:
 										nt_str, ns_str = input_raw.split(",")
@@ -3903,14 +6177,8 @@ class PygameVisualEngine:
 									for idx, char in enumerate(input_raw):
 										ctx["buffer"][(c_off + idx) % 256] = ord(char) & 0xFF
 									ctx["status_msg"] = f"SUCCESS: Encoded raw string value onto sector block."
-							elif event.unicode and event.unicode.isprintable():
-								p_type = ctx.get("prompt_type", "")
-								current_buf = ctx.get("user_input_buffer", "")
-								if p_type == "HEX" and len(current_buf) >= 2:
-									continue
-								elif p_type == "TEXT" and len(current_buf) >= (256 - c_off):
-									continue
-								ctx["user_input_buffer"] = current_buf + event.unicode
+							else:
+								ctx["prompt_field"].pygame_key(event)
 							continue
 						
 						if event.key in [pygame.K_ESCAPE, pygame.K_q]:
@@ -3991,17 +6259,17 @@ class PygameVisualEngine:
 						elif event.key == pygame.K_r:
 							ctx["input_prompt_active"] = True
 							ctx["prompt_type"] = "READ"
-							ctx["user_input_buffer"] = ""
+							ctx["prompt_field"], ctx["prompt_form"] = TextField("", 12), FieldForm()
 							ctx["prompt_title"] = "READ SECTOR COMMAND (Format: Track,Sector e.g. 18,1):"
 						elif event.key == pygame.K_t:
 							ctx["input_prompt_active"] = True
 							ctx["prompt_type"] = "TEXT"
-							ctx["user_input_buffer"] = ""
+							ctx["prompt_field"], ctx["prompt_form"] = TextField("", 256 - c_off), FieldForm()
 							ctx["prompt_title"] = f"STRING CHARACTER INJECTOR (Max room left: {256 - c_off} bytes):"
 						elif event.key == pygame.K_2 and (pygame.key.get_mods() & pygame.KMOD_SHIFT):
 							ctx["input_prompt_active"] = True
 							ctx["prompt_type"] = "HEX"
-							ctx["user_input_buffer"] = ""
+							ctx["prompt_field"], ctx["prompt_form"] = TextField("", 2), FieldForm()
 							ctx["prompt_title"] = f"CELL OVERWRITE OFFSET ${c_off:02X} (Type exactly 2 Hex characters):"
 					elif mm_mode == "PYGAME_CREDITS":
 						global_tui_state["menu_mode"] = "PANELS"
@@ -4010,6 +6278,13 @@ class PygameVisualEngine:
 							global_tui_state["pygame_settings_row"] = 0
 						sel_row = global_tui_state["pygame_settings_row"]
 						curr_ov = global_tui_state.get("override_cmd_hd_max_size", False)
+						setting_rows = 9 if global_tui_state.get("vice_support") else 7
+
+						# In the path field, all letters belong to the path
+						set_fields = global_tui_state["_settings_fields"]
+						if sel_row == 7 and set_fields[7].pygame_key(event):
+							global_tui_state["vice_path"] = set_fields[7].text
+							continue
 
 						if event.key == pygame.K_ESCAPE:
 							current_visual_mode = global_tui_state.get("visual_mode", "STANDARD")
@@ -4030,7 +6305,11 @@ class PygameVisualEngine:
 								"custom_cmd_hd_size_str": raw_sz,
 								"custom_cmd_hd_blocks_value": blocks,
 								"disable_file_delete_warning": global_tui_state.get("disable_file_delete_warning", False),
+								"vice_support": bool(global_tui_state.get("vice_support", False)),
+								"vice_path": str(global_tui_state.get("vice_path", "")).strip(),
 							})
+							for key_v in ("vice_support", "vice_path", "_settings_fields", "_settings_form"): # Read again the next time, as text mode can change them too
+								global_tui_state.pop(key_v, None)
 							if current_visual_mode == "STANDARD":
 								global_tui_state["visual_mode"] = "STANDARD"
 								running_mirror = False
@@ -4038,20 +6317,13 @@ class PygameVisualEngine:
 								global_tui_state["menu_mode"] = "PANELS"
 							continue
 						elif event.key in (pygame.K_UP, pygame.K_w):
-							global_tui_state["pygame_settings_row"] = (sel_row - 1) % 6
+							global_tui_state["pygame_settings_row"] = (sel_row - 1) % setting_rows
 							continue
 						elif event.key in (pygame.K_DOWN, pygame.K_s):
-							global_tui_state["pygame_settings_row"] = (sel_row + 1) % 6
+							global_tui_state["pygame_settings_row"] = (sel_row + 1) % setting_rows
 							continue
-						elif sel_row == 4 and curr_ov and event.key == pygame.K_BACKSPACE:
-							cur_s = str(global_tui_state.get("custom_cmd_hd_size_str", "8G"))
-							global_tui_state["custom_cmd_hd_size_str"] = cur_s[:-1]
-							continue
-						elif sel_row == 4 and curr_ov and event.unicode and event.unicode.isprintable():
-							ch_u = event.unicode.upper()
-							cur_s = str(global_tui_state.get("custom_cmd_hd_size_str", "8G"))
-							if (ch_u.isdigit() or ch_u in ("M", "G", "B")) and len(cur_s) < 8:
-								global_tui_state["custom_cmd_hd_size_str"] = cur_s + ch_u
+						elif sel_row == 4 and curr_ov and set_fields[4].pygame_key(event):
+							global_tui_state["custom_cmd_hd_size_str"] = set_fields[4].text
 							continue
 						elif event.key in [pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE]:
 							if sel_row == 0:
@@ -4066,6 +6338,11 @@ class PygameVisualEngine:
 								global_tui_state["override_cmd_hd_max_size"] = not curr_ov
 							elif sel_row == 5:
 								global_tui_state["disable_file_delete_warning"] = not global_tui_state.get("disable_file_delete_warning", False)
+							elif sel_row == 6:
+								global_tui_state["vice_support"] = not global_tui_state.get("vice_support", False)
+							elif sel_row == 8:
+								global_tui_state["vice_path"] = pg_browse_vice(global_tui_state["vice_path"]) or global_tui_state["vice_path"]
+								set_fields[7].text = global_tui_state["vice_path"]
 							continue
 
 					elif mm_mode == "PYGAME_DEV_MODE":
@@ -4085,8 +6362,8 @@ class PygameVisualEngine:
 						elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
 							if dev_row == 0:
 								global_tui_state["dev_inspect_side"] = "right" if insp_side == "left" else "left"
-							elif dev_row in (1, 2, 3):
-								tk = ["is_in_container", "read_only_container", "no_sector_editor"][dev_row - 1]
+							elif dev_row in (2, 3): # Changing is_in_container by hand would leave the panel half mounted
+								tk = ["read_only_container", "no_sector_editor"][dev_row - 2]
 								p[tk] = not bool(p.get(tk, False))
 							elif dev_row == 4 and h is not None:
 								h.read_only = not bool(getattr(h, "read_only", False))
@@ -4107,22 +6384,18 @@ class PygameVisualEngine:
 							global_tui_state["command_buffer"] = "Returned cleanly from BAM Editor."
 						elif event.key == pygame.K_UP and cur_s > 0:
 							b_ctx["cursor_sector"] = cur_s - 1
-							if b_ctx["cursor_sector"] < b_ctx.get("top_visible_sector", 0):
-								b_ctx["top_visible_sector"] = b_ctx["cursor_sector"]
+							EditorMouse.bam_show_cursor(b_ctx)
 						elif event.key == pygame.K_DOWN and cur_s < s_map.get(cur_t, 21) - 1:
 							b_ctx["cursor_sector"] = cur_s + 1
-							if b_ctx["cursor_sector"] >= b_ctx.get("top_visible_sector", 0) + 16:
-								b_ctx["top_visible_sector"] = b_ctx["cursor_sector"] - 15
+							EditorMouse.bam_show_cursor(b_ctx)
 						elif event.key == pygame.K_LEFT and cur_t > 1:
 							b_ctx["cursor_track"] = cur_t - 1
 							b_ctx["cursor_sector"] = min(cur_s, s_map.get(b_ctx["cursor_track"], 21) - 1)
-							if b_ctx["cursor_track"] < b_ctx.get("left_visible_track", 1):
-								b_ctx["left_visible_track"] = b_ctx["cursor_track"]
+							EditorMouse.bam_show_cursor(b_ctx)
 						elif event.key == pygame.K_RIGHT and cur_t < max_t:
 							b_ctx["cursor_track"] = cur_t + 1
 							b_ctx["cursor_sector"] = min(cur_s, s_map.get(b_ctx["cursor_track"], 21) - 1)
-							if b_ctx["cursor_track"] >= b_ctx.get("left_visible_track", 1) + 12:
-								b_ctx["left_visible_track"] = b_ctx["cursor_track"] - 11
+							EditorMouse.bam_show_cursor(b_ctx)
 						elif event.key == pygame.K_SPACE and b_mgr:
 							b_mgr.toggle_sector(cur_t, cur_s)
 							b_ctx["dirty"] = True
@@ -4190,18 +6463,18 @@ class PygameVisualEngine:
 							global_tui_state["menu_mode"] = "MENU"
 							global_tui_state["active_menu_header_idx"] = 0 if active_side_key == "left" else 4
 							global_tui_state["active_menu_item_idx"] = 1
-							pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN))
+							pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN, unicode="", mod=0))
 						else:
-							global_tui_state["command_buffer"] = "ALERT: Mount a disk image first to open Sector Editor."
+							global_tui_state["command_buffer"] = CPMFileSystem.no_editor_text(global_tui_state)
 						continue
 					elif event.key == pygame.K_F3:
 						global_tui_state["menu_mode"] = "MENU"
 						global_tui_state["active_menu_header_idx"] = 1
 						global_tui_state["active_menu_item_idx"] = 0
-						pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN))
+						pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN, unicode="", mod=0))
 						continue
 					elif event.key == pygame.K_F5:
-						FileCopyEngine.execute_copy(global_tui_state)
+						FileCopyEngine.execute_copy(global_tui_state, pg_prompt_overwrite)
 						continue
 					elif event.key == pygame.K_F6 and (pygame.key.get_mods() & pygame.KMOD_CTRL):
 						pg_rename_disk_wizard(global_tui_state.get("active_side", "left"))
@@ -4224,7 +6497,7 @@ class PygameVisualEngine:
 					elif event.key == pygame.K_g and (pygame.key.get_mods() & pygame.KMOD_CTRL):
 						pg_file_info_modal(global_tui_state.get("active_side", "left"))
 						continue
-					elif event.key in [pygame.K_F2, pygame.K_F9, pygame.K_m]:
+					elif event.key in [pygame.K_F2, pygame.K_F9, pygame.K_m] and not (event.key == pygame.K_m and global_tui_state.get("menu_mode") == "PYGAME_VIEWER"):
 						global_tui_state["menu_mode"] = "MENU"
 						global_tui_state["active_menu_header_idx"] = 4 if event.key == pygame.K_F9 else 0
 						global_tui_state["active_menu_item_idx"] = 0
@@ -4252,6 +6525,9 @@ class PygameVisualEngine:
 							target_panel = global_tui_state[active_side_str]
 							if m_idx == 3 and i_idx == 0:
 								global_tui_state["menu_mode"] = "PYGAME_SETTINGS"
+							elif m_idx == 2:
+								SharedVFSController.run_command_menu(global_tui_state, i_idx, lambda msg: pg_show_copy_progress(1, 1, msg))
+								continue
 							elif m_idx == 3 and i_idx == 1:
 								global_tui_state["dev_inspect_side"] = global_tui_state.get("active_side", "left")
 								global_tui_state["dev_selected_row"] = 0
@@ -4274,6 +6550,7 @@ class PygameVisualEngine:
 									"cursor_offset": 0,
 									"edit_mode": "NAV",
 									"status_msg": f"Sector Editor Active ({fmt_type}). Arrow keys navigation.",
+									"vfs_handler": h_ed,
 									"buffer": bytearray(h_ed.read_virtual_sector(start_t, start_s))
 								}
 								global_tui_state["menu_mode"] = "PYGAME_EDITOR"
@@ -4333,9 +6610,37 @@ class PygameVisualEngine:
 								global_tui_state["menu_mode"] = "PANELS"
 								pg_rename_disk_wizard(target_side)
 								continue
+							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Format Disk" in items[i_idx]:
+								global_tui_state["menu_mode"] = "PANELS"
+								pg_rename_disk_wizard("left" if m_idx == 0 else "right", do_format=True)
+								continue
 							elif (m_idx == 0 or m_idx == 4) and "Create Image" in items[i_idx]:
 								global_tui_state["menu_mode"] = "PANELS"
 								pg_create_image_wizard("left" if m_idx == 0 else "right")
+								continue
+							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Open Disk in VICE" in items[i_idx]:
+								global_tui_state["menu_mode"] = "PANELS"
+								disk_v = ViceEngine.mounted_disk(global_tui_state["left" if m_idx == 0 else "right"])
+								if disk_v:
+									global_tui_state["command_buffer"] = pg_vice_disk_dialog(disk_v)
+								continue
+							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Switch to C" in items[i_idx]:
+								global_tui_state["menu_mode"] = "PANELS"
+								global_tui_state["command_buffer"] = CPMFileSystem.switch_panel(global_tui_state["left" if m_idx == 0 else "right"])
+								continue
+							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Copy CP/M System" in items[i_idx]:
+								global_tui_state["menu_mode"] = "PANELS"
+								global_tui_state["command_buffer"] = CPMFileSystem.run_copy_system(
+									global_tui_state, "left" if m_idx == 0 else "right", pg_confirm_delete
+								)
+								continue
+							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Recover CMD Image" in items[i_idx]:
+								global_tui_state["menu_mode"] = "PANELS"
+								pg_recovery_dialog("left" if m_idx == 0 else "right")
+								continue
+							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Create Archive" in items[i_idx]:
+								global_tui_state["menu_mode"] = "PANELS"
+								pg_create_archive_wizard("left" if m_idx == 0 else "right")
 								continue
 							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Make Subdir" in items[i_idx]:
 								global_tui_state["menu_mode"] = "PANELS"
@@ -4351,9 +6656,15 @@ class PygameVisualEngine:
 								if dc_warn and not pg_confirm_delete("Warning copying from .G64 to .D64 may result in missing format data inside the .D64 or a non-working .D64. Still proceed?"):
 									global_tui_state["command_buffer"] = "Disk image copy cancelled."
 									continue
+								id_choices = DiskCopyEngine.get_zipcode_id_choices(global_tui_state, src_side)
+								new_id = pg_choose_disk_id(id_choices) if id_choices else None
+								if id_choices and new_id is None:
+									global_tui_state["command_buffer"] = "Disk image copy cancelled."
+									continue
 								_, msg = DiskCopyEngine.execute_disk_copy(
 									global_tui_state, src_side,
-									progress_cb=lambda m: pg_show_copy_progress(1, 1, m)
+									progress_cb=lambda m: pg_show_copy_progress(1, 1, m),
+									disk_id=new_id
 								)
 								dst_side = "right" if src_side == "left" else "left"
 								dst_p = global_tui_state.get(dst_side, {})
@@ -4381,29 +6692,31 @@ class PygameVisualEngine:
 								s_p = global_tui_state[src_side]
 								s_it = s_p["file_list"][s_p["highlight_index"]]
 								def_nm = os.path.splitext(s_it.get("name", "IMPORT"))[0].upper()[:16]
-								p_buf = list(def_nm)
+								form_i = FieldForm()
+								name_field = TextField(def_nm, 16, str.upper, lambda char: char not in '\\/:*?"<>|')
 								px_i, py_i, pw_i, ph_i = char_w * 11, char_h * 9, char_w * 58, char_h * 10
 								chosen_nm = None
 								while True:
+									form_i.start(px_i, px_i + pw_i)
 									pygame.draw.rect(screen, (0, 0, 170), (px_i, py_i, pw_i, ph_i))
 									pygame.draw.rect(screen, (255, 255, 255), (px_i, py_i, pw_i, ph_i), 2)
 									screen.blit(font_obj.render(" IMPORT DISK IMAGE AS NEW PARTITION", True, (255, 255, 85)), (px_i + char_w * 2, py_i + char_h))
 									screen.blit(font_obj.render(f" Source : {s_it.get('name', '')[:38]}", True, (255, 255, 255)), (px_i + char_w * 2, py_i + char_h * 3))
 									pygame.draw.rect(screen, (255, 255, 255), (px_i + char_w * 2, py_i + char_h * 5, pw_i - char_w * 4, char_h))
-									screen.blit(font_obj.render(f" Partition Name: [ {''.join(p_buf):<16} ] ", True, (0, 0, 0)), (px_i + char_w * 2, py_i + char_h * 5))
+									form_i.put_pygame(screen, font_obj, 0, px_i + char_w * 2, py_i + char_h * 5, f" Partition Name: [ {name_field.show(16)}] ", (0, 0, 0), letter_w, char_h, name_field, True)
+									form_i.footer(px_i + char_w * 13, py_i + char_h * 8, " [ENTER] Import | [ESC] Cancel ")
 									screen.blit(font_obj.render(" [ENTER] Import | [ESC] Cancel ", True, (170, 255, 255)), (px_i + char_w * 13, py_i + char_h * 8))
 									pygame.display.flip()
 									aborted_i = False
 									for ev_i in pygame.event.get():
+										ev_i, _ = form_i.read_pygame(ev_i, letter_w, char_h)
 										if ev_i.type == pygame.KEYDOWN:
 											if ev_i.key == pygame.K_ESCAPE:
 												aborted_i = True
-											elif ev_i.key == pygame.K_BACKSPACE and p_buf:
-												p_buf.pop()
 											elif ev_i.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
-												chosen_nm = "".join(p_buf).strip()
-											elif ev_i.unicode and ev_i.unicode.isprintable() and len(p_buf) < 16 and ev_i.unicode not in '\\/:*?"<>|':
-												p_buf.append(ev_i.unicode.upper())
+												chosen_nm = name_field.text.strip()
+											else:
+												name_field.pygame_key(ev_i)
 									if aborted_i or chosen_nm is not None:
 										pygame.event.clear()
 										break
@@ -4417,7 +6730,7 @@ class PygameVisualEngine:
 								global_tui_state["command_buffer"] = msg
 								continue
 
-							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and any(k in items[i_idx] for k in ("Create New Partition", "Delete Partition", "Partition Cleanup")):
+							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and any(k in items[i_idx] for k in ("Create New Partition", "Set Default Partition", "Delete Partition", "Partition Cleanup", "Export partition to Disk image")):
 								sel_txt = items[i_idx]
 								target_side = "left" if m_idx == 0 else "right"
 								t_panel = global_tui_state[target_side]
@@ -4425,13 +6738,33 @@ class PygameVisualEngine:
 								global_tui_state["menu_mode"] = "PANELS"
 								if "Create New Partition" in sel_txt:
 									pg_cmd_partition_wizard(target_side)
+								elif "Set Default Partition" in sel_txt:
+									if not CMDPartitionManager.get_default_choices(t_handler):
+										global_tui_state["command_buffer"] = "ALERT: There is no partition to set as the default yet."
+										continue
+									fl = t_panel.get("file_list", [])
+									hi = t_panel.get("highlight_index", 0)
+									start_id = fl[hi].get("sector") if fl and hi < len(fl) else None
+									new_id = pg_choose_default_partition(t_handler, "SET DEFAULT PARTITION", start_id=start_id)
+									if new_id is None:
+										global_tui_state["command_buffer"] = "Set Default Partition cancelled."
+										continue
+									_, msg = CMDPartitionManager.set_default_partition(t_handler, new_id)
+									FileCopyEngine._refresh_panel_view(t_panel)
+									global_tui_state["command_buffer"] = msg
 								elif "Delete Partition" in sel_txt:
 									fl = t_panel.get("file_list", [])
 									hi = t_panel.get("highlight_index", 0)
 									if fl and hi < len(fl) and fl[hi].get("name") not in ("..", "SYSTEM"):
 										p_item = fl[hi]
 										if pg_confirm_delete(f"Delete partition '{p_item['name']}'?"):
-											_, msg = CMDPartitionManager.delete_partition(t_handler, p_item.get("sector", -1))
+											new_id = None
+											if CMDPartitionManager.needs_new_default(t_handler, p_item.get("sector", -1)):
+												new_id = pg_choose_default_partition(t_handler, f"DELETING THE DEFAULT '{p_item['name']}': CHOOSE A NEW ONE", exclude_id=p_item["sector"])
+												if new_id is None:
+													global_tui_state["command_buffer"] = "Delete cancelled: no new default partition was chosen."
+													continue
+											_, msg = CMDPartitionManager.delete_partition(t_handler, p_item.get("sector", -1), new_id)
 											FileCopyEngine._refresh_panel_view(t_panel)
 											global_tui_state["command_buffer"] = msg
 									else:
@@ -4452,7 +6785,7 @@ class PygameVisualEngine:
 										pygame.draw.rect(screen, (0, 0, 170), (px_e, py_e, pw_e, ph_e))
 										pygame.draw.rect(screen, (255, 255, 255), (px_e, py_e, pw_e, ph_e), 2)
 										screen.blit(font_obj.render(" EXPORT 1541 PARTITION FORMAT", True, (255, 255, 85)), (px_e + char_w * 2, py_e + char_h))
-										screen.blit(font_obj.render(" [D] Standard .D64	 |	[G] GCR .G64  |	 [ESC] ", True, (255, 255, 255)), (px_e + char_w * 2, py_e + char_h * 3))
+										screen.blit(font_obj.render(" [D] Standard .D64  |  [G] GCR .G64  |  [ESC] ", True, (255, 255, 255)), (px_e + char_w * 2, py_e + char_h * 3))
 										pygame.display.flip()
 										while True:
 											for ev_e in pygame.event.get():
@@ -4477,26 +6810,13 @@ class PygameVisualEngine:
 									)
 									global_tui_state["command_buffer"] = msg
 									continue
-
-								elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Rescan Directory" in items[i_idx]:
-									target_side = "left" if m_idx == 0 else "right"
-									t_p = global_tui_state[target_side]
-									global_tui_state["menu_mode"] = "PANELS"
-									if t_p.get("is_in_container") and t_p.get("vfs_handler"):
-										vh = t_p["vfs_handler"]
-										if hasattr(vh, "mount"):
-											vh.mount()
-										if hasattr(vh, "list_directory"):
-											res_fl = vh.list_directory()
-											if isinstance(res_fl, list):
-												vh.file_list = res_fl
-										t_p["file_list"] = getattr(vh, "file_list", [])
-										t_p["free_sectors_count"] = getattr(vh, "free_sectors_count", t_p.get("free_sectors_count", 0))
-										t_p["disk_label_msg"] = getattr(vh, "disk_label_msg", t_p.get("disk_label_msg", ""))
-									else:
-										FileCopyEngine._refresh_panel_view(t_p)
-									global_tui_state["command_buffer"] = f"Rescanned {target_side.upper()} panel."
-									continue
+							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Rescan Directory" in items[i_idx]:
+								target_side = "left" if m_idx == 0 else "right"
+								global_tui_state["menu_mode"] = "PANELS"
+								global_tui_state["command_buffer"] = FileCopyEngine.rescan_panel(
+									global_tui_state[target_side], target_side, pg_confirm_delete
+								)
+								continue
 							elif m_idx == 1 and i_idx == 0:
 								ledger = target_panel.get("file_list", [])
 								h_index = target_panel.get("highlight_index", 0)
@@ -4530,7 +6850,7 @@ class PygameVisualEngine:
 								continue
 							elif m_idx == 1 and i_idx == 1:
 									global_tui_state["menu_mode"] = "PANELS"
-									FileCopyEngine.execute_copy(global_tui_state)
+									FileCopyEngine.execute_copy(global_tui_state, pg_prompt_overwrite)
 									continue
 							elif m_idx == 1 and i_idx == 2:
 								global_tui_state["menu_mode"] = "PANELS"
@@ -4544,10 +6864,15 @@ class PygameVisualEngine:
 								global_tui_state["menu_mode"] = "PANELS"
 								pg_file_info_modal(global_tui_state.get("active_side", "left"))
 								continue
+							elif m_idx == 1 and "Run in VICE" in items[i_idx]:
+								global_tui_state["menu_mode"] = "PANELS"
+								pg_run_in_vice(global_tui_state.get("active_side", "left"))
+								continue
 
 					elif mm_mode == "PYGAME_VIEWER":
 						v_ctx = global_tui_state.get("viewer_runtime_context", {})
 						disp_m = v_ctx.get("display_mode", "PROMPT")
+						v_ctx["notice"] = ""
 						if disp_m == "PROMPT":
 							if event.key == pygame.K_ESCAPE:
 								global_tui_state["menu_mode"] = "PANELS"
@@ -4558,13 +6883,38 @@ class PygameVisualEngine:
 							elif event.key == pygame.K_h:
 								v_ctx["display_mode"] = "HEX"
 								v_ctx["scroll_row"] = 0
+							elif event.key in (pygame.K_b, pygame.K_m):
+								v_ctx["notice"] = ProgramViewEngine.open(v_ctx, "BASIC_LIST" if event.key == pygame.K_b else "ML_LIST")
+							elif event.key == pygame.K_i:
+								v_ctx["notice"] = ProgramViewEngine.import_problem(v_ctx)
+								if not v_ctx["notice"]:
+									done, v_ctx["notice"] = pg_program_file_wizard(v_ctx, False)
+									if done:
+										global_tui_state["command_buffer"] = v_ctx["notice"]
+										global_tui_state["menu_mode"] = "PANELS"
 						else:
 							cur_scroll = v_ctx.get("scroll_row", 0)
 							max_avail = v_ctx.get("max_computed_rows", 1)
 							if event.key == pygame.K_ESCAPE:
 								global_tui_state["menu_mode"] = "PANELS"
+							elif event.key == pygame.K_c and disp_m == "BASIC_LIST":
+								# Lines can take up a different number of rows now, so stay at about the same place
+								v_ctx["magazine"] = not v_ctx.get("magazine", True)
+								v_ctx["max_computed_rows"] = max(1, len(ProgramViewEngine.rows(v_ctx, v_ctx["program_width"])))
+								v_ctx["scroll_row"] = cur_scroll * v_ctx["max_computed_rows"] // max(1, max_avail)
+							elif event.key == pygame.K_c and disp_m == "ML_LIST":
+								ProgramViewEngine.next_text_codes(v_ctx)
+							elif event.key == pygame.K_e and disp_m == "BASIC_LIST":
+								_, v_ctx["notice"] = pg_program_file_wizard(v_ctx, True)
+							elif event.key == pygame.K_HOME:
+								v_ctx["scroll_row"] = 0
+							elif event.key == pygame.K_END:
+								v_ctx["scroll_row"] = max(0, max_avail - (20 if disp_m == "HEX" else 21))
 							elif event.key == pygame.K_c:
 								v_ctx["lowercase_toggle"] = not v_ctx.get("lowercase_toggle", True)
+							elif event.key in (pygame.K_8, pygame.K_KP8) and disp_m in ("ASCII", "PETSCII"):
+								v_ctx["columns"] = 40 if v_ctx.get("columns", 40) == 80 else 80
+								v_ctx["scroll_row"] = 0
 							elif event.key == pygame.K_UP:
 								v_ctx["scroll_row"] = max(0, cur_scroll - 1)
 							elif event.key == pygame.K_DOWN:
@@ -4657,14 +7007,7 @@ class PygameVisualEngine:
 							TUIController.process_scrolling_movement(active_panel, "DOWN", (24, 80))
 					elif event.key == pygame.K_ESCAPE:
 						if active_panel.get("is_in_container"):
-							active_panel["current_path"] = active_panel.get("backed_host_path", os.getcwd())
-							active_panel["file_list"] = HostSystemScanner.scan_directory(active_panel["current_path"])
-							active_panel["free_space_msg"] = TUIController.get_host_free_space_string(active_panel["current_path"])
-							active_panel["is_in_container"] = False
-							active_panel["vfs_handler"] = None
-							active_panel["disk_label_msg"] = None
-							active_panel["highlight_index"] = 0
-							active_panel["top_visible_row"] = 0
+							SharedVFSController.leave_container(active_panel)
 							global_tui_state["command_buffer"] = "VFS Dropped: Returned cleanly to host filesystem views."
 						continue
 					elif event.key in [pygame.K_RETURN, pygame.K_KP_ENTER]:
@@ -4680,6 +7023,342 @@ class PygameVisualEngine:
 		pygame.display.quit()
 
 
+
+# ----------------------------------------------------------------------------
+# MODULE: src/01_core/04_relengine.py
+# ----------------------------------------------------------------------------
+
+class RELData(bytes):
+	"""The records of a REL file. Behaves like plain bytes, and also carries the record length."""
+	record_len = 0
+	raw_name = b""
+
+	@classmethod
+	def make(cls, data, record_len, raw_name=b""):
+		out = cls(data)
+		out.record_len, out.raw_name = int(record_len), bytes(raw_name)
+		return out
+
+
+class RELEngine:
+	"""Shared REL (relative) file support for every writable CBM disk driver.
+
+	A REL file has a record length in its directory entry, and besides its data a chain of side sectors: an index with the
+	place of every data block. One side sector lists 120 blocks, and 6 of them make a group:
+	  0-1 link    2 number in the group    3 record length    4-15 places of the group's side sectors    16-255 data blocks
+	The 1541 and 1571 allow one group. The 1581 and CMD drives allow 126, all linked into one chain, with a super side
+	sector in front:  0-1 first side sector    2 $FE    3-254 first side sector of every group
+	On a PC, REL files are kept as .R00 files, the format of the C64 emulators: "C64File", 0, 16 bytes name, 0, record
+	length, and then the records.
+	"""
+	R00_SIGNATURE = b"C64File\x00"
+	BLOCKS_PER_SIDE = 120
+	SIDES_PER_GROUP = 6
+
+	# --- READING ---------------------------------------------------------------------------------
+
+	@staticmethod
+	def is_rel(item):
+		return str(item.get("type_display", "")).upper().strip("<*") == "REL"
+
+	@staticmethod
+	def record_length(item):
+		"""The record length of a REL file in a disk image or archive, or 0 if it is not known."""
+		meta = item.get("vfs_meta") or {}
+		slot = meta.get("raw_slot") or b""
+		length = int(slot[21] if len(slot) > 21 else meta.get("record_len") or 0)
+		return length if length <= 254 else 0
+
+	@classmethod
+	def parse_r00(cls, file_name, data):
+		"""Returns the records of an .R00 to .R99 file as RELData, or None if it is not such a file."""
+		if not re.search(r"\.r\d\d$", str(file_name).lower()) or data[:8] != cls.R00_SIGNATURE or len(data) < 26 or not 1 <= data[25] <= 254:
+			return None
+		return RELData.make(data[26:], data[25], data[8:24].split(b"\x00")[0].rstrip(b"\xa0"))
+
+	@classmethod
+	def build_r00(cls, raw_name, data):
+		return cls.R00_SIGNATURE + bytes(raw_name[:16]).ljust(16, b"\x00") + bytes((0, data.record_len)) + bytes(data)
+
+	# --- SIDE SECTORS ----------------------------------------------------------------------------
+
+	@classmethod
+	def count_sides(cls, data_blocks, with_super):
+		return (data_blocks + cls.BLOCKS_PER_SIDE - 1) // cls.BLOCKS_PER_SIDE + (1 if with_super else 0)
+
+	@classmethod
+	def sides_in_total(cls, total_blocks, first_block):
+		"""How many of a REL file's blocks in a Lynx archive are side sectors. They come first there."""
+		with_super = first_block[:1] == b"\xfe"
+		return (total_blocks - with_super + cls.BLOCKS_PER_SIDE) // (cls.BLOCKS_PER_SIDE + 1) + with_super
+
+	@classmethod
+	def build_sides(cls, data_chain, side_chain, record_len, with_super):
+		"""Returns the 256 bytes of every side sector, in the order of side_chain."""
+		out = []
+		sides = side_chain[1:] if with_super else side_chain
+		if with_super:
+			groups = b"".join(bytes(ts) for ts in sides[:: cls.SIDES_PER_GROUP])
+			out.append((bytes(sides[0]) + b"\xfe" + groups).ljust(256, b"\x00"))
+		for index in range(len(sides)):
+			blocks = data_chain[index * cls.BLOCKS_PER_SIDE : (index + 1) * cls.BLOCKS_PER_SIDE]
+			first = index - index % cls.SIDES_PER_GROUP
+			group = b"".join(bytes(ts) for ts in sides[first : first + cls.SIDES_PER_GROUP]).ljust(12, b"\x00")
+			link = bytes(sides[index + 1]) if index + 1 < len(sides) else bytes((0, 15 + len(blocks) * 2))
+			head = link + bytes((index - first, record_len)) + group
+			out.append((head + b"".join(bytes(ts) for ts in blocks)).ljust(256, b"\x00"))
+		return out
+
+	@staticmethod
+	def whole_records(data):
+		"""Fills up a last record that is not complete. A file without any record gets one empty record."""
+		if not data:
+			return RELData.make(b"\xff".ljust(data.record_len, b"\x00"), data.record_len, data.raw_name)
+		missing = -len(data) % data.record_len
+		return RELData.make(bytes(data) + bytes(missing), data.record_len, data.raw_name) if missing else data
+
+	# --- WRITING ---------------------------------------------------------------------------------
+
+	@staticmethod
+	def has_super(handler):
+		return handler.format_type in ("D81", "DNP")
+
+	@classmethod
+	def blocks_needed(cls, handler, data):
+		blocks = max(1, (len(cls.whole_records(data)) + 253) // 254)
+		return blocks + cls.count_sides(blocks, cls.has_super(handler))
+
+	@classmethod
+	def size_problem(cls, handler, data):
+		"""Says why a REL file can never be stored on this kind of disk, or returns "" if it can."""
+		groups = 126 if cls.has_super(handler) else 1
+		limit = cls.BLOCKS_PER_SIDE * cls.SIDES_PER_GROUP * groups
+		blocks = (len(cls.whole_records(data)) + 253) // 254
+		return f"REL files can have {limit} blocks at most on this disk type, and this one has {blocks}." if blocks > limit else ""
+
+	@classmethod
+	def write_file(cls, handler, filename, data):
+		"""Writes RELData as a REL file. Every sector is reserved before anything is written, so a disk that is
+		too full is left untouched."""
+		fmt = handler.format_type
+		if getattr(handler, "read_only", False):
+			return (False, f"ERROR: Target {fmt} image is read-only.")
+		problem = cls.size_problem(handler, data)
+		if problem:
+			return (False, f"ERROR: {problem}")
+		layout = GEOSEngine._layout(handler)
+		if not layout:
+			return (False, "ERROR: REL files can't be written to this disk type.")
+		data = cls.whole_records(data)
+		needed = cls.blocks_needed(handler, data)
+		slot_pos = GEOSEngine._find_dir_slot(handler, layout)
+		if not slot_pos:
+			return (False, "ERROR: Max file names reached.")
+		chain = GEOSEngine._reserve(handler, layout, needed)
+		if not chain:
+			return (False, f"ERROR: Disk full ({needed} blocks needed). '{filename}' was not copied.")
+		with_super = cls.has_super(handler)
+		side_count = cls.count_sides((len(data) + 253) // 254, with_super)
+		data_chain, side_chain = chain[:-side_count], chain[-side_count:]
+		writes = list(GEOSEngine._chain_sectors(data_chain, data))
+		writes += [(*ts, raw) for ts, raw in zip(side_chain, cls.build_sides(data_chain, side_chain, data.record_len, with_super))]
+
+		name = str(filename).upper()[:16].encode("ascii", "replace")
+		slot = bytearray(30)
+		slot[0] = 0x84
+		slot[1:3] = bytes(data_chain[0])
+		slot[3:19] = name.ljust(16, b"\xA0")
+		slot[19:21] = bytes(side_chain[0])
+		slot[21] = data.record_len
+		slot[28], slot[29] = needed & 0xFF, needed >> 8
+		failure = GEOSEngine._commit(handler, layout, writes, slot_pos, slot)
+		if fmt == "D64":
+			handler.mount()
+		else:
+			listed = handler.list_directory()
+			if isinstance(listed, list):
+				handler.file_list = listed
+		return (False, failure) if failure else (True, f"SUCCESS: Copied REL '{name.decode('ascii')}' ({needed} blocks) to {fmt}.")
+
+# ----------------------------------------------------------------------------
+# MODULE: src/01_core/04_textfield.py
+# ----------------------------------------------------------------------------
+
+class TextField:
+	"""A line of text that is being typed, with a cursor that can be anywhere in it. Both screen modes use it."""
+	TEXT_KEYS = {
+		8: "BACKSPACE", 127: "BACKSPACE", 263: "BACKSPACE", 260: "LEFT", 261: "RIGHT", 262: "HOME", 330: "DELETE",
+	}
+
+	def __init__(self, text="", limit=16, change=None, allowed=None, wide=False):
+		"""change: turns a typed character into the one to use, such as str.upper. allowed: tells if a character
+		can be used. wide: letters outside of plain ASCII can be typed in text mode too."""
+		self.limit, self.change, self.allowed, self.wide = limit, change, allowed, wide
+		self._bytes = b""
+		self.text = text
+
+	@property
+	def text(self):
+		return "".join(self._chars)
+
+	@text.setter
+	def text(self, value):
+		self._chars = list(value)
+		self.at, self.top = len(self._chars), 0
+
+	def set_limit(self, limit):
+		"""Changes the longest length, and shortens the text to it."""
+		self.limit = limit
+		del self._chars[limit:]
+		self.at = min(self.at, len(self._chars))
+
+	def insert(self, text):
+		for char in text:
+			char = self.change(char) if self.change else char
+			if len(self._chars) < self.limit and char.isprintable() and (not self.allowed or self.allowed(char)):
+				self._chars.insert(self.at, char)
+				self.at += 1
+
+	def press(self, key):
+		"""Moves the cursor or deletes a character."""
+		if key == "LEFT":
+			self.at = max(0, self.at - 1)
+		elif key == "RIGHT":
+			self.at = min(len(self._chars), self.at + 1)
+		elif key == "HOME":
+			self.at = 0
+		elif key == "END":
+			self.at = len(self._chars)
+		elif key == "BACKSPACE" and self.at:
+			self.at -= 1
+			del self._chars[self.at]
+		elif key == "DELETE":
+			del self._chars[self.at : self.at + 1]
+
+	def show(self, width):
+		"""Returns the part of the text that fits, followed by one more place for the cursor behind the last character."""
+		self.top = max(0, min(self.top, self.at, len(self._chars) - width))
+		self.top = max(self.top, self.at - width)
+		return "".join(self._chars[self.top : self.top + width + 1]).ljust(width + 1)
+
+	def text_key(self, key):
+		"""Handles a key from curses. Returns False if it means nothing in a text field."""
+		name = self.TEXT_KEYS.get(key)
+		for curses_name, meaning in (("KEY_BACKSPACE", "BACKSPACE"), ("KEY_LEFT", "LEFT"), ("KEY_RIGHT", "RIGHT"), ("KEY_HOME", "HOME"), ("KEY_END", "END"), ("KEY_DC", "DELETE")):
+			if key == getattr(curses, curses_name, None):
+				name = meaning
+		if name:
+			self.press(name)
+		elif 32 <= key <= 126:
+			self.insert(chr(key))
+		elif self.wide and os.name == "nt" and 160 <= key <= 255:
+			self.insert(chr(key))
+		elif self.wide and os.name != "nt" and 128 <= key <= 255: # Letters such as é arrive byte by byte
+			self._bytes = (self._bytes + bytes([key]))[-4:]
+			try:
+				self.insert(self._bytes.decode("utf-8"))
+			except UnicodeDecodeError:
+				return True
+		else:
+			return False
+		self._bytes = b""
+		return True
+
+	def pygame_key(self, event):
+		"""Handles a key from Pygame. Returns False if it means nothing in a text field."""
+		name = {
+			pygame.K_BACKSPACE: "BACKSPACE", pygame.K_DELETE: "DELETE", pygame.K_LEFT: "LEFT",
+			pygame.K_RIGHT: "RIGHT", pygame.K_HOME: "HOME", pygame.K_END: "END",
+		}.get(event.key)
+		if event.key == pygame.K_v and getattr(event, "mod", 0) & (pygame.KMOD_CTRL | pygame.KMOD_META):
+			try: # Pasting, as every terminal can do in text mode
+				self.insert(pygame.scrap.get_text())
+			except Exception:
+				pass
+		elif event.unicode and event.unicode.isprintable(): # First, as the number pad gives digits with these keys
+			self.insert(event.unicode)
+		elif name:
+			self.press(name)
+		else:
+			return False
+		return True
+
+
+class FieldForm:
+	"""Remembers where the lines of a pop-up are, so that they can be clicked. Both screen modes use it.
+	Columns and rows are counted in characters in text mode, and in pixels in Pygame."""
+	def __init__(self):
+		self.start(0, 0)
+
+	def start(self, left, right):
+		"""Call this before the lines are drawn again."""
+		self.left, self.right, self.lines, self.foot = left, right, [], None
+
+	def put_text(self, stdscr, row, x, y, text, attr, field=None, active=False):
+		"""Draws a line in text mode. row: what a click on it gives, or None. A field is shown behind "[ "."""
+		stdscr.addstr(y, x, text, attr)
+		start = text.index("[ ") + 2 if field else 0
+		if row is not None:
+			self.lines.append((row, x, y, text, field, start))
+		if field and active:
+			at = start + field.at - field.top
+			if at < len(text):
+				stdscr.addstr(y, x + at, text[at], curses.color_pair(4) | curses.A_BOLD)
+
+	def put_pygame(self, screen, font, row, x, y, text, color, letter_w, char_h, field=None, active=False):
+		"""Draws a line in Pygame."""
+		screen.blit(font.render(text, True, color), (x, y))
+		start = text.index("[ ") + 2 if field else 0
+		if row is not None:
+			self.lines.append((row, x, y, text, field, start))
+		if field and active:
+			at = start + field.at - field.top
+			if at < len(text):
+				pygame.draw.rect(screen, (0, 0, 170), (x + at * letter_w, y, letter_w, char_h))
+				screen.blit(font.render(text[at], True, (255, 255, 255)), (x + at * letter_w, y))
+
+	def footer(self, x, y, text):
+		self.foot = (x, y, text)
+
+	def click(self, x, y, letter_w=1, char_h=1):
+		"""Puts the cursor where a field was clicked. Returns (row or None, key or None) for the pop-up."""
+		if not self.left <= x < self.right:
+			return None, None
+		if self.foot and self.foot[1] <= y < self.foot[1] + char_h:
+			return None, EditorMouse.label_key(self.foot[2], (x - self.foot[0]) // letter_w)
+		for row, left, top, text, field, start in self.lines:
+			if not top <= y < top + char_h:
+				continue
+			column = (x - left) // letter_w
+			if field:
+				if start <= column <= text.rindex("]"):
+					field.at = min(len(field.text), field.top + column - start)
+			elif "< " in text and " >" in text: # The arrows around a choice
+				if abs(column - text.index("< ")) <= 1:
+					return row, "LEFT"
+				if abs(column - text.rindex(" >") - 1) <= 1:
+					return row, "RIGHT"
+			return row, None
+		return None, None
+
+	def read_text(self, stdscr):
+		"""Waits for a key in text mode. Returns (key or -1, clicked row or None)."""
+		key = EditorMouse.text_getch(stdscr)
+		if key != getattr(curses, "KEY_MOUSE", 409):
+			return key, None
+		place = EditorMouse.text_click()
+		if not place:
+			return -1, None
+		row, label = self.click(*place)
+		return {"ESC": 27, "ENTER": 10, "TAB": 9, "LEFT": curses.KEY_LEFT, "RIGHT": curses.KEY_RIGHT}.get(label, -1), row
+
+	def read_pygame(self, event, letter_w, char_h):
+		"""Turns a click into a key event if it means one. Returns (event, clicked row or None)."""
+		if event.type != pygame.MOUSEBUTTONDOWN or event.button != 1:
+			return event, None
+		row, label = self.click(*event.pos, letter_w, char_h)
+		key = {"ESC": pygame.K_ESCAPE, "ENTER": pygame.K_RETURN, "TAB": pygame.K_TAB, "LEFT": pygame.K_LEFT, "RIGHT": pygame.K_RIGHT}.get(label)
+		return (pygame.event.Event(pygame.KEYDOWN, key=key, unicode="", mod=0) if key else event), row
 
 # ----------------------------------------------------------------------------
 # MODULE: src/01_core/04_tuibameditorrenderer.py
@@ -4716,7 +7395,7 @@ class TUIBAMEditorRenderer:
 		editor_free_blocks = bam_mgr.count_free_blocks(use_historical=False)
 
 		# 1. Top Header Rows
-		stdscr.addstr(1, 2, f"CBM HARDWARE BAM EDITOR  |  FORMAT: {fmt_type}  |	 CONTAINER: {archive_name[:35]}", curses.A_BOLD)
+		stdscr.addstr(1, 2, f"CBM HARDWARE BAM EDITOR  |  FORMAT: {fmt_type}  |  CONTAINER: {archive_name[:35]}", curses.A_BOLD)
 		stdscr.addstr(2, 2, f"POSITION: Track {cur_t:>3} / Sector {cur_s:>3}", curses.A_NORMAL)
 		
 		disk_str = f"DISK FREE: {disk_free_blocks:<4}"
@@ -4729,7 +7408,7 @@ class TUIBAMEditorRenderer:
 		stdscr.addstr(4, 2, "=" * (max_x - 4))
 		
 		# 2. Track Column Headers (Ensures absolute 5-character structural column blocks spacing!)
-		header_row = "Sec	"
+		header_row = "Sec   "
 		for col_idx in range(8):
 			t_num = left_t + col_idx
 			if t_num <= max_t:
@@ -4769,7 +7448,20 @@ class TUIBAMEditorRenderer:
 				
 				stdscr.addstr(6 + v_row, x_pos, display_token, attr)
 
-		stdscr.addstr(max_y - 2, 4, "CONTROLS: ARROWS/WASD = Move | SPACE = Toggle | R = Reverse | W = Write | Q/ESC = Exit", curses.A_DIM)
+		# 4. Scroll bars, right of and below the grid
+		bar_x, bar_y = 51, 6 + view_height
+		ctx.pop("mouse_grid", None)
+		if view_height >= 3 and bar_x < max_x - 1:
+			EditorMouse.bam_grid(ctx, 10, 6, 5, 1, 8, view_height, bar_x, bar_y, 1, 1, slack=1)
+			vertical, horizontal = EditorMouse.bam_bars(ctx)
+			thumb, size = EditorMouse.thumb(vertical)
+			for y in range(6, bar_y):
+				mark = "▲" if y == 6 else "▼" if y == bar_y - 1 else "█" if thumb <= y < thumb + size else "░"
+				stdscr.addstr(y, bar_x, mark)
+			thumb, size = EditorMouse.thumb(horizontal)
+			stdscr.addstr(bar_y, 10, "◄" + "".join("█" if thumb <= x < thumb + size else "░" for x in range(11, 49)) + "►")
+
+		stdscr.addstr(max_y - 2, 4, "CONTROLS: ARROWS/MOUSE = Move | SPACE = Toggle | R = Reverse | W = Write | Q/ESC = Exit"[: max(0, max_x - 5)], curses.A_DIM)
 		stdscr.refresh()
 
 
@@ -4802,8 +7494,13 @@ class TUIController:
 	def extract_vfs_file_bytes(handler_instance, track, sector):
 		payload_bytes = bytearray()
 		lt, ls = track, sector
-		while lt != 0:
-			sec_data = handler_instance.read_virtual_sector(lt, ls)
+		followed = set()  # A damaged or protected disk can have a chain that never ends
+		while lt != 0 and (lt, ls) not in followed:
+			followed.add((lt, ls))
+			try:
+				sec_data = handler_instance.read_virtual_sector(lt, ls)
+			except IndexError: # The chain of a damaged file leads off the disk: keep what was read so far
+				break
 			if not sec_data:
 				break
 			nt, ns = int(sec_data[0]), int(sec_data[1])
@@ -4860,7 +7557,7 @@ class TUIController:
 					for r in range(box_h - 2):
 						stdscr.addstr(start_y + 1 + r, start_x + 1, " " * (box_w - 2))
 					
-					stdscr.addstr(start_y + 2, start_x + 4, "⚠️	 CRITICAL DESTRUCTION WARNING!	⚠️", curses.A_BOLD)
+					stdscr.addstr(start_y + 2, start_x + 4, "⚠️  CRITICAL DESTRUCTION WARNING!  ⚠️", curses.A_BOLD)
 					stdscr.addstr(start_y + 4, start_x + 4, "Overwrite ALL mode eliminates downstream safety prompts.")
 					stdscr.addstr(start_y + 5, start_x + 6, "Confirm permanent replacement action? (Y/N): ", curses.A_BOLD)
 					stdscr.attroff(curses.color_pair(3))
@@ -4989,17 +7686,27 @@ class TUIDropDownMenu:
 			if show_sector_editor:
 				handler = true_panel.get("vfs_handler")
 				fmt = getattr(handler, "format_type", "HOST") if handler else "HOST"
-				menu_items = [" Rescan Directory ", " View Sector Editor ", " View BAM Editor "]
+				menu_items = [" Rescan Directory ", " View Sector Editor "]
+				if fmt in DiskValidatorEngine.SUPPORTED_FORMATS: # Archives have no block map
+					menu_items.append(" View BAM Editor ")
 				if fmt == "G64":
 					menu_items.append(" View GCR Stream ")
 				if fmt == "D81":
 					menu_items.append(" Create 1581 Partition ")
 			else:
 				menu_items = [" Rescan Directory "]
+			cpm_label = CPMFileSystem.switch_label(true_panel)
+			if cpm_label:
+				menu_items.append(cpm_label)
+				if CPMFileSystem.boot_source(global_tui_state, current_view_side):
+					menu_items.append(" Copy CP/M System from Other Panel ")
 			if ImageCreatorEngine.is_panel_writable(true_panel):
 				menu_items.append(" Create Image ")
+				menu_items.append(" Create Archive ")
+			if RecoveryDialog.can_recover(true_panel):
+				menu_items.append(" Recover CMD Image ")
 			if CMDPartitionManager.is_cmd_pt_view(true_panel):
-				menu_items.extend([" Create New Partition ", " Delete Partition ", " Partition Cleanup "])
+				menu_items.extend([" Create New Partition ", " Set Default Partition ", " Delete Partition ", " Partition Cleanup "])
 			show_exp, show_imp, _, imp_lbl = DiskCopyEngine.get_partition_xfer_menu_state(global_tui_state, "left" if menu_idx == 0 else "right")
 			if show_exp:
 				menu_items.append(" Export partition to Disk image ")
@@ -5014,8 +7721,14 @@ class TUIDropDownMenu:
 				menu_items.append(" Validate Disk ")
 			if RenameEngine.can_rename_disk_header(true_panel):
 				menu_items.append(" Rename Disk / ID ")
+			if ImageCreatorEngine.can_format_disk(true_panel):
+				menu_items.append(" Format Disk ")
+			if ViceEngine.enabled() and ViceEngine.mounted_disk(true_panel):
+				menu_items.append(" Open Disk in VICE ")
 		elif menu_idx == 1:
 			menu_items = [" View File ", " Copy File ", " Rename ", " Delete ", " File Info "]
+			if ViceEngine.enabled():
+				menu_items.append(" Run in VICE ")
 		elif menu_idx == 2:
 			menu_items = [" Mount Archive ", " Run Script Macro "]
 		elif menu_idx == 3:
@@ -5086,11 +7799,17 @@ class TUIDropDownMenu:
 		curr_override = config.get("override_cmd_hd_max_size", False)
 		curr_disable_del_warn = config.get("disable_file_delete_warning", False)
 
+		curr_vice = bool(config.get("vice_support", False))
+		form = FieldForm()
+		path_field = TextField(str(config.get("vice_path", "") or ""), 400, wide=True)
+		vice_seen, vice_note = None, (False, "")
+
 		orig_size_str = str(config.get("custom_cmd_hd_size_str", "8G")).strip().upper()
-		size_input_buffer = list(orig_size_str)
+		size_field = TextField(orig_size_str, 8, str.upper, lambda char: char.isdigit() or char in "MGB")
 		active_row_idx = 0
 
 		while True:
+			form.start(start_x, start_x + box_w)
 			stdscr.attron(curses.color_pair(4))
 			for r in range(box_h):
 				curr_y = start_y + r
@@ -5112,33 +7831,47 @@ class TUIDropDownMenu:
 			t1 = "[X]" if curr_ext else "[ ]"
 			r1 = f" {t1} Respect CBM file name extensions (.prg/.seq) "
 			s1 = curses.color_pair(3) if active_row_idx == 1 else curses.color_pair(4)
-			stdscr.addstr(start_y + 6, start_x + 4, f"{r1:<{box_w - 8}}", s1)
+			stdscr.addstr(start_y + 5, start_x + 4, f"{r1:<{box_w - 8}}", s1)
 
 			r2 = f" [ ] Default Fallback Filetype Selector: < {curr_type} > "
 			s2 = curses.color_pair(3) if active_row_idx == 2 else curses.color_pair(4)
-			stdscr.addstr(start_y + 8, start_x + 4, f"{r2:<{box_w - 8}}", s2)
+			stdscr.addstr(start_y + 6, start_x + 4, f"{r2:<{box_w - 8}}", s2)
 
 			t3 = "[X]" if curr_override else "[ ]"
 			r3 = f" {t3} Override CMD-HD Max Size Setting "
 			s3 = curses.color_pair(3) if active_row_idx == 3 else curses.color_pair(4)
-			stdscr.addstr(start_y + 10, start_x + 4, f"{r3:<{box_w - 8}}", s3)
+			stdscr.addstr(start_y + 7, start_x + 4, f"{r3:<{box_w - 8}}", s3)
 
-			curr_buffer_str = "".join(size_input_buffer)
-			cursor_prompt = "_" if active_row_idx == 4 else " "
-			r4 = f"		↳ Target Disk Image Max Size: [ {curr_buffer_str}{cursor_prompt} ] "
+			r4 = f"     ↳ Target Disk Image Max Size: [ {size_field.show(8)}] "
 			s4 = curses.color_pair(3) if active_row_idx == 4 else curses.color_pair(4)
 			if not curr_override:
-				stdscr.addstr(start_y + 11, start_x + 4, f"{r4:<{box_w - 8}}", curses.A_DIM | s4)
+				stdscr.addstr(start_y + 8, start_x + 4, f"{r4:<{box_w - 8}}", curses.A_DIM | s4)
 			else:
-				stdscr.addstr(start_y + 11, start_x + 4, f"{r4:<{box_w - 8}}", s4)
+				form.put_text(stdscr, 4, start_x + 4, start_y + 8, f"{r4:<{box_w - 8}}", s4, size_field, active_row_idx == 4)
 
-			help_text = "Accepts 'G' or 'GB' for gigabytes and 'MB' for megabytes."
-			stdscr.addstr(start_y + 13, start_x + 4, f"{help_text:<{box_w - 8}}", curses.color_pair(4) | curses.A_DIM)
+			help_text = "     Accepts 'G' or 'GB' for gigabytes and 'MB' for megabytes."
+			stdscr.addstr(start_y + 9, start_x + 4, f"{help_text:<{box_w - 8}}", curses.color_pair(4) | curses.A_DIM)
 
 			t5 = "[X]" if curr_disable_del_warn else "[ ]"
 			r5 = f" {t5} Disable file delete warning "
 			s5 = curses.color_pair(3) if active_row_idx == 5 else curses.color_pair(4)
-			stdscr.addstr(start_y + 15, start_x + 4, f"{r5:<{box_w - 8}}", s5)
+			stdscr.addstr(start_y + 11, start_x + 4, f"{r5:<{box_w - 8}}", s5)
+
+			vice_path = path_field.text
+			if vice_seen != (curr_vice, vice_path): # Looking for the files on every key press would be slow on a network drive
+				vice_seen = (curr_vice, vice_path)
+				vice_note = ViceEngine.status(vice_path) if curr_vice else (False, "")
+			for row_v, y_v, text_v in (
+				(6, 13, f" {'[X]' if curr_vice else '[ ]'} VICE emulator support "),
+				(7, 14, f"     ↳ Path: [ {path_field.show(43)}] "),
+				(8, 15, "     ↳ [ Browse... ] "),
+			):
+				attr_v = curses.color_pair(3) if active_row_idx == row_v else curses.color_pair(4)
+				form.put_text(
+					stdscr, row_v, start_x + 4, start_y + y_v, f"{text_v:<{box_w - 8}}", attr_v if row_v == 6 or curr_vice else attr_v | curses.A_DIM,
+					path_field if row_v == 7 else None, active_row_idx == 7,
+				)
+			stdscr.addstr(start_y + 16, start_x + 4, f"       {vice_note[1]}"[:box_w - 8].ljust(box_w - 8), curses.color_pair(4) | (0 if vice_note[0] else curses.A_BOLD))
 
 			footer_text = " [UP/DN] Move │ [ENTER/SPACE] Toggle/Edit │ [Q/ESC] Save & Exit "
 			footer_x = start_x + ((box_w - len(footer_text)) // 2)
@@ -5147,10 +7880,12 @@ class TUIDropDownMenu:
 			stdscr.attroff(curses.color_pair(4))
 			stdscr.refresh()
 
-			popup_key = stdscr.getch()
+			popup_key = EditorMouse.text_getch(stdscr)
 			if popup_key == getattr(curses, "KEY_MOUSE", 409):
 				try:
 					_, mx, my, _, bstate = curses.getmouse()
+					if "press" not in EditorMouse.text_kinds(bstate):
+						continue
 					import time
 					now_m = time.monotonic()
 					if (now_m - global_tui_state.get("_last_settings_click_ts", 0.0)) < 0.25:
@@ -5158,14 +7893,20 @@ class TUIDropDownMenu:
 					global_tui_state["_last_settings_click_ts"] = now_m
 					row_map = {
 						start_y + 4: 0,
-						start_y + 6: 1,
-						start_y + 8: 2,
-						start_y + 10: 3,
-						start_y + 11: 4,
-						start_y + 15: 5,
+						start_y + 5: 1,
+						start_y + 6: 2,
+						start_y + 7: 3,
+						start_y + 8: 4,
+						start_y + 11: 5,
+						start_y + 13: 6,
 					}
+					if curr_vice:
+						row_map.update({start_y + 14: 7, start_y + 15: 8})
 					if start_x <= mx < start_x + box_w and my in row_map:
 						active_row_idx = row_map[my]
+						form.click(mx, my) # Puts the cursor where a text was clicked
+						if active_row_idx in (4, 7):
+							continue
 						popup_key = 10
 					elif my == start_y + 18 or not (start_x <= mx < start_x + box_w and start_y <= my < start_y + box_h):
 						popup_key = 27
@@ -5174,10 +7915,17 @@ class TUIDropDownMenu:
 				except Exception:
 					continue
 
+			# In the path field, all letters belong to the path
+			if active_row_idx == 7 and path_field.text_key(popup_key):
+				continue
+			setting_rows = 9 if curr_vice else 7
+
 			if popup_key in [27, ord('q'), ord('Q')]:
+				if curr_mode == "PETSCII" and pygame is None and not tui_offer_pygame_install(stdscr, global_tui_state):
+					curr_mode = "STANDARD"
 				global_tui_state["visual_mode"] = curr_mode
 
-				raw_final_str = "".join(size_input_buffer).strip().upper()
+				raw_final_str = size_field.text.strip().upper()
 				if not raw_final_str:
 					raw_final_str = "8G"
 
@@ -5212,24 +7960,19 @@ class TUIDropDownMenu:
 					"custom_cmd_hd_size_str": raw_final_str,
 					"custom_cmd_hd_blocks_value": computed_blocks,
 					"disable_file_delete_warning": curr_disable_del_warn,
+					"vice_support": curr_vice,
+					"vice_path": vice_path.strip(),
 				}
 				ConfigurationManager.save_application_settings(saved_payload)
 				break
 
 			elif popup_key in [curses.KEY_UP, ord('w'), ord('W')]:
-				active_row_idx = (active_row_idx - 1) % 6
+				active_row_idx = (active_row_idx - 1) % setting_rows
 			elif popup_key in [curses.KEY_DOWN, ord('s'), ord('S')]:
-				active_row_idx = (active_row_idx + 1) % 6
-
-			elif active_row_idx == 4 and curr_override and (popup_key in [8, 127, 263, curses.KEY_BACKSPACE] or (0 <= popup_key < 256 and chr(popup_key) in ['\x08', '\x7f'])):
-				if size_input_buffer:
-					size_input_buffer.pop()
+				active_row_idx = (active_row_idx + 1) % setting_rows
 
 			elif active_row_idx == 4 and curr_override:
-				is_digit = (48 <= popup_key <= 57)
-				is_valid_alpha = (popup_key in [ord('m'), ord('M'), ord('g'), ord('G'), ord('b'), ord('B')])
-				if (is_digit or is_valid_alpha) and len(size_input_buffer) < 8:
-					size_input_buffer.append(chr(popup_key).upper())
+				size_field.text_key(popup_key)
 
 			elif popup_key in (10, 13, 32):
 				if active_row_idx == 0:
@@ -5242,6 +7985,10 @@ class TUIDropDownMenu:
 					curr_override = not curr_override
 				elif active_row_idx == 5:
 					curr_disable_del_warn = not curr_disable_del_warn
+				elif active_row_idx == 6:
+					curr_vice = not curr_vice
+				elif active_row_idx == 8:
+					path_field.text = tui_browse_vice(stdscr, vice_path) or vice_path
 
 
 	@staticmethod
@@ -5270,8 +8017,8 @@ class TUIDropDownMenu:
 			h_no_se = getattr(handler, "no_sector_editor", False) if handler else False
 
 			rows = [
-				("Target Panel Side", f"< {inspect_side.upper()} >	(Press ENTER/SPACE to switch)", True),
-				("panel['is_in_container']", str(p.get("is_in_container", False)), True),
+				("Target Panel Side", f"< {inspect_side.upper()} >  (Press ENTER/SPACE to switch)", True),
+				("panel['is_in_container']", str(p.get("is_in_container", False)), False),
 				("panel['read_only_container']", str(p.get("read_only_container", False)), True),
 				("panel['no_sector_editor']", str(p.get("no_sector_editor", False)), True),
 				("handler.read_only", str(h_ro), handler is not None),
@@ -5316,7 +8063,7 @@ class TUIDropDownMenu:
 			elif key in (10, 13, curses.KEY_ENTER, ord(' ')):
 				if selected_row == 0:
 					inspect_side = "right" if inspect_side == "left" else "left"
-				elif selected_row in (1, 2, 3):
+				elif selected_row in (2, 3): # Changing is_in_container by hand would leave the panel half mounted
 					k = toggle_keys[selected_row - 1]
 					p[k] = not bool(p.get(k, False))
 				elif selected_row == 4 and handler is not None:
@@ -5375,15 +8122,15 @@ class TUIGCRViewerRenderer:
 		stream_len = len(raw_stream)
 
 		# 1. Paint Top Dashboard Control Rows
-		stdscr.addstr(1, 2, f"LOW-LEVEL MAGNETIC GCR TRACK STREAM VIEWER  |	 CONTAINER: {archive_name[:35]}", curses.A_BOLD)
+		stdscr.addstr(1, 2, f"LOW-LEVEL MAGNETIC GCR TRACK STREAM VIEWER  |  CONTAINER: {archive_name[:35]}", curses.A_BOLD)
 		
 		# FIXED: Formats track_num safely as a float string layout property to cleanly showcase .5 entries!
 		track_str = f"{track_num:.1f}"
-		stdscr.addstr(2, 2, f"PHYSICAL TRACK: {track_str:>4}   |   STREAM SIZE: {stream_len:<5} Bytes	|	VIEW OFFSET: ${scroll_off:04X} / {scroll_off}", curses.A_NORMAL)
+		stdscr.addstr(2, 2, f"PHYSICAL TRACK: {track_str:>4} | STREAM SIZE: {stream_len:<5} Bytes | VIEW OFFSET: ${scroll_off:04X} / {scroll_off}", curses.A_NORMAL)
 		stdscr.addstr(3, 2, "=" * (max_x - 4))
 		
 		# Column index guide layout line
-		stdscr.addstr(4, 2, "Addr	00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F	  ASCII", curses.A_UNDERLINE)
+		stdscr.addstr(4, 2, "Addr   00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F   ASCII", curses.A_UNDERLINE)
 
 		# empty data stream guard display check
 		if stream_len == 0:
@@ -5426,11 +8173,11 @@ class TUIGCRViewerRenderer:
 					stdscr.addstr(5 + row, 59 + col, ascii_char)
 				else:
 					# Pad empty spacing trails
-					stdscr.addstr(5 + row, 9 + (col * 3), "	  ")
+					stdscr.addstr(5 + row, 9 + (col * 3), "   ")
 					stdscr.addstr(5 + row, 59 + col, " ")
 
 		# 3. Print Help Instructions Footer Line
-		stdscr.addstr(max_y - 2, 2, "CONTROLS: ARROWS/WASD = Scroll | PGUP/PGDN = Quick Jump | +/- = Shift Tracks | Q/ESC = Exit", curses.A_DIM)
+		stdscr.addstr(max_y - 2, 2, "ARROWS/WASD = Scroll | PGUP/PGDN = Jump | +/- = Shift Tracks | Q/ESC = Exit", curses.A_DIM)
 		stdscr.refresh()
 
 
@@ -5513,7 +8260,7 @@ class TUIRenderer:
 				clean_hdr = re.sub(r'\x1b\[[0-9;]*m', '', str(header_string))
 				max_lbl_w = max(1, width - 8)
 				stdscr.addstr(4, start_col + 2, clean_hdr[:max_lbl_w])
-				stdscr.addstr(4, start_col + width - 6, "Blks")
+				stdscr.addstr(4, start_col + width - 6, getattr(state_dict.get("vfs_handler"), "size_heading", "Blks"))
 			# =========================================================================
 			stdscr.attroff(curses.color_pair(5) if is_active else curses.color_pair(1))
 			stdscr.attron(theme)
@@ -5546,7 +8293,7 @@ class TUIRenderer:
 			# a virtual container disk, it wraps the clean filename string inside your 
 			# double quotes, and then turns all underlines back into visual empty spaces!
 			# =========================================================================
-			if is_container_path:
+			if is_container_path and not getattr(state_dict.get("vfs_handler"), "has_pc_names", False):
 				# 1. Directly wrap true CBM file entries inside authentic double quotes
 				if not item["is_directory"] and clean_name != "..":
 					clean_name = f'"{clean_name}"'
@@ -5579,6 +8326,9 @@ class TUIRenderer:
 				stdscr.addstr(display_y, start_col + int(width * 0.65), f"{t_label:<4}")
 				stdscr.addstr(display_y, start_col + (width - 10), f"{item['size_display']:>8}")
 				stdscr.attron(theme)
+			if item.get("is_default_partition"):
+				is_hi = is_active and file_idx == idx_highlight
+				stdscr.addstr(display_y, start_col + 1, ">", curses.color_pair(3) if is_hi else theme)
 		# FIXED: Safe inline dictionary verification prevents state variable blocking on initial system boots
 		# FIXED: Direct object reference lookup bypasses frame refresh dictionary overwrites completely
 		is_vfs = state_dict.get("is_in_container", False)
@@ -5592,9 +8342,12 @@ class TUIRenderer:
 			
 		sel_cnt = sum(1 for f in files if f.get("selected") and f.get("name") not in ("..", "SYSTEM"))
 		sel_prefix = f" [{sel_cnt} SEL]" if sel_cnt > 0 else ""
-		free_msg = f"{sel_prefix} {free_sectors} BLOCKS FREE " if is_vfs else f"{sel_prefix} {state_dict.get('free_space_msg', '0B FREE')}"
+		free_msg = f"{sel_prefix} {getattr(handler, 'free_label', '') or f'{free_sectors} BLOCKS FREE'} " if is_vfs else f"{sel_prefix} {state_dict.get('free_space_msg', '0B FREE')}"
 		if len(free_msg) < width - 4:
 			stdscr.addstr(panel_bottom_row, start_col + width - len(free_msg) - 2, free_msg)
+		def_lbl = f" {CMDPartitionManager.get_default_label(handler)} " if is_vfs and handler else ""
+		if def_lbl.strip() and len(def_lbl) + len(free_msg) <= width - 4:
+			stdscr.addstr(panel_bottom_row, start_col + 2, def_lbl)
 		
 	@staticmethod
 	def draw_footer_hotkeys(stdscr, max_rows, max_cols):
@@ -5667,6 +8420,7 @@ class TUISectorEditorRenderer:
 		max_rows, max_cols = stdscr.getmaxyx()
 		stdscr.erase()
 		if max_cols < 80 or max_rows < 32:
+			editor_state.pop("mouse_areas", None)
 			stdscr.clear()
 			stdscr.addstr(0, 0, " RESOLUTION WARNING: Terminal size must be at least 80x32 characters for the editor.")
 			stdscr.refresh()
@@ -5733,8 +8487,11 @@ class TUISectorEditorRenderer:
 		stdscr.addstr(25, 0, "├" + "─" * (max_cols - 2) + "┤")
 
 		stdscr.addstr(26, 2, " COMMAND MENU ACTIONS: ", curses.A_BOLD)
-		stdscr.addstr(26, 26, "[R] Read Sector │ [W] Write Sector │ [J] Context Jump (T/S vectors)")
-		stdscr.addstr(27, 4, "[+] Forward Next │ [-] Backward Prev │ [T] Type Text │ [@] Change Hex Byte")
+		options_1 = "[R] Read Sector │ [W] Write Sector │ [J] Context Jump (T/S vectors)"
+		options_2 = "[+] Forward Next │ [-] Backward Prev │ [T] Type Text │ [@] Change Hex Byte"
+		stdscr.addstr(26, 26, options_1)
+		stdscr.addstr(27, 4, options_2)
+		EditorMouse.sector_areas(editor_state, 7, 58, 7, 1, 1, [(26, 26, options_1), (4, 27, options_2)])
 		stdscr.addstr(28, 4, "[Q] Quit (Exit Editor / Return cleanly to dual explorer panel dashboard panes)")
 
 		stdscr.attron(curses.color_pair(5))
@@ -5763,6 +8520,7 @@ class D64FileSystemPlugin(BaseVFSHandler):
 		mem_stream = PreloadedBufferBlockStream(self.payload)
 		# ... (rest of your existing mount logic continues below safely)
 		sub_h = D64FileSystemHandler(mem_stream, self.archive_name)
+		self.low_level_handler = sub_h  # Listing GEOS files reads sectors too
 		b_info = sub_h.get_bam_state()
 		
 		self.file_list = [{
@@ -5771,7 +8529,7 @@ class D64FileSystemPlugin(BaseVFSHandler):
 		}]
 		if b_info:
 			# Isolate and clean the raw 4-character ID tracking string from your b_info model
-			raw_id_block = str(b_info.get("disk_id", "	  ")).strip().upper()
+			raw_id_block = str(b_info.get("disk_id", "    ")).strip().upper()
 			
 			# Slice the 4 characters cleanly: first 2 are the ID, last 2 are the DOS version code!
 			# For example, if raw_id_block is "412A", this yields id_part="41" and dos_part="2A"
@@ -5786,8 +8544,11 @@ class D64FileSystemPlugin(BaseVFSHandler):
 			self.free_sectors_count = b_info.get("blocks_free", 0)
 			
 			lt, ls = b_info["next_track"], b_info["next_sector"]
-			while lt != 0:
-				sec_data = sub_h.read_virtual_sector(lt, ls)
+			followed = set()  # A damaged or protected disk can have a chain that never ends
+			while lt != 0 and (lt, ls) not in followed:
+				followed.add((lt, ls))
+				# The directory of a CP/M disk can hold anything: a link to a place that doesn't exist ends it
+				sec_data = sub_h.get_raw_block(lt, ls) if ls < ImageGeometryRegistry.get_sectors_in_track("D64", lt) else None
 				if not sec_data:
 					break
 				nt, ns = int(sec_data[0]), int(sec_data[1])
@@ -5802,7 +8563,7 @@ class D64FileSystemPlugin(BaseVFSHandler):
 					tgt_t, tgt_s = int(slot[1]), int(slot[2])
 					c_nm = PETSCIIDecoder.decode_name(slot[3:19])
 					b_cnt = struct.unpack("<H", slot[28:30])[0]
-					t_lbl = "PRG" if act_t == 0x02 else "SEQ" if act_t == 0x01 else "DEL" if act_t == 0x00 else "???"
+					t_lbl = GEOSEngine.file_label(self, slot) or ("PRG" if act_t == 0x02 else "SEQ" if act_t == 0x01 else "USR" if act_t == 0x03 else "REL" if act_t == 0x04 else "DEL" if act_t == 0x00 else "???")
 					self.file_list.append({
 							"name": c_nm, "is_directory": False, "is_virtual_container": False,
 							"type_display": t_lbl, "size_display": f"{b_cnt}B",
@@ -5815,7 +8576,6 @@ class D64FileSystemPlugin(BaseVFSHandler):
 				if nt == 0 or (nt == 0x00 and ns == 0xFF):
 					break
 				lt, ls = nt, ns
-		self.low_level_handler = sub_h
 	
 	def check_sector_free_status(self, track, sector):
 		"""Natively checks the raw 1541 allocation bitmask inside Track 18, Sector 0 
@@ -5863,7 +8623,10 @@ class D64FileSystemPlugin(BaseVFSHandler):
 		
 	def read_virtual_sector(self, track, sector):
 		"""Passes the sector read request straight down to the 1541 DOS engine."""
-		return self.low_level_handler.read_virtual_sector(track, sector)
+		try:
+			return self.low_level_handler.read_virtual_sector(track, sector)
+		except IndexError: # The image is cut short: a missing sector reads as empty, as on the other disk types
+			return bytearray(256)
 		
 	def write_virtual_sector(self, track, sector, raw_bytes):
 		"""Production-grade sector modifier with integrated Data Change Guard.
@@ -5982,6 +8745,7 @@ class D64FileSystemPlugin(BaseVFSHandler):
 			bam_mgr = BAMManager(self)
 			cur_t = int(vfs_meta_node.get("track", 0))
 			cur_s = int(vfs_meta_node.get("sector", 0))
+			GEOSEngine.free_linked_chains(self, bam_mgr, vfs_meta_node.get("raw_slot"))
 			visited = set()
 
 			while cur_t != 0 and (cur_t, cur_s) not in visited:
@@ -6154,6 +8918,15 @@ class D64FileSystemPlugin(BaseVFSHandler):
 		self.mount()
 		return (True, f"SUCCESS: Copied '{clean_cbm}' ({blocks_needed} blocks) to D64.")
 
+	def is_geos_formatted(self):
+		return GEOSEngine.is_disk_formatted(self)
+
+	def write_geos_file(self, filename, cvt_bytes, convert_disk=False):
+		"""Writes a .CVT stream as a native GEOS GSEQ/VLIR file, optionally GEOS-formatting the disk first."""
+		result = GEOSEngine.write_file(self, filename, cvt_bytes, convert_disk)
+		self.mount()
+		return result
+
 class D64FileSystemHandler(BaseContainerHandler):
 	"""Virtual 1541 DOS driver overlay."""
 	def __init__(self, vfs_stream, archive_name):
@@ -6293,7 +9066,7 @@ class G64FileSystemPlugin(BaseVFSHandler):
 		self.format_type = "G64"
 		self.file_list = []
 		self.free_sectors_count = 0
-		self.disk_label_msg = "0 \"G64 IMAGE		\" ID 2A"
+		self.disk_label_msg = "0 \"G64 IMAGE       \" ID 2A"
 		# On-demand virtual sector cache pool dictionary (track, sector -> 256 bytes)
 		self.virtual_sector_cache_pool = {}
 		
@@ -6653,7 +9426,9 @@ class G64FileSystemPlugin(BaseVFSHandler):
 		curr_t, curr_s = 18, 1
 		free_count = 0
 		
-		while curr_t != 0:
+		followed = set()  # A damaged or protected disk can have a chain that never ends
+		while curr_t != 0 and (curr_t, curr_s) not in followed:
+			followed.add((curr_t, curr_s))
 			sec_data = self.read_virtual_sector(curr_t, curr_s)
 			if not sec_data or len(sec_data) < 2:
 				break
@@ -6669,6 +9444,7 @@ class G64FileSystemPlugin(BaseVFSHandler):
 				type_flags = ft_raw & 0x0F
 				t_lbl = "PRG" if type_flags == 2 else "SEQ" if type_flags == 1 else "USR" if type_flags == 3 else "REL" if type_flags == 4 else "DEL"
 				
+				t_lbl = GEOSEngine.file_label(self, slot) or t_lbl
 				if ft_raw & 0x40: t_lbl = f"<{t_lbl}"
 				if not (ft_raw & 0x80): t_lbl = f"*{t_lbl}"
 					
@@ -6760,6 +9536,7 @@ class G64FileSystemPlugin(BaseVFSHandler):
 		bam_mgr = BAMManager(self)
 		cur_t = int(vfs_meta_node.get("track", 0))
 		cur_s = int(vfs_meta_node.get("sector", 0))
+		GEOSEngine.free_linked_chains(self, bam_mgr, vfs_meta_node.get("raw_slot"))
 		visited = set()
 
 		while cur_t > 0 and (cur_t, cur_s) not in visited:
@@ -6787,6 +9564,15 @@ class G64FileSystemPlugin(BaseVFSHandler):
 
 		self.list_directory()
 		return True
+
+	def is_geos_formatted(self):
+		return GEOSEngine.is_disk_formatted(self)
+
+	def write_geos_file(self, filename, cvt_bytes, convert_disk=False):
+		"""Writes a .CVT stream as a native GEOS GSEQ/VLIR file, optionally GEOS-formatting the disk first."""
+		result = GEOSEngine.write_file(self, filename, cvt_bytes, convert_disk)
+		self.list_directory()
+		return result
 
 	def write_file(self, filename, raw_bytes, file_type="PRG"):
 		"""Writes a flat CBM file (PRG/SEQ/USR) into a formatted G64 image via GCR sector re-encoding."""
@@ -7218,6 +10004,7 @@ class D71FileSystemPlugin(BaseVFSHandler):
 					elif type_flags == 3: type_lbl = "USR"
 					elif type_flags == 4: type_lbl = "REL"
 					else: type_lbl = "DEL"
+					type_lbl = GEOSEngine.file_label(self, entry_bytes) or type_lbl
 					
 					if (ftype_raw & 0x80):
 						type_lbl = type_lbl
@@ -7335,6 +10122,7 @@ class D71FileSystemPlugin(BaseVFSHandler):
 		bam_mgr = BAMManager(self)
 		cur_t = int(vfs_meta_node.get("track", 0))
 		cur_s = int(vfs_meta_node.get("sector", 0))
+		GEOSEngine.free_linked_chains(self, bam_mgr, vfs_meta_node.get("raw_slot"))
 		visited = set()
 
 		while cur_t > 0 and (cur_t, cur_s) not in visited:
@@ -7362,6 +10150,15 @@ class D71FileSystemPlugin(BaseVFSHandler):
 
 		self.file_list = self.list_directory()
 		return True
+
+	def is_geos_formatted(self):
+		return GEOSEngine.is_disk_formatted(self)
+
+	def write_geos_file(self, filename, cvt_bytes, convert_disk=False):
+		"""Writes a .CVT stream as a native GEOS GSEQ/VLIR file, optionally GEOS-formatting the disk first."""
+		result = GEOSEngine.write_file(self, filename, cvt_bytes, convert_disk)
+		self.file_list = self.list_directory()
+		return result
 
 	def write_file(self, filename, raw_bytes, file_type="PRG"):
 		"""Writes a flat CBM file (PRG/SEQ/USR) into the double-sided D71 image with interleave + fallback."""
@@ -7834,7 +10631,9 @@ class D81FileSystemPlugin(BaseVFSHandler):
 			active_dir_s = 3
 			
 			slot_injected = False
-			while active_dir_t != 0:
+			followed = set()  # A damaged or protected disk can have a chain that never ends
+			while active_dir_t != 0 and (active_dir_t, active_dir_s) not in followed:
+				followed.add((active_dir_t, active_dir_s))
 				dir_sector = bytearray(self.read_virtual_sector(active_dir_t, active_dir_s))
 				if len(dir_sector) < 256:
 					break
@@ -7941,6 +10740,52 @@ class D81FileSystemPlugin(BaseVFSHandler):
 				
 		return final_eligible_matrix
 
+	def get_partition_sectors(self, slot):
+		"""Returns every (track, sector) owned by a CBM partition directory slot, in linear order."""
+		start_t, start_s = int(slot[1]), int(slot[2])
+		if not (1 <= start_t <= 80 and start_s < 40):
+			return []
+		count = struct.unpack("<H", slot[28:30])[0]
+		# A 1581 stores the full sector count, but create_1581_partition_sectors leaves out the partition's
+		# own directory track. Its header is recognisable: 00 FF where a real 1581 links to the directory.
+		header = self.read_virtual_sector(start_t, 0)
+		if start_s == 0 and header[0:2] == b"\x00\xFF" and header[25:27] == b"3D":
+			count += 40
+		first = self.get_d81_linear_sector_index(start_t, start_s)
+		return [(idx // 40 + 1, idx % 40) for idx in range(first, min(first + count, 3200))]
+
+	def iter_directory_slots(self, dir_t, scope=None):
+		"""Yields each used 32-byte slot of the directory on dir_t, never leaving scope (a set of sectors)."""
+		cur = (int(dir_t), 3)
+		visited = set()
+		while 1 <= cur[0] <= 80 and cur[1] < 40 and cur not in visited and (scope is None or cur in scope):
+			visited.add(cur)
+			sec = self.read_virtual_sector(*cur)
+			for off in range(2, 256, 32):
+				if sec[off] != 0x00:
+					yield sec[off : off + 32]
+			cur = (int(sec[0]), int(sec[1]))
+
+	def find_partition_scope(self, dir_t):
+		"""Returns the set of sectors owned by the partition starting on dir_t (nested ones included), or None."""
+		pending = [(40, None)]
+		seen = set()
+		while pending:
+			parent_t, scope = pending.pop(0)
+			if parent_t in seen:
+				continue
+			seen.add(parent_t)
+			for slot in self.iter_directory_slots(parent_t, scope):
+				if (slot[0] & 0x07) != 5 or slot[2] != 0:
+					continue
+				sectors = set(self.get_partition_sectors(slot))
+				if not sectors or (scope is not None and not sectors <= scope):
+					continue
+				if slot[1] == dir_t:
+					return sectors
+				pending.append((int(slot[1]), sectors))
+		return None
+
 	def list_directory(self):
 		"""Traces standard 1581 directory linkages dynamically across subdirectories [1.13]."""
 		# Forcefully pull our newly shifted dynamic directory track from the state matrix
@@ -7956,7 +10801,9 @@ class D81FileSystemPlugin(BaseVFSHandler):
 				"type_display": "UP-DIR", "size_display": " ", "modify_time_str": " -- -- -- "
 			})
 			
-		while curr_t != 0:
+		followed = set()  # A damaged or protected disk can have a chain that never ends
+		while curr_t != 0 and (curr_t, curr_s) not in followed:
+			followed.add((curr_t, curr_s))
 				
 			# DYNAMIC OVERRIDE: Force the sector reader to pull from curr_t instead of hardcoded track maps!
 			sec_data = self.read_virtual_sector(curr_t, curr_s)
@@ -7987,6 +10834,7 @@ class D81FileSystemPlugin(BaseVFSHandler):
 				else:
 					t_lbl = "PRG" if core_type == 2 else "SEQ" if core_type == 1 else "USR" if core_type == 3 else "REL" if core_type == 4 else "DEL"
 					
+				t_lbl = GEOSEngine.file_label(self, slot) or t_lbl
 				if ft_raw & 0x40: t_lbl = f"<{t_lbl}"
 				if not (ft_raw & 0x80): t_lbl = f"*{t_lbl}"
 					
@@ -8035,7 +10883,7 @@ class D81FileSystemPlugin(BaseVFSHandler):
 			if bam_sector_1 and len(bam_sector_1) >= 256 and bam_sector_2 and len(bam_sector_2) >= 256:
 				# PASS A: Tracks 1 to 40 are stored on Sector 1, starting at byte 16 [1.13]
 				for t in range(1, 41):
-					if t == 40: 
+					if t in (40, header_t):
 						continue  # Skip directory track capacity counting [1.13]
 					# Calculate the 6-byte stride block offset for this track [1.13]
 					off = 16 + ((t - 1) * 6)
@@ -8045,6 +10893,8 @@ class D81FileSystemPlugin(BaseVFSHandler):
 
 				# PASS B: Tracks 41 to 80 are stored on Sector 2, starting at byte 16 [1.13]
 				for t in range(41, 81):
+					if t == header_t:
+						continue
 					# Track 41 maps to relative index 0 inside Sector 2 [1.13]
 					off = 16 + ((t - 41) * 6)
 					if off < len(bam_sector_2):
@@ -8171,16 +11021,12 @@ class D81FileSystemPlugin(BaseVFSHandler):
 		is_cbm_part = bool(vfs_meta_node.get("is_1581_partition")) or (len(raw_slot) >= 1 and (raw_slot[0] & 0x0F) == 0x05)
 
 		if is_cbm_part and cur_t > 0:
-			# 1581 CBM sub-partition: slot[28:30] holds (total_tracks - 1) * 40 free blocks
-			blk_cnt = struct.unpack("<H", raw_slot[28:30])[0] if len(raw_slot) >= 30 else 0
-			total_tracks = max(1, (blk_cnt // 40) + 1)
-			end_t = min(80, cur_t + total_tracks - 1)
-			for trk in range(cur_t, end_t + 1):
-				if trk == 40 or trk == dir_t:
-					continue
-				for sec in range(40):
+			# A partition has no sector chain: free its whole sector range, which includes everything inside it
+			for trk, sec in self.get_partition_sectors(raw_slot):
+				if trk != 40 and trk != dir_t:
 					bam_mgr.free_sector(trk, sec)
 		else:
+			GEOSEngine.free_linked_chains(self, bam_mgr, vfs_meta_node.get("raw_slot"))
 			visited = set()
 			while cur_t > 0 and (cur_t, cur_s) not in visited:
 				if cur_t > 80:
@@ -8207,6 +11053,15 @@ class D81FileSystemPlugin(BaseVFSHandler):
 
 		self.list_directory()
 		return True
+
+	def is_geos_formatted(self):
+		return GEOSEngine.is_disk_formatted(self)
+
+	def write_geos_file(self, filename, cvt_bytes, convert_disk=False):
+		"""Writes a .CVT stream as a native GEOS GSEQ/VLIR file, optionally GEOS-formatting the disk first."""
+		result = GEOSEngine.write_file(self, filename, cvt_bytes, convert_disk)
+		self.list_directory()
+		return result
 
 	def write_file(self, filename, raw_bytes, file_type="PRG"):
 		"""Writes a flat CBM file (PRG/SEQ/USR) into a D81 root or CBM sub-partition with interleave + fallback."""
@@ -8364,203 +11219,151 @@ class D81FileSystemPlugin(BaseVFSHandler):
 # ----------------------------------------------------------------------------
 
 class LNXFileSystemPlugin(BaseVFSHandler):
-	"""Dynamic Broker Adapter parsing legacy Commodore Lynx (.LNX) archives 
-	utilizing a robust, line-ending agnostic text parser and a pretend 
-	256-byte sector-buffered memory layout chassis.
+	"""Read-only driver for Commodore Lynx (.lnx) archives and their self-dissolving form (.sdl).
+
+	Lynx: usually a small BASIC program first, then " DIRBLOCKS  SIGNATURE" and the number of files, then for each file
+	its name, number of blocks, type, record length (REL files only) and the bytes used in the last block plus one.
+	Each of these ends in a CR. The files follow from block DIRBLOCKS on, each starting in a new 254-byte block.
+
+	SDL (Self Dissolving Lynx, by Will Corley): a program of 878 bytes, then the number of files, then for each file the
+	length of its name, the name as "NAME,P,W", and the addresses where it starts and ends in memory, high byte first.
 	"""
+	TYPE_NAMES = {"P": "PRG", "S": "SEQ", "U": "USR", "R": "REL"}
+	SDL_PROGRAM_SIZE = 878
+	SDL_LOAD_ADDRESS = 0x0801
+
+	@classmethod
+	def _parse_lynx(cls, data):
+		"""Returns ([(raw name, type letter, offset, size, blocks, record length), ...], offset of the first file), or None if this is not a Lynx archive."""
+		basic_end = data.find(b"\x00\x00\x00\r", 0, 1024)
+		pos = basic_end + 4 if basic_end >= 0 else 0
+
+		def next_field():
+			nonlocal pos
+			end = data.find(b"\r", pos)
+			if end < 0:
+				raise ValueError
+			field, pos = data[pos:end], end + 1
+			return field
+
+		def next_number():
+			text = next_field().strip(b" ")
+			if not text.isdigit():
+				raise ValueError
+			return int(text)
+
+		try:
+			title = next_field().split()
+			if len(title) < 2 or not title[0].isdigit():
+				return None
+			data_start = int(title[0]) * 254
+			count = next_number()
+		except ValueError:
+			return None
+
+		entries, block = [], 0
+		try:
+			for index in range(count):
+				raw_name, blocks = next_field(), next_number()
+				type_letter = next_field().strip(b" ").decode("latin-1").upper()[:1]
+				record_len = next_number() if type_letter == "R" else 0
+				before = pos
+				try:
+					last_used = next_number()
+					if pos > data_start:
+						raise ValueError
+				except ValueError:
+					# Old Lynx versions leave this out for the last file, and Ultimate Lynx 3 for REL files.
+					# Ultimate Lynx 3 also ends the archive at a REL file, so files after it are listed but missing.
+					if index != count - 1 and type_letter != "R":
+						raise
+					last_used, pos = 255, before
+				# The side sectors of a REL file come first, and the number of blocks includes them
+				offset = data_start + block * 254
+				sides = RELEngine.sides_in_total(blocks, data[offset : offset + 1]) if record_len and blocks else 0
+				size = (blocks - sides - 1) * 254 + last_used - 1 if blocks > sides else 0
+				entries.append((raw_name, type_letter, offset + sides * 254, max(0, size), blocks, record_len))
+				block += blocks
+		except ValueError:
+			raise ValueError("The Lynx (.lnx) directory is damaged.") from None
+		if pos > data_start:
+			raise ValueError("The Lynx (.lnx) directory is damaged.")
+		return entries, data_start
+
+	@classmethod
+	def _parse_sdl(cls, data):
+		"""Same result as _parse_lynx, for the self-dissolving form."""
+		pos = cls.SDL_PROGRAM_SIZE
+		if data[:2] != b"\x01\x08" or len(data) <= pos:
+			return None
+		count = data[pos]
+		pos += 1
+		entries = []
+		for _ in range(count):
+			name_len = data[pos] if pos < len(data) else 0
+			full_name, addresses = data[pos + 1 : pos + 1 + name_len], data[pos + 1 + name_len : pos + 5 + name_len]
+			pos += name_len + 5
+			raw_name, sep, mode = full_name.rpartition(b",")
+			raw_name, sep2, type_part = raw_name.rpartition(b",")
+			if len(addresses) < 4 or not sep2 or mode.upper() != b"W" or type_part.upper() not in (b"P", b"S", b"U"):
+				return None
+			start, end = (addresses[i] * 256 + addresses[i + 1] - cls.SDL_LOAD_ADDRESS + 2 for i in (0, 2))
+			if start < 0 or end < start:
+				return None
+			entries.append((raw_name, type_part.decode("latin-1").upper(), start, end - start, max(1, (end - start + 253) // 254), 0))
+		if not entries or entries[0][2] < pos:
+			return None
+		return entries, entries[0][2]
+
 	def mount(self):
 		self.default_dir_track = 1
 		self.default_dir_sector = 0
 		self.max_tracks_limit = 255
-		self.no_sector_editor = False  # Enabled! The sector buffer mapping makes low-level viewing 100% stable
+		self.no_sector_editor = False
 		self.disk_label_msg = "0 LYNX VIRTUAL DISK"
 		self.read_only = True
-		
 		self.file_list = [{
 			"name": "..", "is_directory": True, "is_virtual_container": False,
 			"type_display": "UP-DIR", "size_display": " ", "modify_time_str": " -- -- -- "
 		}]
-		
-		# --- PHASE 1: PARSE METADATA VIA THE UNIVERSAL BYTE-SPLIT CORE ---
-		payload_len = len(self.payload)
-		basic_end = self.payload.find(b'\x00\x00\x00')
-		if basic_end == -1: 
-			return
-			
-		header_offset = basic_end + 3
-		
-		# Isolate text-only index list safely at the byte-level to preserve PETSCII symbols
-		text_segment = self.payload[header_offset : header_offset + 6400]
-		
-		# Universally agnostic byte-splitter: Split by CR, LF, or CR+LF dynamically
-		lines = []
-		current_line = bytearray()
-		for b in text_segment:
-			if b == 13 or b == 10:	# CR or LF markers
-				if current_line:
-					lines.append(bytes(current_line))
-					current_line = bytearray()
-			else:
-				current_line.append(b)
-		if current_line:
-			lines.append(bytes(current_line))
-			
-		if len(lines) < 2: 
-			return
-			
-		# Dynamically discover the file count line integer signature parameter
-		num_files = 0
-		current_line_idx = 1
-		
-		while current_line_idx < len(lines):
-			val_str = lines[current_line_idx].decode('latin-1', errors='ignore').strip()
-			if val_str.isdigit():
-				num_files = int(val_str)
-				current_line_idx += 1  # Advance past the file count to the first record line
-				break
-			current_line_idx += 1
-			
-		if num_files == 0:
-			return
-			
-		file_metadata = []
-		
-		# Extract the 4-line metadata blocks exactly matching your authentic hardware hex dump sequence!
-		for _ in range(num_files):
-			if current_line_idx + 3 >= len(lines): 
-				break
-				
-			raw_name_bytes = lines[current_line_idx]
-			clean_name = PETSCIIDecoder.decode_name(raw_name_bytes).replace("_", " ").strip()
-			clean_name = clean_name.replace('\xa0', '').strip()
-			
-			blocks_str = lines[current_line_idx + 1].decode('latin-1', errors='ignore').strip()
-			ftype_raw = lines[current_line_idx + 2].decode('latin-1', errors='ignore').strip().upper()
-			last_block_bytes_str = lines[current_line_idx + 3].decode('latin-1', errors='ignore').strip()
-			
-			# Maps abbreviated 1-letter labels to standard 1541 format codes cleanly
-			if ftype_raw.startswith('P'):
-				type_lbl = "PRG"
-			elif ftype_raw.startswith('S'):
-				type_lbl = "SEQ"
-			elif ftype_raw.startswith('U'):
-				type_lbl = "USR"
-			elif ftype_raw.startswith('R'):
-				type_lbl = "REL"
-			else:
-				type_lbl = ftype_raw if ftype_raw else "PRG"
-				
-			try:
-				blocks = int(blocks_str) if blocks_str.isdigit() else 0
-				last_bytes_val = int(last_block_bytes_str) if last_block_bytes_str.isdigit() else 0
-				
-				if blocks > 0:
-					total_bytes = (254 * (blocks - 1)) + (last_bytes_val - 1)
-				else:
-					total_bytes = 0
-			except Exception:
-				blocks = 0
-				total_bytes = 0
 
-			file_metadata.append({
-				"name": clean_name, 
-				"type": type_lbl,
-				"bytes": total_bytes,
-				"raw_blocks": blocks
-			})
-			current_line_idx += 4
+		data = bytes(self.payload)
+		parsed = self._parse_lynx(data) or self._parse_sdl(data)
+		if not parsed:
+			raise ValueError("Not a valid Lynx (.lnx or .sdl) archive.")
+		entries, data_start = parsed
 
-		# Lynx archives align file data to 254-byte CBM block boundaries using the directory block count
-		raw_text_end = header_offset
-		for line_byte_node in lines[:current_line_idx]:
-			raw_text_end += len(line_byte_node) + 1
-
-		dir_blocks = 0
-		if lines:
-			hdr_tokens = lines[0].decode('latin-1', errors='ignore').strip().split()
-			if hdr_tokens and hdr_tokens[0].isdigit():
-				dir_blocks = int(hdr_tokens[0])
-
-		aligned_by_header = dir_blocks * 254
-		# Ensure data_start_offset is aligned to a 254-byte block boundary >= raw_text_end
-		ceil_254 = ((raw_text_end + 253) // 254) * 254
-		data_start_offset = aligned_by_header if aligned_by_header >= raw_text_end else ceil_254
-
-		# Structural emergency alignment guard bounds checker parameter
-		if data_start_offset >= payload_len:
-			return
-
-		# --- PHASE 2: GENERATE THE MOCK 256-BYTE DRIVE SECTOR MAPS ---
+		# Present the files as linked 254-byte blocks for the sector viewer
 		self.virtual_disk_sectors = []
-		idx = data_start_offset
-		
-		while idx < payload_len:
-			chunk = self.payload[idx : idx + 254]
-			if not chunk: 
-				break
-				
-			if len(chunk) < 254:
-				chunk = chunk + b"\x00" * (254 - len(chunk))
-				
-			sector_buffer = bytearray(256)
-			next_sector_idx = len(self.virtual_disk_sectors) + 1
-			
-			sector_buffer[0] = 1   
-			sector_buffer[1] = next_sector_idx & 0xFF 
-			sector_buffer[2:256] = chunk
-			self.virtual_disk_sectors.append(sector_buffer)
-			idx += 254
-			
+		for idx in range(data_start, len(data), 254):
+			sector = bytearray(256)
+			sector[0], sector[1] = 1, (len(self.virtual_disk_sectors) + 1) & 0xFF
+			chunk = data[idx : idx + 254]
+			sector[2 : 2 + len(chunk)] = chunk
+			self.virtual_disk_sectors.append(sector)
 		if self.virtual_disk_sectors:
-			self.virtual_disk_sectors[-1][0] = 0x00
-			self.virtual_disk_sectors[-1][1] = 0xFF
+			self.virtual_disk_sectors[-1][0:2] = b"\x00\xff"
 
-		# --- PHASE 3: BIND EXTRACTED FILE ENTRIES TO PANEL DIRECTORY VIEWS ---
-		current_sector_offset = 0
-		
-		for item in file_metadata:
-			start_t = 1
-			start_s = current_sector_offset
-			
+		for raw_name, type_letter, offset, size, blocks, record_len in entries:
 			self.file_list.append({
-				"name": item["name"], 
-				"is_directory": False, 
+				"name": PETSCIIDecoder.decode_name(raw_name).replace("_", " ").strip() or "NONAME",
+				"is_directory": False,
 				"is_virtual_container": False,
-				"type_display": item["type"], 
-				"size_display": str(item["raw_blocks"]),
-				"vfs_meta": {"sector": start_s, "blocks": item["raw_blocks"], "bytes": item["bytes"]}
+				"type_display": self.TYPE_NAMES.get(type_letter, "PRG"),
+				"size_display": str(blocks),
+				"vfs_meta": {"sector": (offset - data_start) // 254, "blocks": blocks, "bytes": size, "offset": offset, "raw_name": raw_name, "record_len": record_len},
 			})
-			
-			current_sector_offset += item["raw_blocks"]
-		# --- End of the mount method block pass ---
-		try:
-			pass
-		except Exception:
-			pass
 
-	# FIXED: Do NOT delete these remaining methods below! They drive your File Viewer and Sector Editors!
 	def read_virtual_sector(self, track, sector):
-		"""Natively queries the fake sector-buffered storage grid using standard T/S coordinates."""
-		block_index = sector
-		if 0 <= block_index < len(self.virtual_disk_sectors):
-			return bytearray(self.virtual_disk_sectors[block_index])
+		if 0 <= sector < len(self.virtual_disk_sectors):
+			return bytearray(self.virtual_disk_sectors[sector])
 		return bytearray(256)
 
 	def extract_file_bytes(self, vfs_meta_node):
-		"""Extracts raw file payload bytes natively by walking our virtual sector chains."""
-		file_bytes = bytearray()
-		start_sector = vfs_meta_node.get("sector", 0)
-		total_blocks = vfs_meta_node.get("blocks", 0)
-		target_bytes = vfs_meta_node.get("bytes", 0)
-		
-		for b_idx in range(total_blocks):
-			target_sec = start_sector + b_idx
-			if target_sec < len(self.virtual_disk_sectors):
-				file_bytes.extend(self.virtual_disk_sectors[target_sec][2:256])
-				
-		return bytes(file_bytes[:target_bytes])
-
-
+		start, size = vfs_meta_node["offset"], vfs_meta_node["bytes"]
+		if start + size > len(self.payload):
+			raise ValueError("The archive is cut short: this file is not complete.")
+		return bytes(self.payload[start : start + size])
 
 # ----------------------------------------------------------------------------
 # MODULE: src/02_drivers_commodore/07_arc.py
@@ -8573,7 +11376,7 @@ class ARCFileSystemPlugin(BaseVFSHandler):
 	"""Read-only VFS adapter for Commodore 64/128 .ARC, .SDA, .SFX, and .LHA/.LZH archives.
 	Supports full decompression for:
 	  - ARC / SDA modes: 0 (Stored), 1 (Packed RLE), 2 (Squeezed Huffman),
-		3 (Crunched LZW), 4 (Squeezed + Packed), 5 (Crunched 1-pass)
+		3 (Crunched LZW), 4 (Squeezed + Packed), 5 (Crunched 1-pass), versions 1 and 2
 	  - SFX / LHA methods: -lh0- (Stored), -lh1- (4KB LZSS + Dynamic Adaptive Huffman)
 	"""
 
@@ -8587,169 +11390,204 @@ class ARCFileSystemPlugin(BaseVFSHandler):
 	def get_sfx_stub_bytes(cls):
 		return zlib.decompress(base64.b64decode(cls.SFX_STUB_ZLIB_B64))
 
+	_CRC16_TABLE = []
+	for _value in range(256):
+		for _ in range(8):
+			_value = (_value >> 1) ^ 0xA001 if _value & 1 else _value >> 1
+		_CRC16_TABLE.append(_value)
+	del _value, _
+
 	@staticmethod
-	def detect_archive(buf):
-		for sig in (b"-lh0-", b"-lh1-", b"-lh5-"):
-			idx = buf.find(sig)
-			if 2 <= idx < 8192:
+	def _read_arc_header(buf, pos):
+		"""Reads the entry header at pos. Returns None where no valid entry starts, which is how an archive ends."""
+		if pos < 0 or pos + 11 > len(buf):
+			return None
+		version, mode, name_len = buf[pos], buf[pos + 1], buf[pos + 10]
+		type_letter = chr(buf[pos + 9])
+		if version not in (1, 2) or mode > (5 if version == 2 else 2) or type_letter not in "PSUR" or not 1 <= name_len <= 16:
+			return None
+		end = pos + 11 + name_len
+		record_len = dos_date = 0
+		if version == 2:
+			if end + 3 > len(buf):
+				return None
+			record_len, dos_date = buf[end], buf[end + 1] | (buf[end + 2] << 8)
+			end += 3
+		escape = 0xFE
+		if mode == 1:
+			if end >= len(buf):
+				return None
+			escape = buf[end]
+			end += 1
+		return {
+			"version": version, "mode": mode, "type": type_letter, "raw_name": bytes(buf[pos + 11 : pos + 11 + name_len]),
+			"csum": buf[pos + 2] | (buf[pos + 3] << 8), "size": int.from_bytes(buf[pos + 4 : pos + 7], "little"),
+			"blocks": buf[pos + 7] | (buf[pos + 8] << 8), "record_len": record_len, "date": dos_date,
+			"escape": escape, "data_start": end,
+		}
+
+	@staticmethod
+	def _read_lha_header(buf, pos):
+		"""Reads a level 0 LHA header, the only kind the Commodore programs use. Returns None if there is none here."""
+		if pos < 0 or pos + 24 > len(buf) or buf[pos] < 22:
+			return None
+		header_len, name_len = buf[pos], buf[pos + 21]
+		data_start = pos + 2 + header_len
+		if buf[pos + 2 : pos + 5] != b"-lh" or buf[pos + 6 : pos + 7] != b"-" or buf[pos + 20] != 0:
+			return None
+		if data_start > len(buf) or 22 + name_len > header_len or sum(buf[pos + 2 : data_start]) & 0xFF != buf[pos + 1]:
+			return None
+		crc_at = pos + 22 + name_len
+		return {
+			"method": buf[pos + 2 : pos + 7].decode("ascii", errors="replace"), "raw_name": bytes(buf[pos + 22 : crc_at]),
+			"packed": int.from_bytes(buf[pos + 7 : pos + 11], "little"), "size": int.from_bytes(buf[pos + 11 : pos + 15], "little"),
+			"crc": buf[crc_at] | (buf[crc_at + 1] << 8), "data_start": data_start,
+		}
+
+	@classmethod
+	def detect_archive(cls, buf):
+		"""Finds where the first entry starts. Returns (offset, kind), or (-1, "UNKNOWN")."""
+		# LHA: at the start of the file, or behind the loader of a self-extracting one
+		idx = buf.find(b"-lh", 2, 8192)
+		while idx != -1:
+			if cls._read_lha_header(buf, idx - 2):
 				return idx - 2, "SFX_LHA"
-		if len(buf) >= 12 and buf[0] in (1, 2) and buf[1] in (0, 1, 2, 3, 4, 5) and 1 <= buf[10] <= 16:
+			idx = buf.find(b"-lh", idx + 1, 8192)
+		# SDA: a BASIC line "SYS nnnn", whose line number tells how many blocks the loader takes
+		if len(buf) > 32 and buf[0] == 1 and buf[6] == 0x9E:
+			line = buf[4] | (buf[5] << 8)
+			for skip in (line - 6, line - 7):
+				if skip > 0 and cls._read_arc_header(buf, skip * 254):
+					return skip * 254, "SDA_ARC"
+			for skip in range(1, 33):
+				if cls._read_arc_header(buf, skip * 254):
+					return skip * 254, "SDA_ARC"
+		if cls._read_arc_header(buf, 0):
 			return 0, "RAW_ARC"
-		if len(buf) > 32 and buf[0] == 0x01 and buf[1] in (0x08, 0x1C):
-			basic_end = buf.find(b"\x00\x00", 4, 512)
-			if basic_end != -1:
-				for off in range(basic_end + 2, min(len(buf) - 12, 8192)):
-					ver, mode, nlen = buf[off], buf[off + 1], buf[off + 10]
-					ftype = buf[off + 9]
-					c_blks = buf[off + 7] | (buf[off + 8] << 8)
-					if ver in (1, 2) and mode in (0, 1, 2, 3, 4, 5) and 1 <= nlen <= 16 and ftype in (0x50, 0x53, 0x55, 0x52) and 1 <= c_blks <= 4096:
-						return off, "SDA_ARC"
 		return -1, "UNKNOWN"
 
 	@staticmethod
-	def _arc_unpack_rle(data, rle_esc=0xFE):
+	def _arc_unpack_rle(data, rle_esc=0xFE, version=2):
+		"""Runs are stored as: escape byte, count, value. A count of 0 means 256 copies (255 in version 1)."""
 		out = bytearray()
 		i, n = 0, len(data)
 		while i < n:
-			b = data[i]
-			i += 1
-			if b == rle_esc:
-				if i >= n:
-					break
-				cnt = data[i]
-				i += 1
-				if cnt == 0:
-					out.append(rle_esc)
-				else:
-					if i >= n:
-						break
-					val = data[i]
-					i += 1
-					out.extend([val] * cnt)
-			else:
-				out.append(b)
+			nxt = data.find(bytes([rle_esc]), i)
+			if nxt < 0:
+				nxt = n
+			out += data[i:nxt]
+			if nxt + 2 >= n:
+				break
+			out += bytes([data[nxt + 2]]) * (data[nxt + 1] or (255 if version == 1 else 256))
+			i = nxt + 3
 		return bytes(out)
 
 	@staticmethod
-	def _arc_unsqueeze_huffman(data, orig_limit=None):
-		if not data:
-			return b""
-		pos, bmask = 0, 0
-		def rbit():
-			nonlocal pos, bmask
-			if bmask == 0:
-				bmask = 1
-			if pos >= len(data):
-				return 0
-			bit = 1 if (data[pos] & bmask) else 0
-			bmask = (bmask << 1) & 0xFF
-			if bmask == 0:
-				pos += 1
+	def _arc_bit_reader(data):
+		"""Returns a function that reads the next bit, lowest bit of each byte first, or -1 at the end."""
+		pos, limit = 0, len(data) * 8
+		def read_bit():
+			nonlocal pos
+			if pos >= limit:
+				return -1
+			bit = (data[pos >> 3] >> (pos & 7)) & 1
+			pos += 1
 			return bit
+		return read_bit
 
+	@staticmethod
+	def _arc_unsqueeze_huffman(data, size=None):
+		"""Huffman: for each of the 256 byte values a 5-bit code length and the code, then the coded data."""
+		read_bit = ARCFileSystemPlugin._arc_bit_reader(data)
 		root = {}
 		for sym in range(256):
 			blen = 0
 			for b in range(5):
-				blen |= rbit() << b
-			if blen >= 25:
-				return b""
-			if blen > 0:
-				node = root
-				for _ in range(blen - 1):
-					bit = rbit()
-					if bit not in node:
-						node[bit] = {}
-					node = node[bit]
-				node[rbit()] = sym
-
+				blen |= max(0, read_bit()) << b
+			if blen > 24:
+				raise ValueError("The archive is damaged.")
+			node = root
+			for left in range(blen, 0, -1):
+				bit = read_bit()
+				if left == 1:
+					node[bit] = sym
+				else:
+					node = node.setdefault(bit, {})
+					if not isinstance(node, dict):
+						raise ValueError("The archive is damaged.")
 		out = bytearray()
-		while (orig_limit is None or len(out) < orig_limit) and pos < len(data):
+		while size is None or len(out) < size:
 			node = root
 			while isinstance(node, dict):
-				bit = rbit()
-				if bit not in node:
+				node = node.get(read_bit())
+				if node is None:
 					return bytes(out)
-				node = node[bit]
 			out.append(node)
 		return bytes(out)
 
 	@staticmethod
-	def _arc_uncrunch_lzw(data, one_pass=False, orig_limit=None):
-		if not data:
-			return b""
-		pos, bmask = 0, 0
-		def rbit():
-			nonlocal pos, bmask
-			if bmask == 0:
-				bmask = 1
-			if pos >= len(data):
-				return -1
-			bit = 1 if (data[pos] & bmask) else 0
-			bmask = (bmask << 1) & 0xFF
-			if bmask == 0:
-				pos += 1
-			return bit
-
-		def rcode(nbits):
+	def _arc_uncrunch_lzw(data):
+		"""LZW with 9 to 12 bit codes; 256 ends the data.
+		Returns (data, trailer): one-pass crunching puts the checksum and size behind the end code, as they were not known sooner."""
+		read_bit = ARCFileSystemPlugin._arc_bit_reader(data)
+		used = 0
+		def read_code(nbits):
+			nonlocal used
 			val = 0
 			for _ in range(nbits):
-				b = rbit()
+				b = read_bit()
 				if b < 0:
 					return -1
 				val = (val << 1) | b
+			used += nbits
 			return val
 
-		MAX_BITS = 12
-		CLEAR_CODE = 256
-		EOF_CODE = 257
-		FIRST_CODE = 258
+		table = [bytes([i]) for i in range(256)] + [None, None]
 		code_size = 9
-		next_code = FIRST_CODE
-		table = {i: bytes([i]) for i in range(256)}
-		raw = bytearray()
-		prev_seq = None
-
+		out = bytearray()
+		prev = None
 		while True:
-			code = rcode(code_size)
-			if code < 0 or code == EOF_CODE:
-				break
-			if code == CLEAR_CODE:
-				code_size = 9
-				next_code = FIRST_CODE
-				table = {i: bytes([i]) for i in range(256)}
-				prev_seq = None
-				continue
-			if code in table:
+			code = read_code(code_size)
+			if code == 256:
+				csum, size, _ = read_code(16), read_code(24), read_code(16)
+				return bytes(out), {"csum": csum, "size": size, "packed": (used + 7) // 8}
+			if code < 0 or code == 257:
+				return bytes(out), None
+			if code < len(table):
 				seq = table[code]
-			elif code == next_code and prev_seq is not None:
-				seq = prev_seq + prev_seq[:1]
+			elif code == len(table) and prev is not None and code < 4096:
+				seq = prev + prev[:1]
 			else:
-				break
-			raw.extend(seq)
-			if prev_seq is not None and next_code < (1 << MAX_BITS):
-				table[next_code] = prev_seq + seq[:1]
-				next_code += 1
-				if next_code >= (1 << code_size) - 1 and code_size < MAX_BITS:
+				raise ValueError("The archive is damaged.")
+			out += seq
+			if prev is not None and len(table) < 4096:
+				table.append(prev + seq[:1])
+				if len(table) >= (1 << code_size) - 1 and code_size < 12:
 					code_size += 1
-			prev_seq = seq
-
-		raw_bytes = bytes(raw)
-		if one_pass:
-			return raw_bytes[:orig_limit] if orig_limit else raw_bytes
-		unpacked = ARCFileSystemPlugin._arc_unpack_rle(raw_bytes, rle_esc=0xFE)
-		return unpacked[:orig_limit] if orig_limit else unpacked
-
+			prev = seq
 
 	@staticmethod
-	def _lha_decompress_lh1(comp_data, orig_size):
-		"""Standard LHA -lh1- (4KB sliding window LZSS + Dynamic Adaptive Huffman)."""
-		if orig_size <= 0:
-			return b""
-		N = 4096
+	def arc_checksum(data, version=2):
+		"""Checksum of the unpacked file. Version 2 mixes in the position, so that swapped bytes are found too."""
+		if version == 1:
+			return sum(data) & 0xFFFF
+		return sum(b ^ ((i + 1) & 0xFF) for i, b in enumerate(data)) & 0xFFFF
+
+	@staticmethod
+	def lha_crc(data):
+		crc = 0
+		table = ARCFileSystemPlugin._CRC16_TABLE
+		for b in data:
+			crc = (crc >> 8) ^ table[(crc ^ b) & 0xFF]
+		return crc
+
+	@staticmethod
+	def _lh1_codec(char_count=None):
+		"""The parts -lh1- packing and unpacking share: the adaptive Huffman tree and the table for match distances.
+		Returns (son, prnt, update, T_SIZE, d_code, d_len)."""
 		F = 60
 		THRESHOLD = 2
-		N_CHAR = 256 - THRESHOLD + F
+		N_CHAR = char_count or 256 - THRESHOLD + F
 		T_SIZE = N_CHAR * 2 - 1
 		R_ROOT = T_SIZE - 1
 		MAX_FREQ = 0x8000
@@ -8836,8 +11674,17 @@ class ARCFileSystemPlugin(BaseVFSHandler):
 			rep = 1 << (8 - plen_v)
 			d_code.extend([idx_p] * rep)
 			d_len.extend([plen_v] * rep)
+		return son, prnt, update, T_SIZE, d_code, d_len
 
-
+	@staticmethod
+	def _lha_decompress_lh1(comp_data, orig_size):
+		"""Standard LHA -lh1- (4KB sliding window LZSS + Dynamic Adaptive Huffman)."""
+		if orig_size <= 0:
+			return b""
+		N = 4096
+		F = 60
+		son, _, update, T_SIZE, d_code, d_len = ARCFileSystemPlugin._lh1_codec()
+		R_ROOT = T_SIZE - 1
 		pos, bit_buf, bit_cnt = 0, 0, 0
 		def get_bits(n_bits):
 			nonlocal pos, bit_buf, bit_cnt
@@ -8880,6 +11727,32 @@ class ARCFileSystemPlugin(BaseVFSHandler):
 					ring[r_pos] = b_m
 					r_pos = (r_pos + 1) & (N - 1)
 		return bytes(out[:orig_size])
+
+	def _build_virtual_sectors(self, buf, start):
+		"""Presents the archive as linked 254-byte blocks for the sector viewer."""
+		self.virtual_disk_sectors = []
+		for idx in range(start, len(buf), 254):
+			sb = bytearray(256)
+			sb[0], sb[1] = 1, (len(self.virtual_disk_sectors) + 1) & 0xFF
+			chunk = buf[idx : idx + 254]
+			sb[2 : 2 + len(chunk)] = chunk
+			self.virtual_disk_sectors.append(sb)
+		if self.virtual_disk_sectors:
+			self.virtual_disk_sectors[-1][0:2] = b"\x00\xff"
+
+	def _add_entry(self, raw_name, type_letter, size, modified, meta):
+		blocks = max(1, (size + 253) // 254)
+		meta.update({"raw_name": raw_name, "blocks": blocks, "bytes": size})
+		self.file_list.append({
+			"name": PETSCIIDecoder.decode_name(raw_name).replace("_", " ").strip() or "NONAME",
+			"is_directory": False,
+			"is_virtual_container": False,
+			"type_display": self.FTYPE_MAP.get(type_letter, "PRG"),
+			"size_display": str(blocks),
+			"modify_time_str": modified,
+			"vfs_meta": meta,
+		})
+
 	def mount(self):
 		self.default_dir_track = 1
 		self.default_dir_sector = 0
@@ -8888,126 +11761,58 @@ class ARCFileSystemPlugin(BaseVFSHandler):
 		self.read_only = True
 		self.file_list = [{
 			"name": "..", "is_directory": True, "is_virtual_container": False,
-			"type_display": "UP-DIR", "size_display": ".", "modify_time_str": "	 -- -- --  "
+			"type_display": "UP-DIR", "size_display": ".", "modify_time_str": "  -- -- --  "
 		}]
 
 		buf = bytes(self.payload)
 		pos, kind = self.detect_archive(buf)
-		self.archive_kind = kind
-		label_map = {"RAW_ARC": "C64 ARC ARCHIVE", "SDA_ARC": "C64 SDA ARCHIVE", "SFX_LHA": "C64/128 SFX ARCHIVE"}
-		self.disk_label_msg = f'0 "{label_map.get(kind, "C64 ARCHIVE"):<16}" AR 2A'
 		if pos < 0:
+			raise ValueError("No ARC or LHA archive was found in this file.")
+		self.archive_kind = kind
+		label_map = {"RAW_ARC": "C64 ARC ARCHIVE", "SDA_ARC": "C64 SDA ARCHIVE", "SFX_LHA": "C64/128 SFX ARCHIVE" if pos else "LHA ARCHIVE"}
+		self.disk_label_msg = f'0 "{label_map[kind]:<16}" AR 2A'
+		self._build_virtual_sectors(buf, pos)
+
+		if kind == "SFX_LHA":
+			while True:
+				hdr = self._read_lha_header(buf, pos)
+				if not hdr:
+					break
+				raw_name, _, type_part = hdr["raw_name"].partition(b"\x00")
+				# Names are ASCII in LHA: turn the letters into their PETSCII codes
+				raw_name = bytes(b - 32 if 97 <= b <= 122 else b + 128 if 65 <= b <= 90 else b for b in raw_name)
+				self._add_entry(raw_name, type_part[:1].decode("latin-1").upper(), hdr["size"], "  -- -- --  ", {
+					"kind": "LHA", "method": hdr["method"], "crc": hdr["crc"], "orig_bytes": hdr["size"],
+					"data_start": hdr["data_start"], "data_end": hdr["data_start"] + hdr["packed"],
+				})
+				pos = hdr["data_start"] + hdr["packed"]
 			return
 
-		self.virtual_disk_sectors = []
-		idx = pos
-		while idx < len(buf):
-			chunk = buf[idx : idx + 254]
-			if not chunk:
+		while True:
+			hdr = self._read_arc_header(buf, pos)
+			if not hdr:
 				break
-			if len(chunk) < 254:
-				chunk = chunk + (b"\x00" * (254 - len(chunk)))
-			sb = bytearray(256)
-			nxt_s = len(self.virtual_disk_sectors) + 1
-			sb[0] = 1
-			sb[1] = nxt_s & 0xFF
-			sb[2:256] = chunk
-			self.virtual_disk_sectors.append(sb)
-			idx += 254
-		if self.virtual_disk_sectors:
-			self.virtual_disk_sectors[-1][0] = 0x00
-			self.virtual_disk_sectors[-1][1] = 0xFF
-
-		if kind in ("RAW_ARC", "SDA_ARC"):
-			while pos + 11 <= len(buf):
-				ver = buf[pos]
-				if ver in (0x00, 0x1A) or ver not in (1, 2):
+			if hdr["mode"] == 5:
+				# Only the end of the data tells the size and checksum
+				try:
+					_, trailer = self._arc_uncrunch_lzw(buf[hdr["data_start"]:])
+				except ValueError:
+					trailer = None
+				if not trailer or trailer["size"] < 0:
 					break
-				mode = buf[pos + 1]
-				csum = buf[pos + 2] | (buf[pos + 3] << 8)
-				orig_sz = buf[pos + 4] | (buf[pos + 5] << 8) | (buf[pos + 6] << 16)
-				comp_blks = buf[pos + 7] | (buf[pos + 8] << 8)
-				ft_ch = chr(buf[pos + 9]).upper() if 32 <= buf[pos + 9] <= 126 else "P"
-				ftype = self.FTYPE_MAP.get(ft_ch, "PRG")
-				nlen = buf[pos + 10]
-				if nlen == 0 or nlen > 16 or pos + 11 + nlen > len(buf) or comp_blks == 0:
-					break
-				clean_name = PETSCIIDecoder.decode_name(buf[pos + 11 : pos + 11 + nlen]).replace("_", " ").strip()
-				hdr_end = pos + 11 + nlen
-				dos_date = 0
-				if ver == 2:
-					if hdr_end + 3 > len(buf):
-						break
-					dos_date = buf[hdr_end + 1] | (buf[hdr_end + 2] << 8)
-					hdr_end += 3
-
-				entry_end = min(len(buf), pos + (comp_blks * 254))
-				orig_blks = (orig_sz + 253) // 254 if orig_sz > 0 else comp_blks
-				mod_str = "	 -- -- --  "
-				if dos_date:
-					mod_str = f"{((dos_date >> 9) & 0x7F) + 1980:04d}-{(dos_date >> 5) & 0x0F:02d}-{dos_date & 0x1F:02d}"
-
-				self.file_list.append({
-					"name": clean_name or "NONAME",
-					"is_directory": False,
-					"is_virtual_container": False,
-					"type_display": ftype,
-					"size_display": str(orig_blks),
-					"modify_time_str": mod_str,
-					"vfs_meta": {
-						"kind": "ARC",
-						"mode": mode,
-						"data_start": hdr_end,
-						"data_end": entry_end,
-						"orig_bytes": orig_sz,
-						"csum": csum,
-						"blocks": orig_blks,
-						"bytes": orig_sz,
-					},
-				})
-				pos = entry_end
-
-		elif kind == "SFX_LHA":
-			while pos + 22 <= len(buf):
-				hdr_len = buf[pos]
-				if hdr_len in (0x00, 0x1A):
-					break
-				method = buf[pos + 2 : pos + 7].decode("ascii", errors="replace")
-				if not method.startswith("-lh"):
-					break
-				comp_sz = int.from_bytes(buf[pos + 7 : pos + 11], "little")
-				orig_sz = int.from_bytes(buf[pos + 11 : pos + 15], "little")
-				nlen = buf[pos + 21]
-				raw_nm = buf[pos + 22 : pos + 22 + nlen]
-				if b"\x00" in raw_nm:
-					nm_b, ext_b = raw_nm.split(b"\x00", 1)
-					clean_name = nm_b.decode("ascii", errors="replace").strip()
-					ftype = self.FTYPE_MAP.get(chr(ext_b[0]).upper(), "PRG") if ext_b else "PRG"
-				else:
-					clean_name = raw_nm.decode("ascii", errors="replace").strip()
-					ftype = "PRG"
-
-				data_start = pos + 2 + hdr_len
-				data_end = min(len(buf), data_start + comp_sz)
-				orig_blks = (orig_sz + 253) // 254 if orig_sz > 0 else 1
-				self.file_list.append({
-					"name": clean_name or "NONAME",
-					"is_directory": False,
-					"is_virtual_container": False,
-					"type_display": ftype,
-					"size_display": str(orig_blks),
-					"modify_time_str": "  -- -- --	",
-					"vfs_meta": {
-						"kind": "LHA",
-						"method": method,
-						"data_start": data_start,
-						"data_end": data_end,
-						"orig_bytes": orig_sz,
-						"blocks": orig_blks,
-						"bytes": orig_sz,
-					},
-				})
-				pos = data_end
+				hdr.update(csum=trailer["csum"], size=trailer["size"])
+				hdr["blocks"] = (hdr["data_start"] + trailer["packed"] - pos + 253) // 254
+			if hdr["blocks"] == 0:
+				break
+			modified, date = "  -- -- --  ", hdr["date"]
+			if date:
+				modified = f"{((date >> 9) & 0x7F) + 1980:04d}-{(date >> 5) & 0x0F:02d}-{date & 0x1F:02d}"
+			end = pos + hdr["blocks"] * 254
+			self._add_entry(hdr["raw_name"], hdr["type"], hdr["size"], modified, {
+				"kind": "ARC", "mode": hdr["mode"], "version": hdr["version"], "escape": hdr["escape"], "csum": hdr["csum"],
+				"record_len": hdr["record_len"], "orig_bytes": hdr["size"], "data_start": hdr["data_start"], "data_end": end,
+			})
+			pos = end
 
 	def read_virtual_sector(self, track, sector):
 		if 0 <= sector < len(self.virtual_disk_sectors):
@@ -9015,40 +11820,33 @@ class ARCFileSystemPlugin(BaseVFSHandler):
 		return bytearray(256)
 
 	def extract_file_bytes(self, vfs_meta_node):
-		buf = bytes(self.payload)
-		kind = vfs_meta_node.get("kind", "ARC")
-		d_start = int(vfs_meta_node.get("data_start", 0))
-		d_end = int(vfs_meta_node.get("data_end", len(buf)))
-		orig_sz = int(vfs_meta_node.get("orig_bytes", 0))
-		comp_slice = buf[d_start:d_end]
+		"""Unpacks one file and checks it, so that a damaged archive never gives a wrong file without notice."""
+		meta = vfs_meta_node
+		size = meta["orig_bytes"]
+		packed = bytes(self.payload[meta["data_start"] : meta["data_end"]])
 
-		if kind == "LHA":
-			method = vfs_meta_node.get("method", "-lh0-")
-			if method == "-lh0-":
-				return comp_slice[:orig_sz] if orig_sz > 0 else comp_slice
-			return self._lha_decompress_lh1(comp_slice, orig_sz)
-
-		mode = int(vfs_meta_node.get("mode", 0))
-		if mode == 0: # Stored
-			return comp_slice[:orig_sz] if orig_sz > 0 else comp_slice
-		elif mode == 1: # Packed (RLE 0xFE)
-			raw = self._arc_unpack_rle(comp_slice, rle_esc=0xFE)
-			return raw[:orig_sz] if orig_sz > 0 else raw
-		elif mode == 2: # Squeezed (256 x 5-bit Huffman tree)
-			raw = self._arc_unsqueeze_huffman(comp_slice, orig_limit=(orig_sz if orig_sz > 0 else None))
-			return raw[:orig_sz] if orig_sz > 0 else raw
-		elif mode == 3: # Crunched (Early-change 9..12-bit LZW + RLE 0xFE)
-			raw = self._arc_uncrunch_lzw(comp_slice, one_pass=False, orig_limit=(orig_sz if orig_sz > 0 else None))
-			return raw[:orig_sz] if orig_sz > 0 else raw
-		elif mode == 4: # Squeezed + Packed (Huffman + RLE 0xFE)
-			sqz = self._arc_unsqueeze_huffman(comp_slice)
-			raw = self._arc_unpack_rle(sqz, rle_esc=0xFE)
-			return raw[:orig_sz] if orig_sz > 0 else raw
-		elif mode == 5: # Crunched 1-pass (Early-change 9..12-bit LZW without RLE)
-			raw = self._arc_uncrunch_lzw(comp_slice, one_pass=True, orig_limit=(orig_sz if orig_sz > 0 else None))
-			return raw[:orig_sz] if orig_sz > 0 else raw
-		return comp_slice
-
+		if meta["kind"] == "LHA":
+			if meta["method"] not in ("-lh0-", "-lh1-"):
+				raise ValueError(f"LHA method {meta['method']} is not supported. Commodore archives use -lh0- and -lh1-.")
+			if len(packed) < meta["data_end"] - meta["data_start"]:
+				raise ValueError("The archive is cut short: this file is not complete.")
+			data = packed if meta["method"] == "-lh0-" else self._lha_decompress_lh1(packed, size)
+			good = self.lha_crc(data) == meta["crc"]
+		else:
+			mode, version = meta["mode"], meta["version"]
+			if mode in (2, 4):
+				data = self._arc_unsqueeze_huffman(packed, size if mode == 2 else None)
+			elif mode in (3, 5):
+				data, _ = self._arc_uncrunch_lzw(packed)
+			else:
+				data = packed
+			if mode not in (0, 2):
+				data = self._arc_unpack_rle(data, meta["escape"], version)
+			data = data[:size]
+			good = self.arc_checksum(data, version) == meta["csum"]
+		if len(data) != size or not good:
+			raise ValueError("The checksum is wrong: this file is damaged in the archive.")
+		return data
 
 # ----------------------------------------------------------------------------
 # MODULE: src/02_drivers_commodore/08_wra.py
@@ -9058,8 +11856,9 @@ class WRAFileSystemPlugin(BaseVFSHandler):
 	"""Read-only VFS adapter for Commodore 64/128 WRAptor (.WRA and .WR3) archives.
 	Supports:
 	  - WRA v1/v2 (01=SEQ, 02=PRG, 03=USR, 04=GEOS)
-	  - WR3 v3.0 (02=SEQ, 03=PRG, 04=USR, 05=REL, 06=GEOS + 9-byte CBM metadata header)
-	  - Variable-width 8..15 bit MSB-first LZSS decompression (32KB sliding window)
+	  - WR3 v3.0 (02=SEQ, 03=PRG, 04=USR/GEOS, 05=REL + 9-byte header: 7B directory slot data, 2B block count)
+	  - 4KB sliding-window MSB-first LZSS decompression (8..12 bit)
+	  - Native GEOS GSEQ / VLIR detection, converted to standard .CVT for Host OS export and disk injection
 	"""
 
 	WRA_FTYPE_MAP = {0x01: "SEQ", 0x02: "PRG", 0x03: "USR", 0x04: "GEOS"}
@@ -9067,80 +11866,122 @@ class WRAFileSystemPlugin(BaseVFSHandler):
 
 	@staticmethod
 	def _decompress_lzss(buf, start_off):
-		"""Decompresses a WRAptor LZSS stream starting at start_off and returns (raw_bytes, next_pos)."""
-		pos = start_off
-		bbuf = 0
-		bcnt = 0
-		n_buf = len(buf)
-
-		def get_bits(n):
-			nonlocal pos, bbuf, bcnt
-			while bcnt < n:
-				if pos >= n_buf:
-					return -1
-				bbuf = (bbuf << 8) | buf[pos]
-				pos += 1
-				bcnt += 8
-			val = (bbuf >> (bcnt - n)) & ((1 << n) - 1)
-			bcnt -= n
-			return val
-
-		read_bitsize = 8
+		pos, n_buf = start_off, len(buf)
+		acc = count = 0 # Bits read from the stream but not used yet
+		offset_bits, place = 8, 0
 		window = bytearray(4096)
-		w_ptr = 0
 		out = bytearray()
 
 		while True:
-			flag = get_bits(1)
-			if flag < 0:
-				break
-			if flag == 0:
-				lit = get_bits(8)
-				if lit < 0:
+			# The longest item is 1 + 12 + 5 bits. Zeros after the end of the data stop at the check below
+			while count < 18:
+				acc = (acc << 8) | (buf[pos] if pos < n_buf else 0)
+				pos += 1
+				count += 8
+			if not (acc >> (count - 1)) & 1:
+				used = 9
+				if pos * 8 - count + used > n_buf * 8:
 					break
-				window[w_ptr] = lit
-				out.append(lit)
-				w_ptr = (w_ptr + 1) & 0x0FFF
+				count -= used
+				value = (acc >> count) & 0xFF
+				window[place] = value
+				out.append(value)
+				place = (place + 1) & 0x0FFF
 			else:
-				dict_off = get_bits(read_bitsize)
-				if dict_off < 0:
+				used = 1 + offset_bits
+				offset = (acc >> (count - used)) & ((1 << offset_bits) - 1)
+				used += 5 if offset else 1
+				if pos * 8 - count + used > n_buf * 8:
 					break
-				if dict_off == 0:
-					tmp = get_bits(1)
-					if tmp <= 0:
+				count -= used
+				if not offset:
+					if not (acc >> count) & 1:
 						break
-					if read_bitsize < 12:
-						read_bitsize += 1
+					offset_bits = min(12, offset_bits + 1)
 				else:
-					rep_len = get_bits(5)
-					if rep_len < 0:
-						break
-					for i in range(rep_len):
-						b = window[(dict_off - 1 + i) & 0x0FFF]
-						window[w_ptr] = b
-						out.append(b)
-						w_ptr = (w_ptr + 1) & 0x0FFF
+					for at in range(offset - 1, offset - 1 + ((acc >> count) & 0x1F)):
+						value = window[at & 0x0FFF]
+						window[place] = value
+						out.append(value)
+						place = (place + 1) & 0x0FFF
+			acc &= (1 << count) - 1
 
-		next_pos = min(n_buf, pos + 2)
-		return bytes(out), next_pos
+		# The stream ends at a whole byte, and the checksum follows
+		return bytes(out), min(n_buf, pos - count // 8 + 2)
 
 	@staticmethod
-	def _reconstruct_geos_cvt(raw_geos):
-		"""Converts decompressed WRAptor GEOS payload (InfoBlock + DirEntry + Data) into standard .CVT format."""
-		if len(raw_geos) < 286:
-			return raw_geos
-		info_blk = raw_geos[0:256]
-		dir_ent = raw_geos[256:286]
-		body = raw_geos[286:]
+	def checksum(data):
+		"""CRC-16 as Wraptor calculates it over the unpacked data, including the 9 header bytes of version 3."""
+		table = []
+		for high in range(256):
+			crc = high << 8
+			for _ in range(8):
+				crc = ((crc << 1) & 0xFFFF) ^ (0xA001 if crc & 0x8000 else 0)
+			table.append(crc)
+		crc = 0
+		for b in data:
+			crc = (((crc << 8) & 0xFFFF) | b) ^ table[crc >> 8]
+		return crc
 
-		cvt_hdr = bytearray(254)
-		cvt_hdr[0:30] = dir_ent
-		sig = b"PRG formatted GEOS file V1.0"
-		cvt_hdr[30 : 30 + len(sig)] = sig
-		return bytes(cvt_hdr) + info_blk + body
+	@staticmethod
+	def _split_vlir_records(dec_bytes, idx_off):
+		"""Splits a VLIR body into (record_no, bytes or None) entries, following Wraptor 3.0's own packer:
+		  - the 254B record index is followed by one entry for ALL 127 slots, used or not
+		  - each entry is a 16-bit length + data; a length of 0 means the slot is empty
+		  - bit 15 set: exactly that many bytes, and the record continues in another length + data segment
+		  - bit 15 clear: last segment, whose final byte is junk and must be dropped
+		  - Wraptor fills 4096B buffers; if under 4 bytes remain after a segment they are skipped as padding
+		"""
+		index = dec_bytes[idx_off : idx_off + 254]
+		pos = idx_off + 254
+		total = len(dec_bytes)
+		records = []
+		for rec_no in range(127):
+			data = bytearray()
+			while True:
+				if pos % 4096 >= 4093:
+					pos += 4096 - (pos % 4096)
+				if pos + 2 > total:
+					raise ValueError("Wraptor VLIR data is truncated.")
+				seg_len = dec_bytes[pos] | (dec_bytes[pos + 1] << 8)
+				pos += 2
+				more = bool(seg_len & 0x8000)
+				seg_len &= 0x7FFF
+				if pos + seg_len > total:
+					raise ValueError("Wraptor VLIR data is truncated.")
+				data.extend(dec_bytes[pos : pos + (seg_len if more else max(0, seg_len - 1))])
+				pos += seg_len
+				if not more:
+					break
+			track, marker = index[rec_no * 2], index[rec_no * 2 + 1]
+			if track == 0 and data:
+				raise ValueError("Wraptor VLIR data does not match its record index.")
+			if track or marker:
+				records.append((rec_no, bytes(data) if track else None))
+		if total - pos > 3:
+			raise ValueError("Wraptor VLIR data has unexpected trailing bytes.")
+		return records
+
+	@classmethod
+	def geos_stream_to_cvt(cls, dec_bytes, raw_name, ftype_id, wr3_layout):
+		"""Converts a decompressed Wraptor GEOS stream into a standard .CVT file."""
+		if wr3_layout:
+			# 7B directory slot data (structure, GEOS type, timestamp) + 2B block count + 254B info block + body
+			dir_ent = bytearray(30)
+			dir_ent[0] = 0x80 | (ftype_id - 1)
+			dir_ent[1:3] = b"\x01\x01"
+			dir_ent[3:19] = bytes(raw_name[:16]).ljust(16, b"\xA0")
+			dir_ent[19:21] = b"\x01\x02"
+			dir_ent[21:30] = dec_bytes[0:9]
+			info_blk, body_off = dec_bytes[9:263], 263
+		else:
+			# Assumed WRA v1/v2 layout: 256B info sector + 30B directory entry + body (no samples to verify against)
+			info_blk, dir_ent, body_off = dec_bytes[2:256], dec_bytes[256:286], 286
+		payload = cls._split_vlir_records(dec_bytes, body_off) if dir_ent[21] == 0x01 else dec_bytes[body_off:]
+		return GEOSEngine.build_cvt(dir_ent, info_blk, payload)
 
 	def _is_wr3_format(self):
-		fn = str(getattr(self, "filepath", "") or getattr(self, "filename", "")).upper()
+		fn = str(getattr(self, "filepath", "") or getattr(self, "filename", "") or getattr(self, "archive_name", "")).upper()
 		return fn.endswith(".WR3")
 
 	def mount(self):
@@ -9151,7 +11992,7 @@ class WRAFileSystemPlugin(BaseVFSHandler):
 		self.read_only = True
 		self.file_list = [{
 			"name": "..", "is_directory": True, "is_virtual_container": False,
-			"type_display": "UP-DIR", "size_display": ".", "modify_time_str": "	 -- -- --  "
+			"type_display": "UP-DIR", "size_display": ".", "modify_time_str": "  -- -- --  "
 		}]
 
 		buf = bytes(self.payload)
@@ -9195,41 +12036,48 @@ class WRAFileSystemPlugin(BaseVFSHandler):
 
 			dec_bytes, next_pos = self._decompress_lzss(buf, stream_start)
 
-			# Detect WR3 9-byte CBM directory metadata header (7 bytes + 2-byte block count matching payload size)
 			has_wr3_hdr = False
+			is_geos = False
+			wr3_geos_layout = False
+
 			if len(dec_bytes) >= 9:
-				blks_le = dec_bytes[7] | (dec_bytes[8] << 8)
-				expected_blks = ((len(dec_bytes) - 9) + 253) // 254
-				if is_wr3 or (blks_le > 0 and abs(blks_le - expected_blks) <= 1 and dec_bytes[0:5] == b"\x00\x00\x00\x00\x00"):
+				# WR3 header byte 1 is the GEOS file type: zero for plain CBM files. In a .WRA archive, also
+				# require the usual info block signature before assuming the newer layout.
+				if len(dec_bytes) >= 263 and dec_bytes[0] in (0, 1) and dec_bytes[1] != 0 and (is_wr3 or dec_bytes[9:11] == b"\x03\x15"):
+					has_wr3_hdr = True
+					is_geos = True
+					wr3_geos_layout = True
+				elif is_wr3 or dec_bytes[0:5] == b"\x00\x00\x00\x00\x00":
 					has_wr3_hdr = True
 					dec_bytes = dec_bytes[9:]
 
-			if has_wr3_hdr or is_wr3:
-				ftype = self.WR3_FTYPE_MAP.get(ftype_id, "PRG")
-				is_geos = (ftype_id == 0x06)
-			else:
-				ftype = self.WRA_FTYPE_MAP.get(ftype_id, "PRG")
-				is_geos = (ftype_id == 0x04)
+			if not is_geos and not is_wr3 and ftype_id == 0x04 and len(dec_bytes) >= 286:
+				is_geos = True
 
 			if is_geos:
-				dec_bytes = self._reconstruct_geos_cvt(dec_bytes)
-				if not clean_name.lower().endswith(".cvt"):
-					clean_name = f"{clean_name}.cvt"
+				slot_off = 0 if wr3_geos_layout else 256 + 21
+				ftype = "VLIR" if dec_bytes[slot_off] == 0x01 else "GSEQ"
+				orig_blks = dec_bytes[slot_off + 7] | (dec_bytes[slot_off + 8] << 8)
+				orig_sz = len(dec_bytes)
+			else:
+				ftype = (self.WR3_FTYPE_MAP if (has_wr3_hdr or is_wr3) else self.WRA_FTYPE_MAP).get(ftype_id, "PRG")
+				orig_sz = len(dec_bytes)
+				orig_blks = (orig_sz + 253) // 254 if orig_sz > 0 else 1
 
-			orig_sz = len(dec_bytes)
-			orig_blks = (orig_sz + 253) // 254 if orig_sz > 0 else 1
 			self.file_list.append({
 				"name": clean_name or "NONAME",
 				"is_directory": False,
 				"is_virtual_container": False,
 				"type_display": ftype,
 				"size_display": str(orig_blks),
-				"modify_time_str": "  -- -- --	",
+				"modify_time_str": "  -- -- --  ",
 				"vfs_meta": {
 					"stream_start": stream_start,
+					"raw_name": bytes(raw_name),
 					"ftype_id": ftype_id,
 					"has_wr3_hdr": has_wr3_hdr,
 					"is_geos": is_geos,
+					"wr3_geos_layout": wr3_geos_layout,
 					"blocks": orig_blks,
 					"bytes": orig_sz,
 				},
@@ -9246,12 +12094,1607 @@ class WRAFileSystemPlugin(BaseVFSHandler):
 	def extract_file_bytes(self, vfs_meta_node):
 		buf = bytes(self.payload)
 		stream_start = int(vfs_meta_node.get("stream_start", 0))
-		dec_bytes, _ = self._decompress_lzss(buf, stream_start)
+		dec_bytes, next_pos = self._decompress_lzss(buf, stream_start)
+		if vfs_meta_node.get("has_wr3_hdr") and self.checksum(dec_bytes) != int.from_bytes(buf[next_pos - 2 : next_pos], "little"):
+			raise ValueError("The checksum is wrong: this file is damaged in the archive.")
+		if vfs_meta_node.get("is_geos"):
+			return self.geos_stream_to_cvt(
+				dec_bytes, vfs_meta_node.get("raw_name", b""), int(vfs_meta_node.get("ftype_id", 0x04)),
+				bool(vfs_meta_node.get("wr3_geos_layout")),
+			)
 		if vfs_meta_node.get("has_wr3_hdr") and len(dec_bytes) >= 9:
 			dec_bytes = dec_bytes[9:]
-		if vfs_meta_node.get("is_geos"):
-			return self._reconstruct_geos_cvt(dec_bytes)
 		return dec_bytes
+
+# ----------------------------------------------------------------------------
+# MODULE: src/02_drivers_commodore/09_cvt.py
+# ----------------------------------------------------------------------------
+
+class CVTFileSystemPlugin(BaseVFSHandler):
+	"""Read-only driver for GEOS Convert files (.cvt, and .g98 as named by GeoConvert 98).
+	The single GEOS file inside is listed under its GEOS name. Copying it to a disk image recreates
+	the real GEOS file, and copying it to the Host OS writes a .cvt again.
+	"""
+	def mount(self):
+		self.format_type = "CVT"
+		self.default_dir_track = 1
+		self.default_dir_sector = 0
+		self.max_tracks_limit = 1
+		self.read_only = True
+		self.no_bam_editor = True
+		self.free_sectors_count = 0
+		self.disk_label_msg = "0 GEOS CONVERT FILE"
+		self.file_list = [{
+			"name": "..", "is_directory": True, "is_virtual_container": False,
+			"type_display": "UP-DIR", "size_display": " ", "modify_time_str": " -- -- -- "
+		}]
+
+		parsed = GEOSEngine.parse_cvt(self.payload)
+		if not parsed:
+			raise ValueError("Not a valid GEOS Convert (.cvt) file.")
+		dir_ent, _, is_vlir, _ = parsed
+		name = PETSCIIDecoder.decode_name(dir_ent[3:19]).strip()
+		blocks = dir_ent[28] | (dir_ent[29] << 8)
+		self.file_list.append({
+			"name": name or "NONAME",
+			"is_directory": False,
+			"is_virtual_container": False,
+			"type_display": "VLIR" if is_vlir else "GSEQ",
+			"size_display": str(blocks),
+			"modify_time_str": "  -- -- --  ",
+			"vfs_meta": {"is_geos": True, "sector": 0, "blocks": blocks, "bytes": len(self.payload)},
+		})
+
+	def read_virtual_sector(self, track, sector):
+		"""Presents the stream as linked 254-byte blocks, like the other archive drivers."""
+		total = (len(self.payload) + 253) // 254
+		if not 0 <= sector < total:
+			return bytearray(256)
+		chunk = bytes(self.payload[sector * 254 : (sector + 1) * 254])
+		link = (1, (sector + 1) & 0xFF) if sector + 1 < total else (0x00, len(chunk) + 1)
+		return bytearray(bytes(link) + chunk.ljust(254, b"\x00"))
+
+	def extract_file_bytes(self, vfs_meta_node):
+		return bytes(self.payload)
+
+
+
+# ----------------------------------------------------------------------------
+# MODULE: src/02_drivers_commodore/10_lbr.py
+# ----------------------------------------------------------------------------
+
+class LBRFileSystemPlugin(BaseVFSHandler):
+	"""Read-only driver for C64 Library archives (.lbr), as made by the "Library" programs.
+	Layout: "DWB", then the number of files, then name, type (P/S/U) and size in bytes for every file.
+	All are text ending in a CR, with a space on each side of the numbers. The files follow uncompressed, one after another.
+	CP/M programs on the C128 use the same extension for an unrelated format, see CPMArchivePlugin.
+	"""
+	SIGNATURE = b"DWB"
+	TYPE_NAMES = {"P": "PRG", "S": "SEQ", "U": "USR"}
+
+	def _read_directory(self):
+		"""Returns ([(raw name, type, size), ...], offset of the first file's data)."""
+		data = bytes(self.payload)
+		if not data.startswith(self.SIGNATURE):
+			raise ValueError("Not a valid C64 Library (.lbr) archive.")
+		pos = len(self.SIGNATURE)
+
+		def next_field():
+			nonlocal pos
+			end = data.find(b"\r", pos)
+			if end < 0:
+				raise ValueError("The Library (.lbr) directory is damaged.")
+			field, pos = data[pos:end], end + 1
+			return field
+
+		def next_number():
+			text = next_field().strip(b" ")
+			if not text.isdigit():
+				raise ValueError("The Library (.lbr) directory is damaged.")
+			return int(text)
+
+		entries = []
+		for _ in range(next_number()):
+			raw_name = next_field()
+			type_letter = next_field().strip(b" ").decode("latin-1").upper()[:1]
+			entries.append((raw_name, self.TYPE_NAMES.get(type_letter, "PRG"), next_number()))
+		return entries, pos
+
+	def mount(self):
+		self.format_type = "LBR"
+		self.default_dir_track = 1
+		self.default_dir_sector = 0
+		self.max_tracks_limit = 1
+		self.read_only = True
+		self.no_bam_editor = True
+		self.free_sectors_count = 0
+		self.disk_label_msg = '0 "LIBRARY ARCHIVE " LB 2A'
+		self.file_list = [{
+			"name": "..", "is_directory": True, "is_virtual_container": False,
+			"type_display": "UP-DIR", "size_display": " ", "modify_time_str": " -- -- -- "
+		}]
+
+		entries, offset = self._read_directory()
+		for raw_name, type_name, size in entries:
+			blocks = max(1, (size + 253) // 254)
+			self.file_list.append({
+				"name": PETSCIIDecoder.decode_name(raw_name).replace("_", " ").strip() or "NONAME",
+				"is_directory": False,
+				"is_virtual_container": False,
+				"type_display": type_name,
+				"size_display": str(blocks),
+				"modify_time_str": "  -- -- --  ",
+				"vfs_meta": {"offset": offset, "raw_name": raw_name, "sector": 0, "blocks": blocks, "bytes": size},
+			})
+			offset += size
+
+	# Presents the stream as linked 254-byte blocks, like the other archive drivers
+	read_virtual_sector = CVTFileSystemPlugin.read_virtual_sector
+
+	def extract_file_bytes(self, vfs_meta_node):
+		start, size = vfs_meta_node["offset"], vfs_meta_node["bytes"]
+		if start + size > len(self.payload):
+			raise ValueError("The archive is cut short: this file is not complete.")
+		return bytes(self.payload[start : start + size])
+
+# ----------------------------------------------------------------------------
+# MODULE: src/02_drivers_commodore/11_zip.py
+# ----------------------------------------------------------------------------
+
+import io
+import zipfile
+
+
+class ZipLegacyDecoder:
+	"""Unpacks the PKZIP 0.9x/1.x methods that Python's zipfile module lacks: Shrink, Reduce and Implode.
+	Every result is checked against the CRC in the archive, so a wrong or damaged file is never passed on.
+	"""
+	METHOD_NAMES = {1: "Shrink", 2: "Reduce 1", 3: "Reduce 2", 4: "Reduce 3", 5: "Reduce 4", 6: "Implode"}
+
+	class _BitReader:
+		"""Reads bits from the lowest bit of each byte upwards."""
+		def __init__(self, data):
+			self.data = data
+			self.pos = 0
+			self.acc = 0
+			self.cnt = 0
+
+		def peek(self, n):
+			while self.cnt < n:
+				if self.pos >= len(self.data) + 4:
+					raise ValueError("the packed data ends too early")
+				self.acc |= (self.data[self.pos] if self.pos < len(self.data) else 0) << self.cnt
+				self.pos += 1
+				self.cnt += 8
+			return self.acc & ((1 << n) - 1)
+
+		def skip(self, n):
+			self.acc >>= n
+			self.cnt -= n
+
+		def read(self, n):
+			val = self.peek(n)
+			self.skip(n)
+			return val
+
+	@classmethod
+	def unpack(cls, method, flags, packed, size, crc):
+		"""Returns the unpacked bytes, or raises ValueError."""
+		if method == 1:
+			attempts = [lambda: cls._unshrink(packed, size)]
+		elif 2 <= method <= 5:
+			# The documentation leaves open how many bits select from a set with one entry: 1 is usual, 0 the literal reading
+			attempts = [lambda: cls._expand(packed, size, method - 1, 1), lambda: cls._expand(packed, size, method - 1, 0)]
+		elif method == 6:
+			# PKZIP 1.01 and 1.02 took the shortest match length from the wrong flag, so that is tried second
+			big_window, literal_tree = bool(flags & 2), bool(flags & 4)
+			attempts = [lambda: cls._explode(packed, size, big_window, literal_tree, 3 if literal_tree else 2)]
+			if big_window != literal_tree:
+				attempts.append(lambda: cls._explode(packed, size, big_window, literal_tree, 3 if big_window else 2))
+		else:
+			raise ValueError("unknown packing method")
+
+		for attempt in attempts:
+			try:
+				out = attempt()
+			except (ValueError, IndexError):
+				continue
+			if len(out) == size and zlib.crc32(out) & 0xFFFFFFFF == crc:
+				return bytes(out)
+		raise ValueError("the file is damaged (checksum error)")
+
+	@staticmethod
+	def _copy_match(out, distance, length):
+		"""Repeats earlier output. Anything before the start of the file counts as zeros."""
+		start = len(out) - distance
+		if start < 0:
+			zeros = min(-start, length)
+			out.extend(bytes(zeros))
+			start += zeros
+			length -= zeros
+		if length <= distance:
+			out.extend(out[start : start + length])
+		else:
+			for i in range(start, start + length):
+				out.append(out[i])
+
+	@classmethod
+	def _unshrink(cls, packed, size):
+		"""LZW with 9 to 13 bit codes. Code 256 is a command: 1 = longer codes, 2 = drop all codes no other code builds on."""
+		out = bytearray()
+		if not size:
+			return out
+		bits = cls._BitReader(packed)
+		free = -1
+		parent = [free] * 8192
+		last_byte = [0] * 8192
+		for i in range(256):
+			parent[i] = 256
+			last_byte[i] = i
+		width, next_code = 9, 257
+		prev_code = bits.read(width)
+		if prev_code > 255:
+			raise ValueError("bad first code")
+		prev_text = bytes([prev_code])
+		out += prev_text
+
+		while len(out) < size:
+			code = bits.read(width)
+			if code == 256:
+				command = bits.read(width)
+				if command == 1 and width < 13:
+					width += 1
+				elif command == 2:
+					in_use = {parent[c] for c in range(257, 8192) if parent[c] != free}
+					for c in range(257, 8192):
+						if c not in in_use:
+							parent[c] = free
+					next_code = 257
+				elif command != 1:
+					raise ValueError("bad command code")
+				continue
+
+			if parent[code] == free:
+				# The code being defined right now: the previous text plus its own first byte
+				text = prev_text + prev_text[:1]
+			else:
+				chars = bytearray()
+				c = code
+				while c != 256:
+					if parent[c] == free or len(chars) > 8192:
+						raise ValueError("bad code")
+					chars.append(last_byte[c])
+					c = parent[c]
+				chars.reverse()
+				text = bytes(chars)
+			out += text
+
+			while next_code < 8192 and parent[next_code] != free:
+				next_code += 1
+			if next_code < 8192:
+				parent[next_code] = prev_code
+				last_byte[next_code] = text[0]
+			prev_code, prev_text = code, text
+		return out[:size]
+
+	@classmethod
+	def _expand(cls, packed, size, factor, single_bits):
+		"""Reduce: every byte is picked from a short list of likely followers of the byte before it.
+		The result holds repeats, marked by byte 144."""
+		bits = cls._BitReader(packed)
+		followers = [()] * 256
+		for ch in range(255, -1, -1):
+			followers[ch] = [bits.read(8) for _ in range(bits.read(6))]
+		index_bits = [0, single_bits] + [(n - 1).bit_length() for n in range(2, 64)]
+
+		out = bytearray()
+		len_mask = (1 << (8 - factor)) - 1
+		last = state = first = length = 0
+		while len(out) < size:
+			choices = followers[last]
+			if not choices or bits.read(1):
+				last = bits.read(8)
+			else:
+				last = choices[bits.read(index_bits[len(choices)])]
+
+			if state == 0:
+				if last == 144:
+					state = 1
+				else:
+					out.append(last)
+			elif state == 1:
+				if last == 0:
+					out.append(144)
+					state = 0
+				else:
+					first = last
+					length = first & len_mask
+					state = 2 if length == len_mask else 3
+			elif state == 2:
+				length += last
+				state = 3
+			else:
+				cls._copy_match(out, (first >> (8 - factor)) * 256 + last + 1, length + 3)
+				state = 0
+		return out[:size]
+
+	@staticmethod
+	def _read_implode_tree(bits, count):
+		"""Reads the code lengths and returns (longest length, table giving (symbol, length) for the next bits)."""
+		lengths = []
+		for _ in range(bits.read(8) + 1):
+			val = bits.read(8)
+			lengths += [(val & 15) + 1] * ((val >> 4) + 1)
+		if len(lengths) != count:
+			raise ValueError("bad tree")
+		longest = max(lengths)
+		table = [None] * (1 << longest)
+		code = step = last_len = 0
+		for sym in sorted(range(count), key=lambda s: (lengths[s], s), reverse=True):
+			code += step
+			if lengths[sym] != last_len:
+				last_len = lengths[sym]
+				step = 1 << (16 - last_len)
+			if code > 0xFFFF:
+				raise ValueError("bad tree")
+			start = int(f"{code:016b}"[::-1], 2) & ((1 << last_len) - 1)
+			for i in range(start, len(table), 1 << last_len):
+				table[i] = (sym, last_len)
+		return longest, table
+
+	@classmethod
+	def _explode(cls, packed, size, big_window, literal_tree, min_length):
+		"""Implode: single bytes and repeats, with Shannon-Fano codes."""
+		bits = cls._BitReader(packed)
+
+		def next_symbol(tree):
+			found = tree[1][bits.peek(tree[0])]
+			if found is None:
+				raise ValueError("bad code")
+			bits.skip(found[1])
+			return found[0]
+
+		literals = cls._read_implode_tree(bits, 256) if literal_tree else None
+		lengths = cls._read_implode_tree(bits, 64)
+		distances = cls._read_implode_tree(bits, 64)
+		low_bits = 7 if big_window else 6
+		out = bytearray()
+		while len(out) < size:
+			if bits.read(1):
+				out.append(next_symbol(literals) if literals else bits.read(8))
+				continue
+			distance = bits.read(low_bits)
+			distance |= next_symbol(distances) << low_bits
+			length = next_symbol(lengths)
+			if length == 63:
+				length += bits.read(8)
+			cls._copy_match(out, distance + 1, length + min_length)
+		return out[:size]
+
+
+class ZIPFileSystemPlugin(BaseVFSHandler):
+	"""Read-only driver for .zip archives. Folders inside the archive can be opened.
+	The files have real PC names, so they are copied like files from a PC folder.
+	"""
+	has_pc_names = True
+	folder = ()
+
+	@staticmethod
+	def _split_path(filename):
+		"""Splits a stored path into safe names. A "..", which could lead outside the target folder, is made harmless."""
+		parts = [p for p in filename.replace("\\", "/").split("/") if p not in ("", ".")]
+		return tuple("__" if p == ".." else p for p in parts)
+
+	def mount(self):
+		self.format_type = "ZIP"
+		self.default_dir_track = 1
+		self.default_dir_sector = 0
+		self.max_tracks_limit = 1
+		self.read_only = True
+		self.no_sector_editor = True
+		self.no_bam_editor = True
+		self.free_sectors_count = 0
+		if self.archive_name:
+			self.zip_name = os.path.basename(self.archive_name)
+		try:
+			self.archive = zipfile.ZipFile(io.BytesIO(self.payload))
+		except (zipfile.BadZipFile, NotImplementedError, ValueError, struct.error) as err:
+			raise ValueError(f"Not a valid ZIP archive ({err}).")
+		self.entries = [(self._split_path(info.filename), info) for info in self.archive.infolist()]
+		self.list_directory()
+
+	def list_directory(self):
+		"""Lists the folder that is open now."""
+		depth = len(self.folder)
+		folders, files = {}, []
+		for idx, (path, info) in enumerate(self.entries):
+			if path[:depth] != self.folder or len(path) <= depth:
+				continue
+			name = path[depth]
+			if len(path) > depth + 1 or info.filename.endswith(("/", "\\")):
+				folders.setdefault(name, info)
+			else:
+				files.append((name, idx, info))
+
+		self.disk_label_msg = "0 ZIP ARCHIVE"
+		self.file_list = [{
+			"name": "..", "is_directory": True, "is_virtual_container": False,
+			"type_display": "UP-DIR", "size_display": " ", "modify_time_str": " -- -- -- "
+		}]
+		for name in sorted(folders, key=str.lower):
+			self.file_list.append({
+				"name": name,
+				"is_directory": True,
+				"is_virtual_container": False,
+				"type_display": "DIR",
+				"size_display": " ",
+				"modify_time_str": "  -- -- --  ",
+				"vfs_meta": {"zip_folder": name},
+			})
+		for name, idx, info in sorted(files, key=lambda f: f[0].lower()):
+			blocks = (info.file_size + 253) // 254
+			ext = os.path.splitext(name)[1].upper().lstrip(".")
+			self.file_list.append({
+				"name": name,
+				"is_directory": False,
+				"is_virtual_container": False,
+				"type_display": ext if ext in ("PRG", "SEQ", "USR") else "FILE",
+				"size_display": str(blocks) if blocks < 10000 else f"{info.file_size >> 20}M",
+				"modify_time_str": "  -- -- --  ",
+				"vfs_meta": {"zip_index": idx, "sector": 0, "blocks": blocks, "bytes": info.file_size},
+			})
+		return self.file_list
+
+	def panel_path(self):
+		return "\\".join((f"VFS://{getattr(self, 'zip_name', 'ZIP')}",) + self.folder)
+
+	def change_folder(self, item):
+		"""Opens the chosen folder, or goes back up one. Returns False if the item is not a folder to go to."""
+		if item.get("name") == "..":
+			if not self.folder:
+				return False
+			self.folder = self.folder[:-1]
+		elif (item.get("vfs_meta") or {}).get("zip_folder"):
+			self.folder += (item["vfs_meta"]["zip_folder"],)
+		else:
+			return False
+		self.list_directory()
+		return True
+
+	def extract_file_bytes(self, vfs_meta_node):
+		if "zip_index" not in vfs_meta_node:
+			raise ValueError("This is a folder. Open it to copy the files inside.")
+		info = self.entries[vfs_meta_node["zip_index"]][1]
+		if info.flag_bits & 0x01:
+			raise ValueError("This file is protected with a password.")
+		if info.compress_type in ZipLegacyDecoder.METHOD_NAMES:
+			packed = self._read_packed_bytes(info)
+			try:
+				return ZipLegacyDecoder.unpack(info.compress_type, info.flag_bits, packed, info.file_size, info.CRC)
+			except ValueError as err:
+				raise ValueError(f"{ZipLegacyDecoder.METHOD_NAMES[info.compress_type]}: {err}.")
+		try:
+			return self.archive.read(info)
+		except (NotImplementedError, RuntimeError):
+			name = zipfile.compressor_names.get(info.compress_type, "unknown")
+			raise ValueError(f"Packing method {info.compress_type} ({name}) is not supported here.")
+		except (zipfile.BadZipFile, zlib.error, EOFError, OSError, ValueError) as err:
+			raise ValueError(f"The file is damaged ({err}).")
+
+	def _read_packed_bytes(self, info):
+		start = info.header_offset
+		header = bytes(self.payload[start : start + 30])
+		if len(header) < 30 or header[:4] != b"PK\x03\x04":
+			raise ValueError("The archive is damaged: this file could not be found in it.")
+		start += 30 + int.from_bytes(header[26:28], "little") + int.from_bytes(header[28:30], "little")
+		packed = bytes(self.payload[start : start + info.compress_size])
+		if len(packed) != info.compress_size:
+			raise ValueError("The archive is cut short: this file is not complete.")
+		return packed
+
+# ----------------------------------------------------------------------------
+# MODULE: src/02_drivers_commodore/12_ark.py
+# ----------------------------------------------------------------------------
+
+class ARKFileSystemPlugin(BaseVFSHandler):
+	"""Read-only driver for ARKive archives (.ark), as made by Arkive 2.0 by Edward Rohr.
+	Layout: the number of files, then 29 bytes for every file, filled up to whole 254-byte blocks:
+	  0 file type as in the directory ($82 = PRG)    1 place of the last byte in the last block    2-17 name
+	  18 record length    19-24 unused directory bytes    25 number of side sectors    26 like 1, for the side sectors
+	  27-28 number of blocks, side sectors included
+	The files follow uncompressed, each starting in a new block. A REL file's side sectors come after its data.
+	"""
+	ENTRY_SIZE = 29
+	TYPE_NAMES = ("DEL", "SEQ", "PRG", "USR", "REL")
+
+	def _read_directory(self):
+		"""Returns [(raw name, type, offset, size, blocks, record length), ...]."""
+		data = bytes(self.payload)
+		count = data[0] if data else 0
+		header_size = 1 + count * self.ENTRY_SIZE
+		if not count or len(data) < header_size:
+			raise ValueError("Not a valid ARKive (.ark) archive.")
+		entries, offset = [], (header_size + 253) // 254 * 254
+		for pos in range(1, header_size, self.ENTRY_SIZE):
+			entry = data[pos : pos + self.ENTRY_SIZE]
+			kind, blocks = entry[0] & 0x0F, entry[27] | (entry[28] << 8)
+			data_blocks = blocks - (entry[25] if kind == 4 else 0)
+			if kind >= len(self.TYPE_NAMES) or entry[0] & 0x10 or data_blocks < 0 or (data_blocks and not entry[1]):
+				raise ValueError("Not a valid ARKive (.ark) archive.")
+			size = (data_blocks - 1) * 254 + entry[1] - 1 if data_blocks else 0
+			entries.append((entry[2:18], self.TYPE_NAMES[kind], offset, size, blocks, entry[18] if kind == 4 else 0))
+			offset += blocks * 254
+		return entries
+
+	def mount(self):
+		self.format_type = "ARK"
+		self.default_dir_track = 1
+		self.default_dir_sector = 0
+		self.max_tracks_limit = 1
+		self.read_only = True
+		self.no_bam_editor = True
+		self.free_sectors_count = 0
+		self.disk_label_msg = '0 "ARKIVE ARCHIVE  " AK 2A'
+		self.file_list = [{
+			"name": "..", "is_directory": True, "is_virtual_container": False,
+			"type_display": "UP-DIR", "size_display": " ", "modify_time_str": " -- -- -- "
+		}]
+
+		for raw_name, type_name, offset, size, blocks, record_len in self._read_directory():
+			raw_name = raw_name.rstrip(b"\xa0")
+			self.file_list.append({
+				"name": PETSCIIDecoder.decode_name(raw_name).replace("_", " ").strip() or "NONAME",
+				"is_directory": False,
+				"is_virtual_container": False,
+				"type_display": type_name,
+				"size_display": str(blocks),
+				"modify_time_str": "  -- -- --  ",
+				"vfs_meta": {"offset": offset, "raw_name": raw_name, "sector": offset // 254, "blocks": blocks, "bytes": size, "record_len": record_len},
+			})
+
+	# Presents the stream as linked 254-byte blocks, like the other archive drivers
+	read_virtual_sector = CVTFileSystemPlugin.read_virtual_sector
+
+	def extract_file_bytes(self, vfs_meta_node):
+		start, size = vfs_meta_node["offset"], vfs_meta_node["bytes"]
+		if start + size > len(self.payload):
+			raise ValueError("The archive is cut short: this file is not complete.")
+		return bytes(self.payload[start : start + size])
+
+# ----------------------------------------------------------------------------
+# MODULE: src/02_drivers_commodore/13_cpm.py
+# ----------------------------------------------------------------------------
+
+class CPMFileSystem(BaseVFSHandler):
+	"""The CP/M side of a mounted disk image or partition. It shows and changes the same image as the driver it was made from.
+
+	All CP/M disks have their directory in the first two blocks: 32 bytes for every 16 KB of a file (32 KB on a 1571),
+	with the user number (or $E5 if free), the name, the length in records of 128 bytes, and the numbers of the blocks.
+	Only the order in which the sectors make up the blocks differs. It was checked against CP/M 2.2 and 3.0.
+	"""
+	FORMATS = {
+		"C64": {"title": "C64 CP/M (1541)", "image": "D64", "block": 1024, "entries": 64, "fold": 1},
+		"C128-41": {"title": "C128 CP/M (1541)", "image": "D64", "block": 1024, "entries": 64, "fold": 1},
+		"C128-71": {"title": "C128 CP/M (1571)", "image": "D71", "block": 2048, "entries": 128, "fold": 2},
+		"C128-81": {"title": "C128 CP/M (1581)", "image": "D81", "block": 2048, "entries": 128, "fold": 1},
+	}
+	IMAGE_TRACKS = {"D64": 35, "D71": 70, "D81": 80}
+	SYSTEM_FILES = ("CPM+.SYS", "CCP.COM")
+	NAME_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789#$%&'-@^_+"
+	# What a disk was mounted from belongs to the driver below
+	SHARED = (
+		"parent_dhd_handler", "parent_partition_id", "parent_vfs_handler", "parent_vfs_meta", "parent_vfs_name", "parent_vfs_type",
+	)
+	_maps = {}
+
+	format_type = "CPM"
+	has_pc_names = True
+	size_heading = "Size"
+
+	def __init__(self, cbm_handler, kind):
+		self.cbm_handler = cbm_handler
+		self.kind = kind
+		self.file_list = []
+		self.no_sector_editor = True
+		self.no_bam_editor = True
+		self.default_dir_track = 1
+		self.default_dir_sector = 0
+		self.max_tracks_limit = self.IMAGE_TRACKS[self.FORMATS[kind]["image"]]
+		self.mount()
+
+	def __getattr__(self, name):
+		if name in CPMFileSystem.SHARED:
+			return getattr(self.__dict__["cbm_handler"], name)
+		raise AttributeError(name)
+
+	@property
+	def payload(self):
+		return self.cbm_handler.payload
+
+	@property
+	def archive_name(self):
+		return getattr(self.cbm_handler, "archive_name", "")
+
+	@property
+	def read_only(self):
+		return bool(getattr(self.cbm_handler, "read_only", False))
+
+	# ------------------------------------------------------------------ where the blocks are
+
+	@classmethod
+	def sector_order(cls, kind):
+		"""Returns the (track, sector) of all sectors that make up the blocks, from block 0 on."""
+		if kind not in cls._maps:
+			if kind == "C64":
+				order = [(track, sector) for track in range(3, 36) if track != 18 for sector in range(17)]
+			elif kind == "C128-81":
+				# The first half of track 40 belongs to the 1581
+				order = [(track, sector) for track in range(1, 81) for sector in range(40) if track != 40 or sector >= 20]
+			else:
+				order = []
+				for side in range(0, 70 if kind == "C128-71" else 35, 35):
+					one_side = []
+					for track in range(1, 36):
+						count = ImageGeometryRegistry.get_sectors_in_track("D64", track)
+						one_side += [(side + track, step * 5 % count) for step in range(count)]
+					one_side.remove((side + 18, 0))
+					order += one_side[2:] # The first two are boot sectors
+			size = cls.FORMATS[kind]["block"] // 256
+			cls._maps[kind] = order[: len(order) // size * size]
+		return cls._maps[kind]
+
+	@classmethod
+	def _block_sectors(cls, kind, number):
+		size = cls.FORMATS[kind]["block"] // 256
+		return cls.sector_order(kind)[number * size : (number + 1) * size]
+
+	@classmethod
+	def _block_count(cls, kind):
+		return len(cls.sector_order(kind)) * 256 // cls.FORMATS[kind]["block"]
+
+	@staticmethod
+	def _read_sectors(handler, sectors):
+		"""Reads sectors from the driver below. Raises ValueError if one is missing."""
+		parts = []
+		for track, sector in sectors:
+			data = handler.read_virtual_sector(track, sector)
+			if not data or len(data) != 256:
+				raise ValueError(f"Track {track} sector {sector} can't be read.")
+			parts.append(bytes(data))
+		return b"".join(parts)
+
+	# ------------------------------------------------------------------ recognizing a CP/M disk
+
+	@classmethod
+	def _parse_entry(cls, kind, raw):
+		"""Returns (user, name, first record group, records, blocks) of a directory entry, or None if it can't be a file's."""
+		spec, count = cls.FORMATS[kind], cls._block_count(kind)
+		wide = 2 if count > 255 else 1
+		letters = bytes(code & 0x7F for code in raw[1:12])
+		blocks = [int.from_bytes(raw[pos : pos + wide], "little") for pos in range(16, 32, wide)]
+		used = [number for number in blocks if number]
+		if raw[0] > 15 or not letters.strip() or any(not 32 <= code < 127 for code in letters):
+			return None
+		if raw[12] > 31 or raw[14] > 63 or raw[15] > 128 or any(not 2 <= number < count for number in used) or len(set(used)) < len(used):
+			return None
+		extent = raw[12] + 32 * raw[14]
+		records = extent % spec["fold"] * 128 + raw[15]
+		if (records * 128 + spec["block"] - 1) // spec["block"] != len(used):
+			return None
+		name, ending = letters[:8].decode("ascii").rstrip(), letters[8:].decode("ascii").rstrip()
+		return raw[0], f"{name}.{ending}" if ending else name, extent // spec["fold"], records, blocks
+
+	@classmethod
+	def _is_directory(cls, kind, data):
+		"""True if the data is a CP/M directory. One that is slightly damaged is still recognized."""
+		files, empty, other, bad, used = 0, 0, 0, 0, set()
+		for pos in range(0, len(data), 32):
+			raw = data[pos : pos + 32]
+			if raw[0] == 0xE5:
+				empty += 1
+				continue
+			if 16 <= raw[0] <= 33: # Passwords, the disk label and time stamps of CP/M 3
+				other += 1
+				continue
+			entry = cls._parse_entry(kind, raw)
+			blocks = {number for number in entry[4] if number} if entry else set()
+			if not entry or used & blocks:
+				bad += 1
+			else:
+				files += 1
+				used |= blocks
+		if not files:
+			return not bad and not other and empty > 0
+		return other <= (files + other + empty) // 2 and bad * 8 <= files + other
+
+	@classmethod
+	def identify(cls, handler):
+		"""Returns the CP/M format of a mounted disk, or "". The answer is kept until the image changes."""
+		import zlib
+		image = getattr(handler, "format_type", "")
+		if image not in ("D64", "G64", "D71", "D81") or not hasattr(handler, "read_virtual_sector"):
+			return ""
+		if image == "D81" and int(getattr(handler, "current_dir_track", 40) or 40) != 40:
+			return "" # Inside a 1581 partition the whole disk isn't in view
+		payload = handler.payload
+		stamp = (len(payload), zlib.crc32(payload))
+		known = getattr(handler, "_cpm_kind", None)
+		if known and known[0] == stamp:
+			return known[1]
+		kinds = {"D81": ["C128-81"], "D71": ["C64", "C128-41"]}.get(image, ["C64", "C128-41"])
+		found = ""
+		if image == "G64" or len(payload) >= {"D64": 174848, "D71": 349696, "D81": 819200}[image]:
+			try:
+				boot = cls._read_sectors(handler, [(1, 0)])
+				if boot[:3] == b"CBM":
+					kinds.reverse()
+				if image == "D71" and boot[255] == 0xFF: # Marks a disk that uses both sides
+					kinds.insert(0, "C128-71")
+			except (ValueError, TypeError, IndexError):
+				pass # A .g64 can lack the boot sector
+			for kind in kinds:
+				try:
+					data = cls._read_sectors(handler, cls._block_sectors(kind, 0) + cls._block_sectors(kind, 1))
+				except (ValueError, TypeError, IndexError):
+					continue
+				if cls._is_directory(kind, data):
+					found = kind
+					break
+		handler._cpm_kind = (stamp, found)
+		return found
+
+	# ------------------------------------------------------------------ switching a panel
+
+	@classmethod
+	def switch_label(cls, panel):
+		"""The menu item that switches between the two views, or "" if the disk has no CP/M side."""
+		handler = panel.get("vfs_handler") if panel.get("is_in_container") else None
+		if isinstance(handler, cls):
+			return " Switch to CBM Mode "
+		return " Switch to CP/M Mode " if handler and cls.identify(handler) else ""
+
+	@classmethod
+	def switch_panel(cls, panel):
+		"""Shows the other side of the disk in a panel. Returns a message."""
+		handler = panel.get("vfs_handler") if panel.get("is_in_container") else None
+		if isinstance(handler, cls):
+			shown, title = handler.cbm_handler, "CBM"
+			shown.mount()
+			listing = shown.list_directory()
+			if isinstance(listing, list):
+				shown.file_list = listing
+			panel["no_sector_editor"] = getattr(handler, "panel_no_sector_editor", False)
+		else:
+			kind = cls.identify(handler) if handler else ""
+			if not kind:
+				return "ALERT: This is not a CP/M disk."
+			shown, title = cls(handler, kind), cls.FORMATS[kind]["title"]
+			shown.panel_no_sector_editor = panel.get("no_sector_editor", False)
+			shown.host_folder = panel.get("backed_host_path", "")
+			panel["no_sector_editor"] = True # The sector editor works in CBM mode
+		panel["vfs_handler"] = shown
+		panel["highlight_index"] = 0
+		panel["top_visible_row"] = 0
+		panel["file_list"] = shown.file_list
+		panel["disk_label_msg"] = getattr(shown, "disk_label_msg", "")
+		panel["free_sectors_count"] = getattr(shown, "free_sectors_count", 0)
+		return f"SUCCESS: The disk is now shown in {title} mode."
+
+	@classmethod
+	def run_copy_system(cls, app_state, side, confirm_fn):
+		"""Makes the CP/M disk in a panel start CP/M, with the system of the one in the other panel. Returns a message."""
+		source = cls.boot_source(app_state, side)
+		if not source:
+			return "ALERT: Open a CP/M disk that can start CP/M in the other panel, in the same format."
+		if not confirm_fn("Copy the CP/M system from the disk in the other panel? The files on this disk are kept."):
+			return "Copying the CP/M system was cancelled."
+		_, message = app_state[side]["vfs_handler"].make_bootable(source)
+		FileCopyEngine._refresh_panel_view(app_state[side])
+		return message
+
+	@staticmethod
+	def no_editor_text(app_state):
+		"""Why the active panel has no sector editor."""
+		panel = app_state[app_state.get("active_side", "left")]
+		if panel.get("is_in_container") and isinstance(panel.get("vfs_handler"), CPMFileSystem):
+			return "ALERT: Switch to CBM Mode first to open Sector Editor."
+		return "ALERT: Mount a disk image first to open Sector Editor."
+
+	@staticmethod
+	def free_text(panel):
+		return getattr(panel.get("vfs_handler"), "free_label", "") or f"{panel.get('free_sectors_count', 0)} BLOCKS FREE"
+
+	@classmethod
+	def mount_note(cls, panel):
+		"""Added to the message after mounting a CP/M disk."""
+		handler = panel.get("vfs_handler") if panel.get("is_in_container") else None
+		kind = "" if handler is None or isinstance(handler, cls) else cls.identify(handler)
+		return f"{cls.FORMATS[kind]['title']} disk: see Switch to CP/M Mode in the menu." if kind else ""
+
+	# ------------------------------------------------------------------ reading
+
+	def mount(self):
+		"""Reads the directory again."""
+		spec = self.FORMATS[self.kind]
+		data = self._read_sectors(self.cbm_handler, self._block_sectors(self.kind, 0) + self._block_sectors(self.kind, 1))
+		self.slots = [bytearray(data[pos : pos + 32]) for pos in range(0, spec["entries"] * 32, 32)]
+		self.used_blocks, files = {0, 1}, {}
+		for index, raw in enumerate(self.slots):
+			if raw[0] > 15:
+				continue
+			entry = self._parse_entry(self.kind, raw)
+			if not entry:
+				self.used_blocks |= self._claimed_blocks(raw) # Never write over what a damaged entry may still hold
+				continue
+			user, name, group, records, blocks = entry
+			self.used_blocks |= {number for number in blocks if number}
+			node = files.setdefault((user, name), {"slots": [], "parts": [], "locked": False})
+			node["slots"].append(index)
+			node["parts"].append((group, records, blocks))
+			node["locked"] = node["locked"] or bool(raw[9] & 0x80)
+		self.files = files
+		self.free_blocks = self._block_count(self.kind) - len(self.used_blocks)
+		self.free_entries = sum(raw[0] == 0xE5 for raw in self.slots)
+		self.free_sectors_count = self.free_blocks * spec["block"] // 256
+		self.free_label = f"{self.free_blocks * spec['block'] // 1024}K, {self.free_entries} ENTRIES FREE"
+		self.disk_label_msg = spec["title"]
+		self.file_list = [{
+			"name": "..", "is_directory": True, "is_virtual_container": False,
+			"type_display": "UP-DIR", "size_display": " ", "modify_time_str": " -- -- -- "
+		}]
+		for (user, name), node in sorted(files.items(), key=lambda pair: pair[0]):
+			blocks = sum(1 for part in node["parts"] for number in part[2] if number)
+			self.file_list.append({
+				"name": name, "is_directory": False, "is_virtual_container": False,
+				"type_display": (f"U{user}" if user else "CPM") + ("<" if node["locked"] else ""),
+				"size_display": f"{blocks * spec['block'] // 1024}K",
+				"modify_time_str": "  -- -- --  ",
+				"vfs_meta": {"cpm_user": user, "cpm_name": name},
+			})
+
+	def _claimed_blocks(self, raw):
+		wide, count = 2 if self._block_count(self.kind) > 255 else 1, self._block_count(self.kind)
+		return {number for number in (int.from_bytes(raw[pos : pos + wide], "little") for pos in range(16, 32, wide)) if number < count}
+
+	def extract_file_bytes(self, vfs_meta_node):
+		"""Returns a file. Its length is a multiple of 128, as CP/M doesn't store the exact one."""
+		node = self.files.get((vfs_meta_node.get("cpm_user"), vfs_meta_node.get("cpm_name")))
+		if not node:
+			raise ValueError("The file is not on the disk any more.")
+		size, per_part = self.FORMATS[self.kind]["block"], 16384 * self.FORMATS[self.kind]["fold"]
+		data = bytearray()
+		for group, records, blocks in sorted(node["parts"], key=lambda part: part[0]):
+			data += bytes(max(0, group * per_part - len(data))) # Files written out of order can have holes
+			part = b"".join(self._read_sectors(self.cbm_handler, self._block_sectors(self.kind, number)) if number else bytes(size) for number in blocks)
+			data += part[: records * 128]
+		return bytes(data)
+
+	# ------------------------------------------------------------------ names and space
+
+	@classmethod
+	def make_name(cls, name, file_type="", respect_ext=True, force_type=False):
+		"""Turns any file name into a CP/M name of 8 letters and an ending of 3. The file type is used if there is no ending."""
+		whole, file_type = str(name).strip().upper(), str(file_type).strip().upper() if respect_ext else ""
+		base, dot, ending = whole.rpartition(".")
+		if not dot or not base or " " in ending.strip() or force_type and ending != file_type:
+			base, ending = whole.strip("."), file_type
+		clean = lambda text: "".join(char if char in cls.NAME_CHARS else "_" for char in text.replace(" ", ""))
+		base, ending = clean(base)[:8] or "NONAME", clean(ending)[:3]
+		return f"{base}.{ending}" if ending else base
+
+	def free_name(self, wanted, taken=()):
+		"""Returns the name, or one with a number in it if it is on the disk or in taken."""
+		base, _, ending = wanted.partition(".")
+		number, name = 0, wanted
+		while (0, name) in self.files or name in taken:
+			number += 1
+			name = f"{base[: 8 - len(str(number))]}{number}" + (f".{ending}" if ending else "")
+		return name
+
+	def _needs(self, size):
+		"""Returns the blocks and directory entries that a file of this size takes."""
+		spec = self.FORMATS[self.kind]
+		size = (size + 127) // 128 * 128
+		per_entry = 16384 * spec["fold"]
+		return (size + spec["block"] - 1) // spec["block"], max(1, (size + per_entry - 1) // per_entry)
+
+	def space_problem(self, files):
+		"""Checks if files, given as (name, size), all fit. Files with the same name are replaced. Returns "" or what is missing."""
+		blocks, entries, freed, freed_entries = 0, 0, set(), set()
+		for name, size in files:
+			more_blocks, more_entries = self._needs(size)
+			blocks, entries = blocks + more_blocks, entries + more_entries
+			old = self.files.get((0, name))
+			if old:
+				freed |= {number for part in old["parts"] for number in part[2] if number}
+				freed_entries |= set(old["slots"])
+		unit = self.FORMATS[self.kind]["block"] // 1024
+		have_blocks, have_entries = self.free_blocks + len(freed), self.free_entries + len(freed_entries)
+		missing = []
+		if blocks > have_blocks:
+			missing.append(f"{blocks * unit}K needed, {have_blocks * unit}K free")
+		if entries > have_entries:
+			missing.append(f"{entries} directory entries needed, {have_entries} free")
+		return f"Not enough room on the CP/M disk: {' and '.join(missing)}." if missing else ""
+
+	# ------------------------------------------------------------------ writing
+
+	def _commit(self, writes):
+		"""Writes sectors, given as {(track, sector): data}, and saves the image. If that fails, the old contents stay."""
+		if self.read_only:
+			return "The disk is read-only."
+		handler, problem = self.cbm_handler, ""
+		before = bytes(handler.payload)
+		if handler.format_type == "G64":
+			handler._defer_disk_flush = True
+			try:
+				bad = next((place for place, data in writes.items() if not handler.write_virtual_sector(place[0], place[1], data)), None)
+			finally:
+				handler._defer_disk_flush = False
+			if bad:
+				problem = f"Track {bad[0]} sector {bad[1]} can't be written."
+		else:
+			payload = bytearray(before)
+			for (track, sector), data in writes.items():
+				start = ImageGeometryRegistry.translate_ts_to_block_index(handler.format_type, track, sector) * 256
+				payload[start : start + 256] = data
+			self._set_payload(payload)
+		if not problem:
+			try:
+				problem = "" if self._save() else "The image could not be saved."
+			except OSError as err:
+				problem = f"The image could not be saved: {err.strerror or err}."
+		if problem:
+			self._set_payload(bytearray(before))
+		self.mount()
+		return problem
+
+	def _set_payload(self, payload):
+		handler = self.cbm_handler
+		handler.payload = payload
+		if hasattr(handler, "virtual_sector_cache_pool"):
+			handler.virtual_sector_cache_pool.clear()
+		handler.mount()
+
+	def _save(self):
+		"""Saves the image where it came from. A partition that could not be saved is put back as it was."""
+		handler = self.cbm_handler
+		drive = getattr(handler, "parent_dhd_handler", None)
+		if not drive:
+			return DiskCopyEngine._flush_target_container(handler, {"backed_host_path": getattr(self, "host_folder", "")}) is not False
+		part = drive.partitions_registry.get(getattr(handler, "parent_partition_id", None))
+		if not part:
+			return False
+		start, size = part["byte_start"], min(part["byte_length"], len(handler.payload))
+		old = bytes(drive.payload[start : start + size])
+		DiskCopyEngine._flush_target_container(handler)
+		if getattr(drive, "is_dirty", False):
+			drive.payload[start : start + size] = old
+			return False
+		return True
+
+	def cascade_save_to_parent(self):
+		return self.cbm_handler.cascade_save_to_parent()
+
+	def _directory_writes(self, slots):
+		"""The sectors of the directory that differ from what is on the disk."""
+		places = self._block_sectors(self.kind, 0) + self._block_sectors(self.kind, 1)
+		old, new = b"".join(self.slots), b"".join(slots)
+		return {place: new[pos * 256 : pos * 256 + 256] for pos, place in enumerate(places[: len(new) // 256]) if new[pos * 256 : pos * 256 + 256] != old[pos * 256 : pos * 256 + 256]}
+
+	@staticmethod
+	def _free_slots(slots, user, letters, indexes):
+		"""Frees entries, together with the password that CP/M 3 may keep for the file."""
+		for index in indexes:
+			slots[index][0] = 0xE5
+		for raw in slots:
+			if raw[0] == user + 16 and bytes(code & 0x7F for code in raw[1:12]) == letters:
+				raw[0] = 0xE5
+
+	@staticmethod
+	def _letters(name):
+		base, _, ending = name.partition(".")
+		return base.ljust(8).encode("ascii") + ending.ljust(3).encode("ascii")
+
+	def write_file(self, filename, raw_bytes, file_type="PRG"):
+		"""Writes a file for user 0, and replaces one with the same name. Returns (ok, message)."""
+		name, spec = self.make_name(filename), self.FORMATS[self.kind]
+		data = bytes(raw_bytes)
+		problem = self.space_problem([(name, len(data))])
+		if problem:
+			return False, f"ERROR: '{name}': {problem}"
+		data += b"\x1A" * (-len(data) % 128) # The end mark of CP/M texts
+		slots, letters, used = [bytearray(raw) for raw in self.slots], self._letters(name), set(self.used_blocks)
+		old = self.files.get((0, name))
+		if old:
+			self._free_slots(slots, 0, letters, old["slots"])
+			used -= {number for part in old["parts"] for number in part[2] if number}
+		count, size = self._block_count(self.kind), spec["block"]
+		free = [number for number in range(2, count) if number not in used]
+		wide, writes = 2 if count > 255 else 1, {}
+		per_entry = 16384 * spec["fold"]
+		for start in range(0, max(1, len(data)), per_entry):
+			part = data[start : start + per_entry]
+			records, blocks = len(part) // 128, []
+			for pos in range(0, len(part), size):
+				number, chunk = free.pop(0), part[pos : pos + size].ljust(size, b"\xE5")
+				blocks.append(number)
+				for at, place in enumerate(self._block_sectors(self.kind, number)):
+					writes[place] = chunk[at * 256 : at * 256 + 256]
+			last = max(0, records - 1) // 128 # The last 16 KB that this entry holds
+			extent = start // 16384 + last
+			index = next(at for at, raw in enumerate(slots) if raw[0] == 0xE5)
+			slots[index][:] = b"\x00" + letters + bytes([extent & 31, 0, extent >> 5, records - last * 128]) + b"".join(number.to_bytes(wide, "little") for number in blocks).ljust(16, b"\x00")
+			stamps = slots[index | 3]
+			if index & 3 < 3 and stamps[0] == 0x21: # The time stamp of the file that was here before
+				stamps[1 + (index & 3) * 10 : 11 + (index & 3) * 10] = bytes(10)
+		writes.update(self._directory_writes(slots))
+		problem = self._commit(writes)
+		if problem:
+			return False, f"ERROR: '{name}': {problem}"
+		return True, f"SUCCESS: Copied '{name}' ({self._needs(len(data))[0] * size // 1024}K) to the CP/M disk."
+
+	def check_target_for_duplicate_filename(self, target_name, force_replace=False):
+		"""Writing replaces a file by itself, so nothing is deleted here."""
+		return {"exists": (0, target_name) in self.files, "is_directory": False}
+
+	def delete_virtual_file_by_meta(self, vfs_meta_node):
+		key = ((vfs_meta_node or {}).get("cpm_user"), (vfs_meta_node or {}).get("cpm_name"))
+		node = self.files.get(key)
+		if not node or self.read_only:
+			return False
+		slots = [bytearray(raw) for raw in self.slots]
+		self._free_slots(slots, key[0], self._letters(key[1]), node["slots"])
+		return not self._commit(self._directory_writes(slots))
+
+	def rename_file(self, vfs_meta_node, new_name):
+		"""Returns (ok, message)."""
+		key = (vfs_meta_node.get("cpm_user"), vfs_meta_node.get("cpm_name"))
+		node, name = self.files.get(key), self.make_name(new_name)
+		if not node:
+			return False, "ERROR: The file is not on the disk any more."
+		if name == key[1]:
+			return True, f"The name is already '{name}'."
+		if (key[0], name) in self.files:
+			return False, f"ERROR: '{name}' already exists."
+		slots, old, letters = [bytearray(raw) for raw in self.slots], self._letters(key[1]), self._letters(name)
+		for raw in slots:
+			if raw[0] in (key[0], key[0] + 16) and bytes(code & 0x7F for code in raw[1:12]) == old:
+				raw[1:12] = bytes(new | was & 0x80 for new, was in zip(letters, raw[1:12])) # Bit 7 holds the attributes
+		problem = self._commit(self._directory_writes(slots))
+		return (False, f"ERROR: {problem}") if problem else (True, f"SUCCESS: Renamed '{key[1]}' -> '{name}'.")
+
+	# ------------------------------------------------------------------ new disks
+
+	@classmethod
+	def build_image(cls, kind):
+		"""Returns an empty CP/M disk, laid out like one that CP/M's own FORMAT has made. It holds data and can't boot."""
+		image = cls.FORMATS[kind]["image"]
+		data = bytearray(b"\xE5" * 819200) if image == "D81" else bytearray({"D64": 174848, "D71": 349696}[image])
+
+		def put(track, sector, content, fill=0):
+			start = ImageGeometryRegistry.translate_ts_to_block_index(image, track, sector) * 256
+			data[start : start + 256] = bytes(content).ljust(256, bytes([fill]))
+
+		for track, sector in cls._block_sectors(kind, 0) + cls._block_sectors(kind, 1):
+			put(track, sector, b"", 0xE5)
+		if kind == "C64":
+			put(1, 0, b"KMBE", 0xE5)
+		elif kind == "C128-81":
+			title = b"CP/M PLUS".ljust(16, b"\xA0") + b"\xA0\xA080\xA03D\xA0\xA0"
+			for sector in range(10):
+				put(40, sector, b"")
+			put(40, 0, b"\x28\x03\x44\x00" + title)
+			put(40, 1, b"\x28\x02\x44\xBB\x38\x30\x40\x80")
+			put(40, 2, b"\x00\xFF\x44\xBB\x38\x30\x40\x80")
+			put(40, 3, b"\x00\xFF")
+		else:
+			# CP/M looks for "CBM" and the last byte. If a C128 starts from the disk, the RTS leads it on to BASIC
+			put(1, 0, (b"CBM\x00\x00\x00\x00\x00\x00\x60").ljust(255, b"\x00") + (b"\xFF" if kind == "C128-71" else b"\x00"))
+			label = b"CP/M PLUS".ljust(18, b"\xA0") + b"65\xA02A\xA0\xA0\xA0\xA0"
+			free = b"\x01\x05\x41\x80".ljust(72, b"\x00") + b"\x11\xFC\xFF\x07" # Only track 18 is left to the drive
+			for side in range(0, cls.IMAGE_TRACKS[image], 35):
+				put(18 + side, 0, free.ljust(144, b"\x00") + label)
+		return bytes(data)
+
+	# ------------------------------------------------------------------ making a disk boot
+
+	def has_system(self):
+		"""True if this disk can start CP/M, as far as can be seen."""
+		try:
+			if self.kind == "C64":
+				entry = self._read_sectors(self.cbm_handler, [(18, 1)])
+				return any(entry[pos + 2] == 0x82 and entry[pos + 3] in (1, 2, 18) for pos in range(0, 256, 32))
+			if any((0, name) not in self.files for name in self.SYSTEM_FILES):
+				return False
+			boot = self._read_sectors(self.cbm_handler, [(40, 5) if self.kind == "C128-81" else (1, 0)])
+			return boot[:3] == b"CBM" and any(boot[16:255])
+		except ValueError:
+			return False
+
+	@classmethod
+	def boot_source(cls, app_state, side):
+		"""Returns the CP/M disk in the other panel if its system can be copied to the one in this panel, or None."""
+		if not app_state:
+			return None
+		here, there = app_state[side], app_state["right" if side == "left" else "left"]
+		target = here.get("vfs_handler") if here.get("is_in_container") else None
+		source = there.get("vfs_handler") if there.get("is_in_container") else None
+		if not isinstance(target, cls) or not isinstance(source, cls) or target.read_only or here.get("read_only_container"):
+			return None
+		same = target.kind == source.kind or {target.kind, source.kind} == {"C128-41", "C128-71"}
+		return source if same and target.cbm_handler is not source.cbm_handler and source.has_system() else None
+
+	def make_bootable(self, source):
+		"""Copies the system from another CP/M disk. The files on this one stay. Returns (ok, message)."""
+		if self.kind == "C64":
+			places = [(track, sector) for track in (1, 2, 18) for sector in range(ImageGeometryRegistry.get_sectors_in_track("D64", track))]
+		elif self.kind == "C128-81":
+			places = [(40, sector) for sector in range(10)]
+		else:
+			places = [(1, 0), (1, 5)]
+		try:
+			writes = {place: source._read_sectors(source.cbm_handler, [place]) for place in places}
+			files = [] if self.kind == "C64" else [(name, source.extract_file_bytes({"cpm_user": 0, "cpm_name": name})) for name in self.SYSTEM_FILES]
+		except ValueError as err:
+			return False, f"ERROR: {err}"
+		problem = self.space_problem([(name, len(data)) for name, data in files]) if files else ""
+		if problem:
+			return False, f"ERROR: {problem}"
+		for name, data in files:
+			ok, message = self.write_file(name, data)
+			if not ok:
+				return False, message
+		if self.kind in ("C128-41", "C128-71"):
+			writes[(1, 0)] = writes[(1, 0)][:255] + (b"\xFF" if self.kind == "C128-71" else b"\x00")
+		problem = self._commit(writes)
+		return (False, f"ERROR: {problem}") if problem else (True, "SUCCESS: The CP/M system was copied. The disk can start CP/M now.")
+
+# ----------------------------------------------------------------------------
+# MODULE: src/02_drivers_commodore/14_cpmarchive.py
+# ----------------------------------------------------------------------------
+
+class CPMUnpacker:
+	"""Unpacks single files packed on CP/M, and the packing methods of the ARC archives of CP/M and MS-DOS.
+	A packed file starts with $76 and the method: $FF squeezed (?Q? endings), $FE crunched (?Z?), $FD LZH (?Y?).
+	Then comes its original name. Every result is checked against the checksum in the file.
+	"""
+	METHOD_NAMES = {0xFF: "SQZ", 0xFE: "CRU", 0xFD: "LZH"}
+
+	class _Bits:
+		"""Reads bits from the highest bit of each byte down, or with low_first from the lowest bit up."""
+		def __init__(self, data, pos, low_first=False):
+			self.data, self.pos, self.low_first = data, pos, low_first
+			self.held = self.count = 0
+
+		def read(self, n):
+			while self.count < n:
+				if self.pos >= len(self.data):
+					raise ValueError("the packed data ends too early")
+				byte = self.data[self.pos]
+				self.pos += 1
+				self.held = self.held | byte << self.count if self.low_first else self.held << 8 | byte
+				self.count += 8
+			self.count -= n
+			if self.low_first:
+				value = self.held & ((1 << n) - 1)
+				self.held >>= n
+			else:
+				value = self.held >> self.count
+				self.held &= (1 << self.count) - 1
+			return value
+
+	@classmethod
+	def packing(cls, data):
+		"""Returns the short name of the method a file is packed with, or "" if it isn't packed."""
+		if len(data) < 8 or data[0] != 0x76 or data[1] not in cls.METHOD_NAMES:
+			return ""
+		start = 4 if data[1] == 0xFF else 2
+		name = bytes(data[start : start + 80]).split(b"\0")[0]
+		return cls.METHOD_NAMES[data[1]] if name and all(32 <= byte & 0x7F < 127 for byte in name) else ""
+
+	@classmethod
+	def original_name(cls, data):
+		"""The name of a packed file before it was packed. Crunched files can have a comment in brackets behind it."""
+		start = 4 if data[1] == 0xFF else 2
+		name = bytes(byte & 0x7F for byte in bytes(data[start : start + 80]).split(b"\0")[0]).decode("ascii")
+		base, _, ending = name.split("[")[0].partition(".")
+		return CPMArchivePlugin.clean_name(base, ending[:3])
+
+	@classmethod
+	def unpack(cls, data):
+		"""Returns the unpacked bytes of a packed file, or raises ValueError."""
+		data = bytes(data)
+		start = data.index(0, 4 if data[1] == 0xFF else 2) + 1
+		try:
+			if data[1] == 0xFF:
+				out, checksum = cls.unsqueeze(data, start), int.from_bytes(data[2:4], "little")
+			else:
+				# Program version, version needed to unpack it, 0 if there is a checksum, and an unused byte
+				needed, unchecked = data[start + 1], data[start + 2]
+				if data[1] == 0xFE:
+					if needed < 0x20:
+						raise ValueError("it was packed with an old CRUNCH 1, which is not supported")
+					out, end = cls._uncrunch(data, start + 4)
+				else:
+					out, end = cls._unpack_lzh(data, start + 4)
+				if unchecked:
+					return out
+				checksum = int.from_bytes(data[end : end + 2], "little")
+		except IndexError:
+			raise ValueError("the packed data is wrong")
+		if sum(out) & 0xFFFF != checksum:
+			raise ValueError("checksum error")
+		return out
+
+	@staticmethod
+	def expand_repeats(data):
+		"""$90 and a number repeat the byte before it, so that it is there that many times. $90 and 0 is a real $90."""
+		pieces = bytes(data).split(b"\x90")
+		out, pos = bytearray(pieces[0]), 1
+		while pos < len(pieces):
+			piece = pieces[pos]
+			if not piece: # The number is a $90 itself, or the data ends here
+				if pos + 1 >= len(pieces):
+					break
+				out += out[-1:] * 0x8F
+				pos += 1
+				out += pieces[pos]
+			else:
+				out += b"\x90" if piece[0] == 0 else out[-1:] * (piece[0] - 1)
+				out += piece[1:]
+			pos += 1
+		return bytes(out)
+
+	@classmethod
+	def unsqueeze(cls, data, pos):
+		"""Huffman codes with the tree in front, then repeats."""
+		count = int.from_bytes(data[pos : pos + 2], "little")
+		if not count:
+			return b""
+		if count > 256 or pos + 2 + count * 4 > len(data):
+			raise ValueError("the packed data is wrong")
+		links = struct.unpack_from(f"<{count * 2}h", data, pos + 2)
+		out = bytearray()
+		node = 0
+		for byte in data[pos + 2 + count * 4 :]:
+			for bit in range(8):
+				node = links[node * 2 + (byte >> bit & 1)]
+				if node < 0:
+					if node == -257:
+						return cls.expand_repeats(out)
+					out.append(-node - 1)
+					node = 0
+		raise ValueError("the packed data ends too early")
+
+	@classmethod
+	def _uncrunch(cls, data, pos):
+		"""LZW as made by CRUNCH 2: codes of 9 to 12 bits, then repeats. Once all 4096 codes are taken, codes that were
+		never used get a new meaning. Which one depends on the hash table of CRUNCH, so that is rebuilt here exactly."""
+		SLOTS, FREE, ROOT = 5003, -1, 0xFFFF
+		read = cls._Bits(data, pos)
+		out = bytearray()
+		before, last, used, slots = [], [], [], []
+		width = 9
+
+		def hash_places(prev, char):
+			step = ((prev >> 4 & 0xFF ^ char) | (prev & 15) << 8) + 1
+			place = step
+			while True:
+				if place: # The first place is never used
+					yield place
+				place = (place + step) % SLOTS
+
+		def add(prev, char, is_used):
+			nonlocal width
+			for place in hash_places(prev, char):
+				if slots[place] == FREE:
+					slots[place] = len(before)
+					break
+			before.append(prev)
+			last.append(char)
+			used.append(is_used)
+			if len(before) + 1 == 1 << width and width < 12:
+				width += 1
+
+		def reuse(prev, char):
+			for place in hash_places(prev, char):
+				code = slots[place]
+				if code == FREE:
+					return
+				if not used[code]:
+					before[code], last[code] = prev, char
+					return
+
+		def start_over():
+			nonlocal width
+			before.clear()
+			last.clear()
+			used.clear()
+			slots[:] = [FREE] * SLOTS
+			width = 9
+			for char in range(256):
+				add(ROOT, char, True)
+			for _ in range(4): # The codes 256 to 259 are commands
+				add(0x7FFF, 0, True)
+
+		start_over()
+		prev, first, skip = ROOT, 0, True
+		while True:
+			code = read.read(width)
+			if 0x100 <= code < 0x104:
+				if code == 0x100:
+					return cls.expand_repeats(out), read.pos
+				if code == 0x101:
+					start_over()
+					prev, skip = ROOT, True
+				continue
+			if code >= len(before):
+				if prev == ROOT or code > len(before):
+					raise ValueError("the packed data is wrong")
+				add(prev, first, True) # The code being defined right now
+				skip = True
+			used[code] = True
+			text, node = bytearray(), code
+			while before[node] != ROOT:
+				text.append(last[node])
+				node = before[node]
+				if len(text) > 4096:
+					raise ValueError("the packed data is wrong")
+			first = last[node]
+			text.append(first)
+			text.reverse()
+			out += text
+			if skip:
+				skip = False
+			elif len(before) < 4096:
+				add(prev, first, False)
+			else:
+				reuse(prev, first)
+			prev = code
+
+	@classmethod
+	def _unpack_lzh(cls, data, pos):
+		"""LZH as made by CRLZH: like -lh1- of LHA, but with a window of 2 KB and a code for the end."""
+		CHARS, END = 315, 256
+		son, _, update, tree_size, high_bits, code_lengths = ARCFileSystemPlugin._lh1_codec(CHARS)
+		bits = cls._Bits(data, pos)
+		read = bits.read
+		out = bytearray(b" " * 4096) # What a repeat can find in front of the file
+		while True:
+			node = son[tree_size - 1]
+			while node < tree_size:
+				node = son[node + read(1)]
+			symbol = node - tree_size
+			update(symbol)
+			if symbol < 256:
+				out.append(symbol)
+			elif symbol == END:
+				return bytes(out[4096:]), bits.pos
+			else:
+				value = read(8)
+				high, more = high_bits[value], code_lengths[value] - 2
+				value = value << more | read(more)
+				start = len(out) - (high << 6 | value & 63) - 1
+				for place in range(start, start + symbol - 254):
+					out.append(out[place])
+
+	@staticmethod
+	def _arc_lzw(data, longest):
+		"""LZW of ARC: 9 bit codes and up, which come in groups of 8. Code 256 starts over."""
+		out = bytearray()
+		start = [bytes([value]) for value in range(256)] + [b""]
+		table, width, prev = start[:], 9, b""
+		pos = index = 0 # Where the group of codes starts, and the next code in it
+		while True:
+			bit = index * width
+			at = pos + (bit >> 3)
+			if at * 8 + (bit & 7) + width > len(data) * 8:
+				return bytes(out)
+			code = int.from_bytes(data[at : at + 4], "little") >> (bit & 7) & ((1 << width) - 1)
+			index += 1
+			if index == 8:
+				pos, index = pos + width, 0
+			if code == 256:
+				if index:
+					pos, index = pos + width, 0
+				table, width, prev = start[:], 9, b""
+				continue
+			if code < len(table):
+				text = table[code]
+			elif code == len(table) and prev:
+				text = prev + prev[:1]
+			else:
+				raise ValueError("the packed data is wrong")
+			out += text
+			if prev and len(table) < 1 << longest:
+				table.append(prev + text[:1])
+				if len(table) == 1 << width and width < longest:
+					if index:
+						pos, index = pos + width, 0
+					width += 1
+			prev = text
+
+	@classmethod
+	def unpack_arc(cls, method, packed, size, crc):
+		"""Unpacks a file from an ARC archive, or raises ValueError."""
+		if method in (1, 2):
+			out = packed
+		elif method == 3:
+			out = cls.expand_repeats(packed)
+		elif method == 4:
+			out = cls.unsqueeze(packed, 0)
+		elif method == 8:
+			out = cls.expand_repeats(cls._arc_lzw(packed[1:], 12)) if packed[:1] == b"\x0c" else b""
+		elif method == 9:
+			out = cls._arc_lzw(packed, 13)
+		else:
+			raise ValueError(f"packing method {method} is not supported")
+		if len(out) != size or ARCFileSystemPlugin.lha_crc(out) != crc:
+			raise ValueError("checksum error")
+		return out
+
+
+class CPMArchivePlugin(BaseVFSHandler):
+	"""Read-only driver for what CP/M programs pack files into. The C64 has other formats with the same endings,
+	so these are recognized by what is in them:
+	  .lbr       library of NULU and LU. Its directory has 32 bytes for every file, and the first one is the directory itself:
+	             status (0 = in use), name 8+3, start and length in sectors of 128 bytes, CRC, dates, unused bytes in the last sector
+	  .arc .ark  archive of ARC on MS-DOS and ARK on CP/M
+	  ?Q? ?Z? ?Y?  a single packed file, see CPMUnpacker. Libraries mostly contain these
+	Packed files are shown with their original name and are unpacked when they are read.
+	"""
+	has_pc_names = True
+	size_heading = "Size"
+	ENDINGS = (".lbr", ".arc", ".ark")
+	ARC_METHODS = {1: "ARC", 2: "ARC", 3: "PAK", 4: "SQZ", 8: "CRU", 9: "SQU"}
+
+	@staticmethod
+	def recognize(data):
+		"""Returns "LBR", "ARC", "FILE" (a single packed file) or ""."""
+		if data[:12] == b"\0" + b" " * 11 and data[12:14] == b"\0\0" and data[14:16] != b"\0\0":
+			return "LBR"
+		if len(data) >= 29 and data[0] == 0x1A and 1 <= data[1] <= 9:
+			name = bytes(data[2:15]).split(b"\0")[0]
+			if 1 <= len(name) <= 12 and all(32 < byte < 127 for byte in name):
+				return "ARC"
+		return "FILE" if CPMUnpacker.packing(data) else ""
+
+	@classmethod
+	def handles(cls, filename, data):
+		"""True if this driver has to open the file, and not the one for the Commodore format with the same ending."""
+		found, ending = cls.recognize(data), os.path.splitext(filename.lower())[1]
+		return found == "FILE" and cls._is_packed_ending(ending) or found in ("LBR", "ARC") and ending in cls.ENDINGS
+
+	@staticmethod
+	def _is_packed_ending(ending):
+		"""Packing changes the middle letter of the ending, or adds it to a short one: .DOC to .DQC, .C to .CQ."""
+		return 2 < len(ending) < 5 and ending[2].lower() in "qzy"
+
+	@classmethod
+	def is_packed_item(cls, panel, item):
+		"""True if an entry of a panel is a single packed file. It is only read if the name looks like one."""
+		if item.get("is_directory") or not cls._is_packed_ending(os.path.splitext(item.get("name", ""))[1]):
+			return False
+		try:
+			if panel.get("is_in_container") and panel.get("vfs_handler"):
+				data = bytes(panel["vfs_handler"].extract_file_bytes(item.get("vfs_meta") or {})[:128])
+			else:
+				with open(os.path.join(panel["current_path"], item["name"]), "rb") as f_in:
+					data = f_in.read(128)
+		except Exception:
+			return False
+		return cls.recognize(data) == "FILE"
+
+	@staticmethod
+	def clean_name(base, ending):
+		"""Puts a CP/M name together, without characters that can't be in the name of a file on the computer."""
+		clean = lambda text: "".join("_" if char in '/\\:*?"<>|.' or not 32 < ord(char) < 127 else char for char in text.strip())
+		base, ending = clean(base) or "NONAME", clean(ending)
+		return f"{base}.{ending}" if ending else base
+
+	def mount(self):
+		self.archive_kind = self.recognize(self.payload)
+		if not self.archive_kind:
+			raise ValueError("Not a valid CP/M archive.")
+		self.format_type = {"LBR": "CP/M LBR", "ARC": "CP/M ARC", "FILE": "CP/M PACKED"}[self.archive_kind]
+		self.default_dir_track = 1
+		self.default_dir_sector = 0
+		self.max_tracks_limit = 1
+		self.read_only = True
+		self.no_sector_editor = True
+		self.no_bam_editor = True
+		self.free_sectors_count = 0
+		self.disk_label_msg = {"LBR": "0 CP/M LIBRARY", "ARC": "0 CP/M ARC ARCHIVE", "FILE": "0 CP/M PACKED FILE"}[self.archive_kind]
+		self.file_list = [{
+			"name": "..", "is_directory": True, "is_virtual_container": False,
+			"type_display": "UP-DIR", "size_display": " ", "modify_time_str": " -- -- -- "
+		}]
+		members = {"LBR": self._read_library, "ARC": self._read_arc, "FILE": self._read_single}[self.archive_kind]()
+		taken = {name.upper() for name, *_ in members}
+		for name, kind, offset, size, extra in members:
+			meta = {"offset": offset, "bytes": size, "sector": 0, "blocks": (size + 253) // 254}
+			meta.update(extra)
+			shown = size
+			if self.archive_kind != "ARC" and kind in CPMUnpacker.METHOD_NAMES.values():
+				original = CPMUnpacker.original_name(self.payload[offset : offset + 90])
+				# If the unpacked file is in the archive too, this one stays packed
+				if self.archive_kind == "FILE" or original.upper() not in taken:
+					taken.add(original.upper())
+					name, meta["unpack"] = original, True
+			elif self.archive_kind == "ARC":
+				shown = extra["size"]
+			self.file_list.append({
+				"name": name,
+				"is_directory": False,
+				"is_virtual_container": False,
+				"type_display": kind,
+				"size_display": f"{(shown + 1023) // 1024}K",
+				"modify_time_str": "  -- -- --  ",
+				"vfs_meta": meta,
+			})
+
+	def _read_library(self):
+		"""Returns [(name, type, offset, size, more), ...]."""
+		data, members = self.payload, []
+		for pos in range(32, min(int.from_bytes(data[14:16], "little") * 128, len(data) - 31), 32):
+			entry = bytes(data[pos : pos + 32])
+			if entry[0] != 0: # $FE is a deleted file, $FF an entry that was never used
+				continue
+			text = bytes(byte & 0x7F for byte in entry[1:12]).decode("ascii")
+			start, length = int.from_bytes(entry[12:14], "little") * 128, int.from_bytes(entry[14:16], "little") * 128
+			size = length - (entry[26] if entry[26] < 128 and length else 0)
+			kind = CPMUnpacker.packing(data[start : start + 90]) if size else ""
+			more = {"crc": int.from_bytes(entry[16:18], "little"), "length": length}
+			members.append((self.clean_name(text[:8], text[8:]), kind or "LBR", start, size, more))
+		return members
+
+	def _read_arc(self):
+		data, members, pos = self.payload, [], 0
+		while pos + 25 <= len(data) and data[pos] == 0x1A and data[pos + 1]:
+			method = data[pos + 1]
+			start = pos + (25 if method == 1 else 29) # The oldest method has no size of the unpacked file
+			packed = int.from_bytes(data[pos + 15 : pos + 19], "little")
+			size = packed if method == 1 else int.from_bytes(data[pos + 25 : pos + 29], "little")
+			base, _, ending = bytes(data[pos + 2 : pos + 15]).split(b"\0")[0].decode("latin-1").partition(".")
+			more = {"method": method, "size": size, "crc": int.from_bytes(data[pos + 23 : pos + 25], "little")}
+			members.append((self.clean_name(base, ending), self.ARC_METHODS.get(method, "ARC"), start, packed, more))
+			pos = start + packed
+		return members
+
+	def _read_single(self):
+		return [("", CPMUnpacker.packing(self.payload), 0, len(self.payload), {})]
+
+	@staticmethod
+	def _library_crc(data):
+		crc = 0
+		for byte in data:
+			crc ^= byte << 8
+			for _ in range(8):
+				crc = (crc << 1 ^ 0x1021 if crc & 0x8000 else crc << 1) & 0xFFFF
+		return crc
+
+	def extract_file_bytes(self, vfs_meta_node):
+		"""Returns a file, unpacked. A damaged one gives an error."""
+		start, size = vfs_meta_node["offset"], vfs_meta_node["bytes"]
+		stored = bytes(self.payload[start : start + size])
+		try:
+			if vfs_meta_node.get("unpack"): # Has its own checksum
+				return CPMUnpacker.unpack(stored)
+			# Without a checksum, a library may lack the end of its last sector, which is only filling after a text
+			only_filling = self.archive_kind == "LBR" and not vfs_meta_node["crc"] and size - len(stored) < 128
+			if len(stored) != size and not (stored and only_filling):
+				raise ValueError("the archive is cut short")
+			if self.archive_kind == "ARC":
+				return CPMUnpacker.unpack_arc(vfs_meta_node["method"], stored, vfs_meta_node["size"], vfs_meta_node["crc"])
+			if vfs_meta_node.get("crc"): # 0 if the program that made the library didn't calculate it
+				whole = bytes(self.payload[start : start + vfs_meta_node["length"]])
+				if self._library_crc(whole) != vfs_meta_node["crc"]:
+					raise ValueError("checksum error")
+			return stored
+		except ValueError as err:
+			reason = "the archive is cut short" if len(stored) < size else err
+			raise ValueError(f"This file can't be read: {reason}.")
 
 # ----------------------------------------------------------------------------
 # MODULE: src/03_drivers_cmd/01_cmd_base.py
@@ -9308,7 +13751,7 @@ class BaseCMDFloppyPlugin(BaseVFSHandler):
 			return False
 
 		# Extract the Device Identification settings safely
-		self.disk_label_msg = '0 "cmd fd		  " fd 1h'
+		self.disk_label_msg = '0 "cmd fd          " fd 1h'
 
 		# --- PHASE 3: SWEEP THE 32 CONTIGUOUS MASTER PARTITION SECTORS ---
 		p_count = 0 
@@ -9364,6 +13807,7 @@ class BaseCMDFloppyPlugin(BaseVFSHandler):
 				# Scale parameters precisely to 512-byte hardware blocks to match verified signatures
 				part_node = {
 					"index": p_count,
+					"number": (sec_step * 8) + slot_idx,
 					"name": p_name,
 					"type_flag": p_type,
 					"type_string": type_str,
@@ -9394,6 +13838,7 @@ class BaseCMDFloppyPlugin(BaseVFSHandler):
 
 		total_fd_blocks = 3200 if self.format_type == "D2M" else 6400
 		self.free_sectors_count = max(0, total_fd_blocks - total_allocated_blocks) * 2
+		CMDPartitionManager.mark_default_partition(self, dev_block_ptr)
 		return True
 
 	def navigate_forward(self, track, sector, name):
@@ -9651,7 +14096,7 @@ class DHDFileSystemPlugin(BaseVFSHandler):
 				# THE SAFE HARDWARE ENFORCEMENT: Honor the exact raw physical LBA sector boundaries from your real drive dump! [1.13]
 				total_hardware_blocks = parsed_device_blocks
 
-		self.disk_label_msg = '0 "cmd hd		  " hd 1h'
+		self.disk_label_msg = '0 "cmd hd          " hd 1h'
 		
 		# --- PHASE 3: SWEEP THE 32 CONTIGUOUS MASTER PARTITION SECTORS ---
 		p_count = 0 
@@ -9715,7 +14160,8 @@ class DHDFileSystemPlugin(BaseVFSHandler):
 						total_allocated_blocks += total_blocks
 				
 				part_node = {
-					"index": p_count, "name": p_name, "type_flag": p_type, "type_string": type_str,
+					"index": p_count, "number": (sec_step * 8) + slot_idx,
+					"name": p_name, "type_flag": p_type, "type_string": type_str,
 					"start_lba": start_lba, "blocks_count": total_blocks,
 					"byte_start": start_lba * 512, "byte_length": total_blocks * 512
 				}
@@ -9731,29 +14177,10 @@ class DHDFileSystemPlugin(BaseVFSHandler):
 				})
 				p_count += 1
 				
-		# --- DHD CAPACITY ALLOCATION FORENSIC LOGGER ---
-		# We dump the raw parameters to an external text file to catch any value drift or index clamping!
-		try:
-			with open("dhd_capacity_trace.txt", "w") as diag_file:
-				diag_file.write("=== CMD DHD DRIVE PLATTER CAPACITY AUDIT PASS ===\n")
-				diag_file.write(f"Raw len(self.payload) Size : {len(self.payload)} Bytes\n")
-				diag_file.write(f"Fallback File Blocks Count  : {len(self.payload) // 512} Blocks\n\n")
-				
-				diag_file.write("--- Zone 2 Platter Size Registers Extracted ---\n")
-				diag_file.write(f"Raw MSB Byte	(Offset 0x138): {max_platter_msb} (0x{max_platter_msb:02X})\n")
-				diag_file.write(f"Raw Middle Byte (Offset 0x170): {max_platter_mid} (0x{max_platter_mid:02X})\n")
-				diag_file.write(f"Raw LSB Byte	(Offset 0x1A8): {max_platter_lsb} (0x{max_platter_lsb:02X})\n")
-				diag_file.write(f"Calculated 24-Bit Max Blocks: {total_hardware_blocks}\n\n")
-				
-				diag_file.write("--- Accumulator Results ---\n")
-				diag_file.write(f"Total Allocated Blocks Sum  : {total_allocated_blocks}\n")
-				diag_file.write(f"Raw Theoretical Difference  : {total_hardware_blocks - total_allocated_blocks}\n")
-		except Exception as trace_err:
-			pass
-
 		# --- REALLOCATION CAPACITY POOL FLUSH ---
 		free_blocks_pool = max(0, total_hardware_blocks - total_allocated_blocks)
 		self.free_sectors_count = free_blocks_pool * 2
+		CMDPartitionManager.mark_default_partition(self, config_base_offset + 0x100)
 		
 		return True
 		
@@ -9941,7 +14368,17 @@ class DNPFileSystemPlugin(BaseVFSHandler):
 		computed_blocks_count = len(self.payload) // 256
 
 		# Pass the dynamically calculated block length straight down to your lower driver mechanics
+		previous = getattr(self, "dnp_h", None)
 		self.dnp_h = DNPNativeHandler(mem_stream, computed_blocks_count)
+
+		# Refreshing an open image must not leave the folder being viewed, as long as it still exists
+		if previous and (previous.current_track, previous.current_sector) != (1, 1):
+			folder_hdr = self.dnp_h.get_raw_block(previous.current_track, previous.current_sector)
+			if folder_hdr and folder_hdr[2] == 0x48:
+				self.dnp_h.current_track = previous.current_track
+				self.dnp_h.current_sector = previous.current_sector
+				self.dnp_h.current_path = previous.current_path
+				self.dnp_h.history_stack = previous.history_stack
 		
 		# FIXED: Trigger our fresh binary BAM evaluation scanner block
 		bam_info = self.dnp_h.get_dnp_bam_matrix()
@@ -9959,9 +14396,14 @@ class DNPFileSystemPlugin(BaseVFSHandler):
 
 
 
-		# Clean Initial Entry Point: Hand over the true hardware starting block (Track 1, Sector 1)
-		self.file_list = TUIController.mine_dnp_entries(self.dnp_h, 1, 1)
-		
+		# A fresh image starts at the true hardware root (Track 1, Sector 1)
+		cur_t, cur_s = self.dnp_h.current_track, self.dnp_h.current_sector
+		self.file_list = TUIController.mine_dnp_entries(self.dnp_h, cur_t, cur_s)
+		if (cur_t, cur_s) != (1, 1):
+			folder_view = {}
+			SharedVFSController._sync_dnp_header_label(folder_view, {}, self.dnp_h)
+			self.disk_label_msg = folder_view.get("disk_label_msg", self.disk_label_msg)
+
 	def toggle_sector_allocation_status(self, track, sector):
 		"""Natively flips the allocation bit mask for a CMD Native .dnp partition 
 		by targeting Track 1, Sectors 2-32 using 32-byte track allocation blocks [1.1].
@@ -10086,6 +14528,7 @@ class DNPFileSystemPlugin(BaseVFSHandler):
 		bam_mgr = BAMManager(self)
 		cur_t = int(vfs_meta_node.get("track", 0))
 		cur_s = int(vfs_meta_node.get("sector", 0))
+		GEOSEngine.free_linked_chains(self, bam_mgr, vfs_meta_node.get("raw_slot"))
 		visited = set()
 
 		while cur_t > 0 and (cur_t, cur_s) not in visited:
@@ -10111,6 +14554,15 @@ class DNPFileSystemPlugin(BaseVFSHandler):
 
 		self.list_directory()
 		return True
+
+	def is_geos_formatted(self):
+		return GEOSEngine.is_disk_formatted(self)
+
+	def write_geos_file(self, filename, cvt_bytes, convert_disk=False):
+		"""Writes a .CVT stream as a native GEOS GSEQ/VLIR file, optionally GEOS-formatting the disk first."""
+		result = GEOSEngine.write_file(self, filename, cvt_bytes, convert_disk)
+		self.list_directory()
+		return result
 
 	def write_file(self, filename, raw_bytes, file_type="PRG"):
 		"""Writes a flat CBM file (PRG/SEQ/USR) into a CMD Native (.dnp) partition (root or subdirectory)."""
@@ -10448,7 +14900,9 @@ class DNPNativeHandler(BaseContainerHandler):
 		header_track = track
 		header_sector = sector
 		
-		while lt != 0:
+		followed = set()  # A damaged or protected disk can have a chain that never ends
+		while lt != 0 and (lt, ls) not in followed:
+			followed.add((lt, ls))
 			try:
 				sec_data = self.read_virtual_sector(lt, ls)
 			except IndexError:
@@ -10492,6 +14946,7 @@ class DNPNativeHandler(BaseContainerHandler):
 					s_lbl = "SUB-DIR"
 				else:
 					t_lbl = "PRG" if act_t == 0x02 else "SEQ" if act_t == 0x01 else "USR" if act_t == 0x03 else "REL" if act_t == 0x04 else "???"
+					t_lbl = GEOSEngine.file_label(self, slot) or t_lbl
 					s_lbl = f"{b_cnt}B"
 					
 				entries.append({
@@ -10551,31 +15006,76 @@ class DNPNativeHandler(BaseContainerHandler):
 # MODULE: src/07_app_runtime/00_shared_helpers.py
 # ----------------------------------------------------------------------------
 
+def install_library(module_name, pip_package_name):
+	"""Installs a library with pip and loads it. Raises an exception if that does not work."""
+	global pygame
+	import importlib
+	subprocess.check_call([sys.executable, "-m", "pip", "install", pip_package_name])
+	importlib.invalidate_caches()
+	module = __import__(module_name)
+	if module_name == "pygame":
+		pygame = module
+
+def tui_offer_pygame_install(stdscr, app_state):
+	"""Asks to install pygame when the graphical mode is chosen without it. Returns True if it can be used now."""
+	if getattr(sys, "frozen", False): # The standalone program has no pip
+		app_state["command_buffer"] = "ALERT: The graphical mode is not available in this copy."
+		return False
+	if not tui_confirm_delete(stdscr, "Pygame is not installed. Install it now?", "INSTALL PYGAME"):
+		app_state["command_buffer"] = "Pygame was not installed. Staying in text mode."
+		return False
+
+	# Leave the text screen while pip runs, so that its messages can be read
+	curses.def_prog_mode()
+	curses.endwin()
+	try:
+		print("\n Installing pygame...\n", flush=True)
+		install_library("pygame", OPTIONAL_LIBS["pygame"])
+		app_state["command_buffer"] = "Pygame was installed."
+		return True
+	except Exception as err:
+		print(f"\n The installation did not work: {str(err)}")
+		input(" Press ENTER to go back to text mode: ")
+		app_state["command_buffer"] = "ALERT: Pygame could not be installed. Staying in text mode."
+		return False
+	finally:
+		curses.reset_prog_mode()
+		curses.curs_set(0)
+		stdscr.clear()
+		stdscr.refresh()
+
 def verify_and_bootstrap_dependencies():
-	"""Natively inspects the workstation environment for mandatory external drivers."""
+	"""Offers to install missing libraries. Only a missing mandatory one stops the program.
+	Pygame is only asked about if the graphical mode is the saved mode; Settings asks when it is switched on."""
 	if getattr(sys, "frozen", False):
 		return
-	for module_name, pip_package_name in MANDATORY_LIBS.items():
-		if pip_package_name is None:
-			continue
+	wanted = dict(MANDATORY_LIBS)
+	if ConfigurationManager.load_application_settings().get("visual_mode") == "PETSCII":
+		wanted.update(OPTIONAL_LIBS)
+	for module_name, pip_package_name in wanted.items():
 		try:
 			__import__(module_name)
+			continue
 		except ImportError:
+			required = module_name in MANDATORY_LIBS
+		if required:
 			print(f"\n SYSTEM CONFIGURATION WARNING: The '{module_name}' library is required.")
-			is_interactive = hasattr(sys.stdin, "isatty") and sys.stdin.isatty() and hasattr(sys.stdout, "isatty") and sys.stdout.isatty()
-			if not is_interactive:
-				print(" Automatic installation is unavailable because this session is not running in an interactive terminal.")
-				sys.exit(1)
-			user_choice = input(f" Install '{pip_package_name}' via pip right now? (y/n): ").strip().lower()
-			if user_choice == 'y':
-				try:
-					subprocess.check_call([sys.executable, "-m", "pip", "install", pip_package_name])
-					__import__(module_name)
-				except Exception as err:
-					print(f"\n AUTOMATED INSTALLATION ROUTINE FAILED: {str(err)}")
-					sys.exit(1)
-			else:
-				sys.exit(1)
+		else:
+			print(f"\n The '{module_name}' library is not installed. It is only needed for the graphical mode.")
+		is_interactive = hasattr(sys.stdin, "isatty") and sys.stdin.isatty() and hasattr(sys.stdout, "isatty") and sys.stdout.isatty()
+		installed = False
+		if not is_interactive:
+			print(" Automatic installation is unavailable because this session is not running in an interactive terminal.")
+		elif input(f" Install '{pip_package_name}' via pip right now? (y/n): ").strip().lower() == "y":
+			try:
+				install_library(module_name, pip_package_name)
+				installed = True
+			except Exception as err:
+				print(f"\n AUTOMATED INSTALLATION ROUTINE FAILED: {str(err)}")
+				if not required:
+					input(" Press ENTER to continue in text mode: ")
+		if required and not installed:
+			sys.exit(1)
 
 def tui_prompt_overwrite(stdscr, filename):
 	max_y, max_x = stdscr.getmaxyx()
@@ -10589,7 +15089,7 @@ def tui_prompt_overwrite(stdscr, filename):
 	stdscr.addstr(sy + box_h - 1, sx, "└" + "─" * (box_w - 2) + "┘")
 	stdscr.addstr(sy + 1, sx + 2, f"DUPLICATE FILE: '{filename[:32]}'", curses.A_BOLD)
 	stdscr.addstr(sy + 3, sx + 2, "File already exists in destination panel.")
-	stdscr.addstr(sy + 5, sx + 2, " [R] Replace	  [S] Skip	 [ESC/C] Cancel ", curses.A_REVERSE)
+	stdscr.addstr(sy + 5, sx + 2, " [R] Replace   [S] Skip   [ESC/C] Cancel ", curses.A_REVERSE)
 	stdscr.attroff(curses.color_pair(4))
 	stdscr.refresh()
 	while True:
@@ -10614,7 +15114,7 @@ def tui_show_copy_progress(stdscr, cur_num, total_num, filename):
 	stdscr.attroff(curses.color_pair(4))
 	stdscr.refresh()
 
-def tui_confirm_delete(stdscr, prompt_text):
+def tui_confirm_delete(stdscr, prompt_text, title=None):
 	import textwrap
 	max_y, max_x = stdscr.getmaxyx()
 	wrap_w = min(max_x - 8, 68)
@@ -10623,7 +15123,7 @@ def tui_confirm_delete(stdscr, prompt_text):
 	box_h = 6 + len(lines)
 	sx = max(0, (max_x - box_w) // 2)
 	sy = max(0, (max_y - box_h) // 2)
-	title = "WARNING / CONFIRM" if str(prompt_text).lower().startswith("warning") else "CONFIRM DELETE"
+	title = title or "WARNING / CONFIRM" if title or str(prompt_text).lower().startswith("warning") else "CONFIRM DELETE"
 	stdscr.attron(curses.color_pair(4))
 	for r in range(box_h):
 		stdscr.addstr(sy + r, sx, "│" + " " * (box_w - 2) + "│")
@@ -10632,7 +15132,7 @@ def tui_confirm_delete(stdscr, prompt_text):
 	stdscr.addstr(sy + 1, sx + 2, title, curses.A_BOLD)
 	for idx_l, l_txt in enumerate(lines):
 		stdscr.addstr(sy + 3 + idx_l, sx + 2, l_txt[:box_w - 4])
-	stdscr.addstr(sy + 4 + len(lines), sx + 2, " [Y] Yes	  [N / ESC] No ", curses.A_REVERSE)
+	stdscr.addstr(sy + 4 + len(lines), sx + 2, " [Y] Yes      [N / ESC] No ", curses.A_REVERSE)
 	stdscr.attroff(curses.color_pair(4))
 	stdscr.refresh()
 	while True:
@@ -10646,13 +15146,14 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 
 	fmt_idx = next((i for i, s in enumerate(all_specs) if s["can_fit"]), 0)
 	active_field = 0
-	fname_buf = []
-	label_buf = list("NEW DISK")
-	id_buf = list("2A")
+	form = FieldForm()
+	name_field = TextField("", 24, allowed=lambda char: char not in '\\/:*?"<>|')
+	label_field = TextField("NEW DISK", 16, str.upper)
+	id_field = TextField("2A", 2, str.upper)
 	max_dnp_init = min(255, max(2, free_b // 65536))
 	dnp_tracks = max_dnp_init
-	dhd_mb_buf = list("20MB")
-	dhd_res_buf = list("384")
+	size_field = TextField("20MB", 8, str.upper, lambda char: char.isdigit() or char in "KMGB")
+	res_field = TextField("384", 5, allowed=str.isdigit)
 	dhd_dynamic = True
 	err_msg = ""
 
@@ -10668,28 +15169,29 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 		ext_suffix = "." + ext.lower()
 
 		rows = [
-			(0, f" Format	  : < {spec['label']} > "),
-			(1, f" File Name  : [ {''.join(fname_buf):<16} ]{ext_suffix} "),
+			(0, f" Format     : < {spec['label']} > ", None),
+			(1, f" File Name  : [ {name_field.show(24)}]{ext_suffix} ", name_field),
 		]
-		if ext not in ("D2M", "D4M", "DHD"):
-			rows.append((2, f" Disk Label : [ {''.join(label_buf)} ] "))
-			rows.append((3, f" Disk ID	  : [ {''.join(id_buf)} ] "))
+		if ext not in ("D2M", "D4M", "DHD") and not spec.get("cpm"):
+			rows.append((2, f" Disk Label : [ {label_field.show(16)}] ", label_field))
+			rows.append((3, f" Disk ID    : [ {id_field.show(2)}] ", id_field))
 		if ext == "DNP":
 			max_t = min(255, max(2, free_b // 65536))
 			dnp_tracks = max(2, min(max_t, dnp_tracks))
 			file_cbm_blks = (dnp_tracks * 65536 + 253) // 254
 			inner_free_blks = max(0, (dnp_tracks * 256) - 64)
-			rows.append((4, f" Tracks	  : < {dnp_tracks:>3} > (2-{max_t} | {file_cbm_blks}B file, {inner_free_blks} free) "))
+			rows.append((4, f" Tracks     : < {dnp_tracks:>3} > (2-{max_t} | {file_cbm_blks}B file, {inner_free_blks} free) ", None))
 		elif ext == "DHD":
-			rows.append((4, f" Drive Size : [ {''.join(dhd_mb_buf)} ] (75KB - 8G) "))
-			rows.append((5, f" Sys Start  : [ {''.join(dhd_res_buf)} ] (128-blk step, 384=def) "))
+			rows.append((4, f" Drive Size : [ {size_field.show(8)}] (75KB - 8G) ", size_field))
+			rows.append((5, f" Sys Start  : [ {res_field.show(5)}] (128-blk step, 384=def) ", res_field))
 			mode_lbl = "Dynamic (Expanding)" if dhd_dynamic else "Full Size (Pre-allocated)"
-			rows.append((6, f" Image Mode : < {mode_lbl} > "))
+			rows.append((6, f" Image Mode : < {mode_lbl} > ", None))
 
 		valid_fields = [0] if not can_fit else [r[0] for r in rows]
 		if active_field not in valid_fields:
 			active_field = 0
 
+		form.start(sx, sx + box_w)
 		stdscr.attron(curses.color_pair(4))
 		for r in range(box_h):
 			if r == 0:
@@ -10702,28 +15204,38 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 		stdscr.addstr(sy + 1, sx + 3, f"CREATE DISK IMAGE ({target_side.upper()} PANEL)", curses.A_BOLD)
 		stdscr.addstr(sy + 2, sx + 2, "─" * (box_w - 4))
 
-		for idx, (f_id, txt) in enumerate(rows):
+		for idx, (f_id, txt, field) in enumerate(rows):
 			if not can_fit and f_id != 0:
 				attr = curses.color_pair(4) | curses.A_DIM
 			elif active_field == f_id:
 				attr = curses.color_pair(3)
 			else:
 				attr = curses.color_pair(4)
-			stdscr.addstr(sy + 4 + idx, sx + 3, f"{txt:<{box_w - 6}}"[:box_w - 6], attr)
+			form.put_text(
+				stdscr, f_id if can_fit or f_id == 0 else None, sx + 3, sy + 4 + idx,
+				f"{txt:<{box_w - 6}}"[:box_w - 6], attr, field, active_field == f_id,
+			)
 
 		if not can_fit:
 			stdscr.addstr(sy + 12, sx + 3, f"{spec['req_text']:<{box_w - 6}}"[:box_w - 6], curses.color_pair(2) | curses.A_BOLD)
-		elif ext == "DHD" and int("".join(dhd_res_buf) or "0") < 384:
+		elif spec.get("cpm"):
+			stdscr.addstr(sy + 12, sx + 3, ImageCreatorEngine.CPM_HINT)
+		elif ext == "DHD" and int(res_field.text or "0") < 384:
 			stdscr.addstr(sy + 12, sx + 3, "Warning: < 384 reserved blocks may fail in VICE.", curses.color_pair(4) | curses.A_BOLD)
 		if err_msg:
 			stdscr.addstr(sy + 13, sx + 3, f"{err_msg:<{box_w - 6}}"[:box_w - 6], curses.color_pair(2) | curses.A_BOLD)
 
 		footer = " [UP/DN] Field | [L/R] Opt | [ENTER] Create | [ESC] Cancel "
 		stdscr.addstr(sy + 15, sx + max(2, (box_w - len(footer)) // 2), footer[:box_w - 4], curses.A_REVERSE)
+		form.footer(sx + max(2, (box_w - len(footer)) // 2), sy + 15, footer)
 		stdscr.attroff(curses.color_pair(4))
 		stdscr.refresh()
 
-		k = stdscr.getch()
+		k, clicked = form.read_text(stdscr)
+		if clicked is not None:
+			active_field = clicked
+		if k < 0:
+			continue
 		err_msg = ""
 		if k == 27:
 			app_state["command_buffer"] = "Create Image cancelled."
@@ -10749,31 +15261,13 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 			else:
 				dnp_tracks = 2 if dnp_tracks >= max_t else (dnp_tracks + 1)
 		elif active_field == 5 and ext == "DHD" and k in (curses.KEY_LEFT, curses.KEY_RIGHT):
-			cur_s = (int("".join(dhd_res_buf) or "384") // 128) * 128
+			cur_s = (int(res_field.text or "384") // 128) * 128
 			cur_s = max(0, cur_s + (-128 if k == curses.KEY_LEFT else 128))
-			dhd_res_buf[:] = list(str(cur_s))
+			res_field.text = str(cur_s)
 		elif active_field == 6 and ext == "DHD" and k in (curses.KEY_LEFT, curses.KEY_RIGHT, 32):
 			dhd_dynamic = not dhd_dynamic
-		elif k in (8, 127, 263, curses.KEY_BACKSPACE):
-			buf_map = {1: fname_buf, 2: label_buf, 3: id_buf, 5: dhd_res_buf}
-			if ext == "DHD":
-				buf_map[4] = dhd_mb_buf
-			if active_field in buf_map and buf_map[active_field]:
-				buf_map[active_field].pop()
-		elif 32 <= k <= 126:
-			ch = chr(k)
-			if active_field == 1 and len(fname_buf) < 24 and ch not in '\\/:*?"<>|':
-				fname_buf.append(ch)
-			elif active_field == 2 and len(label_buf) < 16:
-				label_buf.append(ch.upper())
-			elif active_field == 3 and len(id_buf) < 2:
-				id_buf.append(ch.upper())
-			elif active_field == 4 and ext == "DHD" and (ch.isdigit() or ch.upper() in ("K", "M", "G", "B")) and len(dhd_mb_buf) < 8:
-				dhd_mb_buf.append(ch.upper())
-			elif active_field == 5 and ext == "DHD" and ch.isdigit() and len(dhd_res_buf) < 5:
-				dhd_res_buf.append(ch)
 		elif k in (10, 13):
-			raw_fn = "".join(fname_buf).strip()
+			raw_fn = name_field.text.strip()
 			if not raw_fn:
 				err_msg = "ERROR: Please enter a file name first."
 				continue
@@ -10784,10 +15278,12 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 				err_msg = "ERROR: Please enter a file name first."
 				continue
 
-			lbl = "".join(label_buf).strip() or "NEW DISK"
-			did = ("".join(id_buf).strip() or spec["dos_ver"])[:2]
+			lbl = label_field.text.strip() or "NEW DISK"
+			did = (id_field.text.strip() or spec["dos_ver"])[:2]
 
-			if ext == "D64":
+			if spec.get("cpm"):
+				img_bytes = CPMFileSystem.build_image(spec["cpm"])
+			elif ext == "D64":
 				img_bytes = ImageCreatorEngine.build_d64_bytes(lbl, did)
 			elif ext == "G64":
 				img_bytes = ImageCreatorEngine.build_g64_bytes(lbl, did)
@@ -10801,11 +15297,11 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 				img_bytes = ImageCreatorEngine.build_cmd_container_bytes(ext, lbl)
 			else:
 				avail_limit = free_b if panel.get("is_in_container") else ((16777213 * 512) if dhd_dynamic else free_b)
-				ok_sz, blocks_val, sz_err = ImageCreatorEngine.validate_dhd_size("".join(dhd_mb_buf), avail_limit, (int("".join(dhd_res_buf) or "384") // 128) * 128)
+				ok_sz, blocks_val, sz_err = ImageCreatorEngine.validate_dhd_size(size_field.text, avail_limit, (int(res_field.text or "384") // 128) * 128)
 				if not ok_sz:
 					err_msg = sz_err
 					continue
-				res_val = (int("".join(dhd_res_buf) or "384") // 128) * 128
+				res_val = (int(res_field.text or "384") // 128) * 128
 				img_bytes = None
 
 			raw_fn += ext_dot
@@ -10834,6 +15330,97 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 
 			FileCopyEngine._refresh_panel_view(panel)
 			return True
+		else:
+			field = next((row[2] for row in rows if row[0] == active_field), None)
+			if field:
+				field.text_key(k)
+
+DISK_ID_CHOICE_TITLE = "THIS ZIPCODE HAS TWO DIFFERENT DISK IDS"
+DISK_ID_CHOICE_TEXT = (
+	"A .D64 can only hold one ID. The one you choose is written to",
+	"track 18 sector 0 and is also used as the sector header ID.",
+	"Software that checks the disk ID usually needs the first one.",
+)
+
+def tui_choose_default_partition(stdscr, handler, title, start_id=None, exclude_id=None):
+	"""Lets the user pick the partition the drive starts in. Returns its id, or None if cancelled."""
+	choices = CMDPartitionManager.get_default_choices(handler, exclude_id)
+	if not choices:
+		return None
+	ids = [c[0] for c in choices]
+	current = getattr(handler, "default_partition_id", None)
+	sel = ids.index(start_id) if start_id in ids else ids.index(current) if current in ids else 0
+	vis, top = 10, 0
+	max_y, max_x = stdscr.getmaxyx()
+	box_w, box_h = 66, 18
+	sx = max(0, (max_x - box_w) // 2)
+	sy = max(0, (max_y - box_h) // 2)
+	while True:
+		top = max(0, min(top, sel), sel - vis + 1)
+		stdscr.attron(curses.color_pair(4))
+		for r in range(1, box_h - 1):
+			stdscr.addstr(sy + r, sx, "│" + " " * (box_w - 2) + "│")
+		stdscr.addstr(sy, sx, "┌" + "─" * (box_w - 2) + "┐")
+		stdscr.addstr(sy + box_h - 1, sx, "└" + "─" * (box_w - 2) + "┘")
+		stdscr.addstr(sy + 1, sx + 3, title[:box_w - 6], curses.color_pair(4) | curses.A_BOLD)
+		stdscr.addstr(sy + 2, sx + 2, "─" * (box_w - 4))
+		for row, (_, txt) in enumerate(choices[top : top + vis]):
+			attr = curses.color_pair(3) if top + row == sel else curses.color_pair(4)
+			stdscr.addstr(sy + 4 + row, sx + 3, f" {txt:<{box_w - 7}}"[:box_w - 6], attr)
+		stdscr.addstr(sy + 14, sx + 3, f" {sel + 1} of {len(choices)}" + ("   (> = current default)" if current in ids else ""))
+		footer = " [UP/DN] Select | [ENTER] Set as Default | [ESC] Cancel "
+		stdscr.addstr(sy + 16, sx + (box_w - len(footer)) // 2, footer, curses.A_REVERSE)
+		stdscr.attroff(curses.color_pair(4))
+		stdscr.refresh()
+
+		k = stdscr.getch()
+		if k == 27:
+			return None
+		if k in (10, 13):
+			return ids[sel]
+		if k == curses.KEY_UP:
+			sel = max(0, sel - 1)
+		elif k == curses.KEY_DOWN:
+			sel = min(len(ids) - 1, sel + 1)
+		elif k == curses.KEY_PPAGE:
+			sel = max(0, sel - vis)
+		elif k == curses.KEY_NPAGE:
+			sel = min(len(ids) - 1, sel + vis)
+
+def tui_choose_disk_id(stdscr, choices):
+	"""Asks which of a 4-pack's two disk IDs the .D64 gets. Returns the ID bytes, or None if cancelled."""
+	sel = 0
+	max_y, max_x = stdscr.getmaxyx()
+	box_w, box_h = 66, 14
+	sx = max(0, (max_x - box_w) // 2)
+	sy = max(0, (max_y - box_h) // 2)
+	while True:
+		stdscr.attron(curses.color_pair(4))
+		for r in range(1, box_h - 1):
+			stdscr.addstr(sy + r, sx, "│" + " " * (box_w - 2) + "│")
+		stdscr.addstr(sy, sx, "┌" + "─" * (box_w - 2) + "┐")
+		stdscr.addstr(sy + box_h - 1, sx, "└" + "─" * (box_w - 2) + "┘")
+		stdscr.addstr(sy + 1, sx + 3, DISK_ID_CHOICE_TITLE, curses.color_pair(4) | curses.A_BOLD)
+		stdscr.addstr(sy + 2, sx + 2, "─" * (box_w - 4))
+		for row, txt in enumerate(DISK_ID_CHOICE_TEXT):
+			stdscr.addstr(sy + 3 + row, sx + 3, txt)
+		for row, (_, txt) in enumerate(choices):
+			attr = curses.color_pair(3) if row == sel else curses.color_pair(4)
+			stdscr.addstr(sy + 8 + row, sx + 3, f" {txt:<{box_w - 7}}"[:box_w - 6], attr)
+		footer = " [UP/DN] Select | [ENTER] Copy with this ID | [ESC] Cancel "
+		stdscr.addstr(sy + 12, sx + (box_w - len(footer)) // 2, footer, curses.A_REVERSE)
+		stdscr.attroff(curses.color_pair(4))
+		stdscr.refresh()
+
+		k = stdscr.getch()
+		if k == 27:
+			return None
+		if k in (10, 13):
+			return choices[sel][0]
+		if k == curses.KEY_UP:
+			sel = max(0, sel - 1)
+		elif k == curses.KEY_DOWN:
+			sel = min(len(choices) - 1, sel + 1)
 
 def tui_cmd_partition_wizard(stdscr, app_state, target_side):
 	panel = app_state[target_side]
@@ -10849,8 +15436,9 @@ def tui_cmd_partition_wizard(stdscr, app_state, target_side):
 
 	max_nat_cbm = min(65280, (max_gap // 256) * 256)
 	t_idx, active_field = 0, 0
-	name_buf = []
-	size_buf = list(str(max(512, max_nat_cbm)))
+	form = FieldForm()
+	name_field = TextField("", 16, str.upper)
+	size_field = TextField(str(max(512, max_nat_cbm)), 8, allowed=str.isdigit)
 	err_msg = ""
 
 	max_y, max_x = stdscr.getmaxyx()
@@ -10865,6 +15453,7 @@ def tui_cmd_partition_wizard(stdscr, app_state, target_side):
 		max_field = 1 if fixed_b is not None else 2
 		active_field = min(active_field, max_field)
 
+		form.start(sx, sx + box_w)
 		stdscr.attron(curses.color_pair(4))
 		for r in range(box_h):
 			if r == 0:
@@ -10881,29 +15470,34 @@ def tui_cmd_partition_wizard(stdscr, app_state, target_side):
 		if fixed_b is not None:
 			size_disp = f"{fixed_b} CBM blocks (Fixed)"
 		elif is_nat:
-			size_disp = f"< {''.join(size_buf)} > CBM blks (512-{max_nat_cbm}, 256/trk)"
+			size_disp = f"< {size_field.text} > CBM blks (512-{max_nat_cbm}, 256/trk)"
 		else:
-			size_disp = f"[ {''.join(size_buf)} ] CBM blocks (2-{max_gap})"
+			size_disp = f"[ {size_field.show(8)}] CBM blocks (2-{max_gap})"
 
 		rows = [
-			(0, f" Type : < {spec['label']} > "),
-			(1, f" Name : [ {''.join(name_buf):<16} ] "),
-			(2, f" Size : {size_disp} "),
+			(0, f" Type : < {spec['label']} > ", None),
+			(1, f" Name : [ {name_field.show(16)}] ", name_field),
+			(2, f" Size : {size_disp} ", size_field if fixed_b is None and not is_nat else None),
 		]
 
-		for idx, (f_id, txt) in enumerate(rows):
+		for idx, (f_id, txt, field) in enumerate(rows):
 			attr = curses.color_pair(3) if active_field == f_id else curses.color_pair(4)
-			stdscr.addstr(sy + 5 + idx, sx + 3, f"{txt:<{box_w - 6}}"[:box_w - 6], attr)
+			form.put_text(stdscr, f_id if f_id <= max_field else None, sx + 3, sy + 5 + idx, f"{txt:<{box_w - 6}}"[:box_w - 6], attr, field, active_field == f_id)
 
 		if err_msg:
 			stdscr.addstr(sy + 10, sx + 3, f"{err_msg:<{box_w - 6}}"[:box_w - 6], curses.color_pair(2) | curses.A_BOLD)
 
 		footer = " [UP/DN] Field | [L/R] Adjust | [ENTER] Create | [ESC] Cancel "
 		stdscr.addstr(sy + 13, sx + max(2, (box_w - len(footer)) // 2), footer[:box_w - 4], curses.A_REVERSE)
+		form.footer(sx + max(2, (box_w - len(footer)) // 2), sy + 13, footer)
 		stdscr.attroff(curses.color_pair(4))
 		stdscr.refresh()
 
-		k = stdscr.getch()
+		k, clicked = form.read_text(stdscr)
+		if clicked is not None:
+			active_field = clicked
+		if k < 0:
+			continue
 		err_msg = ""
 		if k == 27:
 			app_state["command_buffer"] = "Create Partition cancelled."
@@ -10916,37 +15510,26 @@ def tui_cmd_partition_wizard(stdscr, app_state, target_side):
 			t_idx = (t_idx + (-1 if k == curses.KEY_LEFT else 1)) % len(allowed)
 			new_short = allowed[t_idx]["short"]
 			if new_short == "NAT":
-				size_buf = list(str(max(512, max_nat_cbm)))
+				size_field.text = str(max(512, max_nat_cbm))
 			elif allowed[t_idx]["fixed_cbm"] is None:
-				size_buf = list(str(min(256, max_gap)))
+				size_field.text = str(min(256, max_gap))
 		elif active_field == 2 and is_nat and k in (curses.KEY_LEFT, curses.KEY_RIGHT, 32):
 			if max_nat_cbm >= 512:
-				cur_cbm = max(512, min(max_nat_cbm, (int("".join(size_buf) or str(max_nat_cbm)) // 256) * 256))
+				cur_cbm = max(512, min(max_nat_cbm, (int(size_field.text or str(max_nat_cbm)) // 256) * 256))
 				if k == curses.KEY_LEFT:
 					cur_cbm = max_nat_cbm if cur_cbm <= 512 else (cur_cbm - 256)
 				else:
 					cur_cbm = 512 if cur_cbm >= max_nat_cbm else (cur_cbm + 256)
-				size_buf = list(str(cur_cbm))
-		elif k in (8, 127, 263, curses.KEY_BACKSPACE):
-			if active_field == 1 and name_buf:
-				name_buf.pop()
-			elif active_field == 2 and fixed_b is None and not is_nat and size_buf:
-				size_buf.pop()
-		elif 32 <= k <= 126:
-			ch = chr(k)
-			if active_field == 1 and len(name_buf) < 16:
-				name_buf.append(ch.upper())
-			elif active_field == 2 and fixed_b is None and not is_nat and ch.isdigit() and len(size_buf) < 8:
-				size_buf.append(ch)
+				size_field.text = str(cur_cbm)
 		elif k in (10, 13):
-			p_name = "".join(name_buf).strip()
+			p_name = name_field.text.strip()
 			if not p_name:
 				err_msg = "ERROR: Please enter a partition name first."
 				continue
 			if is_nat and max_nat_cbm < 512:
 				err_msg = "ERROR: Needs >= 512 CBM blocks (2 tracks) for Native."
 				continue
-			req_blks = fixed_b if fixed_b is not None else int("".join(size_buf) or "0")
+			req_blks = fixed_b if fixed_b is not None else int(size_field.text or "0")
 			if req_blks > max_gap:
 				err_msg = f"ERROR: Needs {req_blks} CBM blks (max gap is {max_gap})."
 				continue
@@ -10957,6 +15540,8 @@ def tui_cmd_partition_wizard(stdscr, app_state, target_side):
 			FileCopyEngine._refresh_panel_view(panel)
 			app_state["command_buffer"] = msg
 			return True
+		elif rows[active_field][2]:
+			rows[active_field][2].text_key(k)
 
 def tui_make_subdir_wizard(stdscr, app_state, target_side):
 	panel = app_state[target_side]
@@ -10974,7 +15559,8 @@ def tui_make_subdir_wizard(stdscr, app_state, target_side):
 
 	max_len = 16 if mode == "DNP" else 48
 	title_lbl = "CREATE NATIVE SUBDIRECTORY (DNP)" if mode == "DNP" else "CREATE HOST OS FOLDER"
-	name_buf = []
+	form = FieldForm()
+	name_field = TextField("", max_len, str.upper if mode == "DNP" else None, lambda char: char not in '\\/:*?"<>|', wide=mode != "DNP")
 	err_msg = ""
 
 	max_y, max_x = stdscr.getmaxyx()
@@ -10983,6 +15569,7 @@ def tui_make_subdir_wizard(stdscr, app_state, target_side):
 	sy = max(0, (max_y - box_h) // 2)
 
 	while True:
+		form.start(sx, sx + box_w)
 		stdscr.attron(curses.color_pair(4))
 		for r in range(box_h):
 			if r == 0:
@@ -10994,30 +15581,25 @@ def tui_make_subdir_wizard(stdscr, app_state, target_side):
 
 		stdscr.addstr(sy + 1, sx + 3, title_lbl, curses.A_BOLD)
 		stdscr.addstr(sy + 2, sx + 2, "─" * (box_w - 4))
-		disp_nm = "".join(name_buf)[-36:]
-		stdscr.addstr(sy + 4, sx + 3, f" Folder Name : [ {disp_nm:<36} ] ", curses.color_pair(3))
+		form.put_text(stdscr, 0, sx + 3, sy + 4, f" Folder Name : [ {name_field.show(36)}] ", curses.color_pair(3), name_field, True)
 		if err_msg:
 			stdscr.addstr(sy + 6, sx + 3, f"{err_msg:<{box_w - 6}}"[:box_w - 6], curses.color_pair(2) | curses.A_BOLD)
 
 		footer = " [ENTER] Create | [ESC] Cancel "
 		stdscr.addstr(sy + 8, sx + max(2, (box_w - len(footer)) // 2), footer, curses.A_REVERSE)
+		form.footer(sx + max(2, (box_w - len(footer)) // 2), sy + 8, footer)
 		stdscr.attroff(curses.color_pair(4))
 		stdscr.refresh()
 
-		k = stdscr.getch()
+		k, _ = form.read_text(stdscr)
+		if k < 0:
+			continue
 		err_msg = ""
 		if k == 27:
 			app_state["command_buffer"] = "Make Subdir cancelled."
 			return False
-		elif k in (8, 127, 263, curses.KEY_BACKSPACE):
-			if name_buf:
-				name_buf.pop()
-		elif 32 <= k <= 126:
-			ch = chr(k)
-			if len(name_buf) < max_len and ch not in '\\/:*?"<>|':
-				name_buf.append(ch.upper() if mode == "DNP" else ch)
 		elif k in (10, 13):
-			raw_nm = "".join(name_buf).strip()
+			raw_nm = name_field.text.strip()
 			if mode == "DNP":
 				ok, msg = SubdirCreatorEngine.create_dnp_subdir(panel.get("vfs_handler"), raw_nm)
 			else:
@@ -11025,11 +15607,271 @@ def tui_make_subdir_wizard(stdscr, app_state, target_side):
 			if not ok:
 				err_msg = msg
 				continue
-			FileCopyEngine._refresh_panel_view(panel)
+			FileCopyEngine.refresh_after_host_change(app_state, target_side)
 			if panel.get("vfs_handler"):
 				panel["free_sectors_count"] = getattr(panel["vfs_handler"], "free_sectors_count", panel.get("free_sectors_count", 0))
 			app_state["command_buffer"] = msg
 			return True
+		else:
+			name_field.text_key(k)
+
+def tui_show_archive_progress(stdscr, cur_num, total_num, text):
+	max_y, max_x = stdscr.getmaxyx()
+	box_w, box_h = 54, 5
+	sx, sy = max(0, (max_x - box_w) // 2), max(0, (max_y - box_h) // 2)
+	stdscr.attron(curses.color_pair(4))
+	stdscr.addstr(sy, sx, "┌" + "─" * (box_w - 2) + "┐")
+	for r in range(1, box_h - 1):
+		stdscr.addstr(sy + r, sx, "│" + " " * (box_w - 2) + "│")
+	stdscr.addstr(sy + box_h - 1, sx, "└" + "─" * (box_w - 2) + "┘")
+	stdscr.addstr(sy + 1, sx + 2, f"MAKING ARCHIVE ({cur_num} OF {total_num})", curses.A_BOLD)
+	stdscr.addstr(sy + 3, sx + 2, f"{str(text)[:32]} - please wait...")
+	stdscr.attroff(curses.color_pair(4))
+	stdscr.refresh()
+
+def tui_create_archive_wizard(stdscr, app_state, target_side):
+	"""The Make Archive pop-up: pick a type, type a name, and the archive is made in this panel from the other one."""
+	import textwrap
+	panel = app_state[target_side]
+	info = ArchiveCreateEngine.get_dialog(app_state, target_side)
+	rows, sel = info["rows"], info["first_row"]
+	name_field, message = TextField(info["name"], 255, allowed=ArchiveCreateEngine.is_name_char), ""
+	form = FieldForm()
+	box_w, box_h = 68, 21
+	max_y, max_x = stdscr.getmaxyx()
+	sx, sy = max(0, (max_x - box_w) // 2), max(0, (max_y - box_h) // 2)
+
+	while True:
+		form.start(sx + 1, sx + box_w - 1)
+		stdscr.attron(curses.color_pair(4))
+		stdscr.addstr(sy, sx, "┌" + "─" * (box_w - 2) + "┐")
+		for r in range(1, box_h - 1):
+			stdscr.addstr(sy + r, sx, "│" + " " * (box_w - 2) + "│")
+		stdscr.addstr(sy + box_h - 1, sx, "└" + "─" * (box_w - 2) + "┘")
+		stdscr.addstr(sy + 1, sx + 3, f"MAKE ARCHIVE IN {target_side.upper()} PANEL", curses.color_pair(4) | curses.A_BOLD)
+		stdscr.addstr(sy + 2, sx + 3, info["source_text"][:box_w - 6])
+		stdscr.addstr(sy + 3, sx + 3, info["free_text"][:box_w - 6])
+		stdscr.addstr(sy + 4, sx + 2, "─" * (box_w - 4))
+		for idx, row in enumerate(rows):
+			attr = curses.color_pair(3) if idx == sel else curses.color_pair(4)
+			mark = " " if row["enabled"] else "x"
+			form.put_text(stdscr, idx, sx + 3, sy + 5 + idx, f" {mark} {row['label']:<{box_w - 10}} ", attr if row["enabled"] else attr | curses.A_DIM)
+		stdscr.addstr(sy + 13, sx + 2, "─" * (box_w - 4))
+		note = message or rows[sel]["note"]
+		note_attr = curses.color_pair(2) | curses.A_BOLD if message else curses.color_pair(4)
+		for idx, line in enumerate(textwrap.wrap(note, box_w - 8)[:3]):
+			stdscr.addstr(sy + 14 + idx, sx + 3, line, note_attr)
+		form.put_text(stdscr, -1, sx + 3, sy + 17, f" Name : [ {name_field.show(47)}] ", curses.color_pair(3), name_field, True)
+		footer = " [UP/DN] Type | [ENTER] Make archive | [ESC] Cancel "
+		stdscr.addstr(sy + 19, sx + (box_w - len(footer)) // 2, footer, curses.A_REVERSE)
+		form.footer(sx + (box_w - len(footer)) // 2, sy + 19, footer)
+		stdscr.attroff(curses.color_pair(4))
+		stdscr.refresh()
+
+		k, clicked = form.read_text(stdscr)
+		if clicked is not None and clicked >= 0:
+			sel, message = clicked, ""
+		if k < 0 or k > 0x1FF:
+			continue
+		message = ""
+		if k == 27:
+			app_state["command_buffer"] = "Create Archive cancelled."
+			return False
+		if k == curses.KEY_UP:
+			sel = (sel - 1) % len(rows)
+		elif k == curses.KEY_DOWN:
+			sel = (sel + 1) % len(rows)
+		elif k in (10, 13, 459, curses.KEY_ENTER):
+			if not rows[sel]["enabled"]:
+				message = rows[sel]["note"]
+				continue
+			done, result = ArchiveCreateEngine.create(
+				app_state, target_side, rows[sel]["key"], name_field.text,
+				lambda file_name: tui_prompt_overwrite(stdscr, file_name),
+				lambda text: tui_confirm_delete(stdscr, text),
+				lambda cur, total, text: tui_show_archive_progress(stdscr, cur, total, text),
+			)
+			if done or not result.startswith("ERROR"):
+				app_state["command_buffer"] = result
+				return done
+			message = result
+		else:
+			name_field.limit = ArchiveCreateEngine.max_name_length(rows[sel]["key"], panel)
+			name_field.text_key(k)
+
+def tui_program_file_wizard(stdscr, app_state, v_ctx, export):
+	"""Asks for the name of an exported listing or a converted program, and writes the file. Returns (done, message)."""
+	import textwrap
+	info = ProgramViewEngine.get_dialog(app_state, v_ctx, export)
+	targets, at, message = info["targets"], 0, ""
+	name_field, form = TextField(info["name"], 255, allowed=ArchiveCreateEngine.is_name_char), FieldForm()
+	if not targets:
+		return False, "There is no folder or disk image that can be written to in either panel."
+	box_w, box_h = 68, 17
+	max_y, max_x = stdscr.getmaxyx()
+	sx, sy = max(0, (max_x - box_w) // 2), max(0, (max_y - box_h) // 2)
+	stdscr.timeout(100)
+
+	while True:
+		name_field.set_limit(ProgramViewEngine.name_limit(targets[at], export))
+		form.start(sx + 1, sx + box_w - 1)
+		stdscr.attron(curses.color_pair(4))
+		stdscr.addstr(sy, sx, "┌" + "─" * (box_w - 2) + "┐")
+		for r in range(1, box_h - 1):
+			stdscr.addstr(sy + r, sx, "│" + " " * (box_w - 2) + "│")
+		stdscr.addstr(sy + box_h - 1, sx, "└" + "─" * (box_w - 2) + "┘")
+		stdscr.addstr(sy + 1, sx + 3, info["title"], curses.color_pair(4) | curses.A_BOLD)
+		stdscr.addstr(sy + 2, sx + 2, "─" * (box_w - 4))
+		for idx, line in enumerate([row for note in info["notes"] for row in textwrap.wrap(note, box_w - 8)][:3]):
+			stdscr.addstr(sy + 3 + idx, sx + 3, line)
+		form.put_text(stdscr, 7, sx + 3, sy + 7, f"Goes to  {ProgramViewEngine.target_text(targets[at])}"[:box_w - 6], curses.color_pair(4))
+		form.put_text(stdscr, 9, sx + 3, sy + 9, f" Name : [ {name_field.show(47)}] ", curses.color_pair(3), name_field, True)
+		saved_as = ProgramViewEngine.final_name(name_field.text, targets[at], export) if name_field.text.strip() else ""
+		for idx, line in enumerate(textwrap.wrap(message or f"Will be saved as: {saved_as}", box_w - 8)[:3]):
+			stdscr.addstr(sy + 11 + idx, sx + 3, line, curses.color_pair(2) | curses.A_BOLD if message else curses.color_pair(4))
+		footer = " [ENTER] Save |" + (" [TAB] Other place |" if len(targets) > 1 else "") + " [ESC] Cancel "
+		stdscr.addstr(sy + 15, sx + (box_w - len(footer)) // 2, footer, curses.A_REVERSE)
+		form.footer(sx + (box_w - len(footer)) // 2, sy + 15, footer)
+		stdscr.attroff(curses.color_pair(4))
+		stdscr.refresh()
+
+		k, clicked = form.read_text(stdscr)
+		if clicked == 7:
+			k = 9
+		if k < 0 or k > 0x1FF:
+			continue
+		message = ""
+		if k == 27:
+			return False, "Export cancelled." if export else "Convert cancelled."
+		if k == 9:
+			at = (at + 1) % len(targets)
+		elif k in (10, 13, 459, curses.KEY_ENTER):
+			done, message = ProgramViewEngine.save(
+				app_state, v_ctx, export, name_field.text, targets[at],
+				lambda file_name: tui_prompt_overwrite(stdscr, file_name),
+			)
+			if done:
+				return True, message
+			stdscr.erase()
+		else:
+			name_field.text_key(k)
+
+def tui_browse_vice(stdscr, path):
+	"""Lets the user go to the folder with x64sc. Returns that folder, or "" if cancelled."""
+	browser, message = ViceBrowser(ViceEngine.browse_start(path)), ""
+	box_w, box_h = 68, 22 # As large as the settings window, which it covers
+	max_y, max_x = stdscr.getmaxyx()
+	sx, sy = max(0, (max_x - box_w) // 2), max(0, (max_y - box_h) // 2)
+	height = box_h - 8
+	while True:
+		stdscr.attron(curses.color_pair(4))
+		stdscr.addstr(sy, sx, "┌" + "─" * (box_w - 2) + "┐")
+		for r in range(1, box_h - 1):
+			stdscr.addstr(sy + r, sx, "│" + " " * (box_w - 2) + "│")
+		stdscr.addstr(sy + box_h - 1, sx, "└" + "─" * (box_w - 2) + "┘")
+		stdscr.addstr(sy + 1, sx + 3, "GO TO THE FOLDER WITH X64SC", curses.color_pair(4) | curses.A_BOLD)
+		stdscr.addstr(sy + 2, sx + 3, browser.title(box_w - 6))
+		stdscr.addstr(sy + 3, sx + 2, "─" * (box_w - 4))
+		top, shown = browser.visible(height)
+		for idx, (label, kind, _) in enumerate(shown):
+			attr = curses.color_pair(3) if top + idx == browser.at else curses.color_pair(4) | (curses.A_BOLD if kind == "USE" else 0)
+			# Letters that this terminal can't show must not stop the list
+			safe = label.encode(sys.stdout.encoding or "utf-8", "replace").decode(sys.stdout.encoding or "utf-8", "replace")
+			stdscr.addstr(sy + 4 + idx, sx + 3, f" {safe[:box_w - 8]:<{box_w - 8}} ", attr)
+		stdscr.addstr(sy + box_h - 4, sx + 3, message[:box_w - 6], curses.color_pair(4) | curses.A_BOLD)
+		footer = " [UP/DN] Move | [ENTER] Open or pick | [ESC] Cancel "
+		stdscr.addstr(sy + box_h - 2, sx + (box_w - len(footer)) // 2, footer, curses.A_REVERSE)
+		stdscr.attroff(curses.color_pair(4))
+		stdscr.refresh()
+
+		k = EditorMouse.text_getch(stdscr)
+		if k == getattr(curses, "KEY_MOUSE", 409):
+			try:
+				_, x, y, _, bstate = curses.getmouse()
+			except Exception:
+				continue
+			kinds = EditorMouse.text_kinds(bstate)
+			if "wheel_up" in kinds or "wheel_down" in kinds:
+				browser.move(-3 if "wheel_up" in kinds else 3)
+				continue
+			if "press" not in kinds:
+				continue
+			if y == sy + box_h - 2:
+				k = EditorMouse.text_label_key(footer, x - sx - (box_w - len(footer)) // 2)
+			elif sx < x < sx + box_w - 1 and 0 <= y - sy - 4 < len(shown):
+				browser.at, k = top + y - sy - 4, 10
+			else:
+				continue
+		if k < 0 or k > 0x1FF:
+			continue
+		message = ""
+		if k == 27:
+			return ""
+		if k == curses.KEY_UP:
+			browser.move(-1)
+		elif k == curses.KEY_DOWN:
+			browser.move(1)
+		elif k == curses.KEY_PPAGE:
+			browser.move(-height)
+		elif k == curses.KEY_NPAGE:
+			browser.move(height)
+		elif k == curses.KEY_HOME:
+			browser.move(-len(browser.entries))
+		elif k == curses.KEY_END:
+			browser.move(len(browser.entries))
+		elif k in (8, 127, 263, curses.KEY_BACKSPACE):
+			message = browser.up()
+		elif k in (10, 13, 459, curses.KEY_ENTER):
+			picked, message = browser.choose()
+			if picked and not message:
+				return picked
+
+def tui_vice_disk_dialog(stdscr, app_state, disk):
+	"""Asks how to start VICE with a disk image, and does it. Returns a message."""
+	import textwrap
+	rows, sel = ViceEngine.START_CHOICES, 0
+	box_w, box_h = 68, 15
+	max_y, max_x = stdscr.getmaxyx()
+	sx, sy = max(0, (max_x - box_w) // 2), max(0, (max_y - box_h) // 2)
+	while True:
+		stdscr.attron(curses.color_pair(4))
+		stdscr.addstr(sy, sx, "┌" + "─" * (box_w - 2) + "┐")
+		for r in range(1, box_h - 1):
+			stdscr.addstr(sy + r, sx, "│" + " " * (box_w - 2) + "│")
+		stdscr.addstr(sy + box_h - 1, sx, "└" + "─" * (box_w - 2) + "┘")
+		stdscr.addstr(sy + 1, sx + 3, f"OPEN IN VICE: {disk['name'][:46]}", curses.color_pair(4) | curses.A_BOLD)
+		stdscr.addstr(sy + 2, sx + 2, "─" * (box_w - 4))
+		for idx, row in enumerate(rows):
+			stdscr.addstr(sy + 4 + idx, sx + 3, f" {idx + 1}. {row[0]:<{box_w - 11}} ", curses.color_pair(3) if idx == sel else curses.color_pair(4))
+		for idx, line in enumerate(textwrap.wrap(ViceEngine.disk_notes(app_state, disk), box_w - 8)[:3]):
+			stdscr.addstr(sy + 9 + idx, sx + 3, line)
+		footer = " [UP/DN] Choose | [ENTER] Start VICE | [ESC] Cancel "
+		stdscr.addstr(sy + 13, sx + (box_w - len(footer)) // 2, footer, curses.A_REVERSE)
+		stdscr.attroff(curses.color_pair(4))
+		stdscr.refresh()
+
+		k = EditorMouse.text_getch(stdscr)
+		if k == getattr(curses, "KEY_MOUSE", 409):
+			x, y = EditorMouse.text_click() or (-1, -1)
+			if y == sy + 13:
+				k = EditorMouse.text_label_key(footer, x - sx - (box_w - len(footer)) // 2)
+			else:
+				k = ord("1") + y - sy - 4 if sx < x < sx + box_w - 1 and 0 <= y - sy - 4 < len(rows) else -1
+		if k == 27:
+			return "VICE was not started."
+		if k == curses.KEY_UP:
+			sel = (sel - 1) % len(rows)
+		elif k == curses.KEY_DOWN:
+			sel = (sel + 1) % len(rows)
+		elif ord("1") <= k < ord("1") + len(rows):
+			return ViceEngine.open_disk(app_state, disk, *rows[k - ord("1")][1:])
+		elif k in (10, 13, 459, curses.KEY_ENTER):
+			return ViceEngine.open_disk(app_state, disk, *rows[sel][1:])
+
+def tui_run_in_vice(stdscr, app_state, side):
+	"""Runs the highlighted program, or asks how to start the highlighted disk image."""
+	disk = ViceEngine.highlighted_disk(app_state[side])
+	app_state["command_buffer"] = tui_vice_disk_dialog(stdscr, app_state, disk) if disk else ViceEngine.run_file(app_state, side)
 
 def tui_file_info_modal(stdscr, app_state, target_side):
 	panel = app_state[target_side]
@@ -11075,12 +15917,12 @@ def tui_file_info_modal(stdscr, app_state, target_side):
 		stdscr.addstr(sy + 2, sx + 2, "─" * (box_w - 4))
 
 		meta_lines = [
-			f" File Name	 : {info['name'][:44]}",
-			f" Size (Bytes)	 : {info['byte_size']:,} bytes",
+			f" File Name     : {info['name'][:44]}",
+			f" Size (Bytes)  : {info['byte_size']:,} bytes",
 			f" Size (Blocks) : {info['cbm_blocks']} CBM blocks",
-			f" Assumed Load	 : {info['load_str']}",
-			f" Memory Range	 : {info['range_str']}",
-			f" File Type	 : {info['type_str']}",
+			f" Assumed Load  : {info['load_str']}",
+			f" Memory Range  : {info['range_str']}",
+			f" File Type     : {info['type_str']}",
 		]
 		for idx, m_txt in enumerate(meta_lines):
 			stdscr.addstr(sy + 3 + idx, sx + 3, f"{m_txt:<{box_w - 6}}"[:box_w - 6])
@@ -11095,7 +15937,7 @@ def tui_file_info_modal(stdscr, app_state, target_side):
 
 		# Inline File Type Selector Dropdown
 		if selecting_type:
-			stdscr.addstr(sy + 12, sx + 3, f" Select New Type : < {type_opts[type_idx]['label']} >	[ENTER=Apply] ", curses.color_pair(3))
+			stdscr.addstr(sy + 12, sx + 3, f" Select New Type : < {type_opts[type_idx]['label']} >  [ENTER=Apply] ", curses.color_pair(3))
 		elif show_chain:
 			if loop_ts:
 				warn_txt = f"File Loop detected at Track {loop_ts[0]:02d} Sector {loop_ts[1]:02d}"
@@ -11172,9 +16014,13 @@ def tui_rename_item_wizard(stdscr, app_state, target_side):
 		app_state["command_buffer"] = "ALERT: Cannot rename system or parent '..' entry."
 		return False
 
-	is_vfs = bool(panel.get("is_in_container") and panel.get("vfs_handler"))
+	is_vfs = bool(panel.get("is_in_container") and panel.get("vfs_handler")) and not getattr(panel["vfs_handler"], "has_pc_names", False)
 	max_len = 16 if is_vfs else 48
-	name_buf = list((old_nm.replace("_", " ").lower() if is_vfs else old_nm)[:max_len])
+	form = FieldForm()
+	name_field = TextField(
+		(old_nm.replace("_", " ").lower() if is_vfs else old_nm)[:max_len], max_len, str.lower if is_vfs else None,
+		lambda char: char not in '\\/:*?"<>|', wide=not is_vfs,
+	)
 	err_msg = ""
 	max_y, max_x = stdscr.getmaxyx()
 	box_w, box_h = 62, 11
@@ -11182,6 +16028,7 @@ def tui_rename_item_wizard(stdscr, app_state, target_side):
 	sy = max(0, (max_y - box_h) // 2)
 
 	while True:
+		form.start(sx, sx + box_w)
 		stdscr.attron(curses.color_pair(4))
 		for r in range(box_h):
 			if r == 0:
@@ -11192,36 +16039,34 @@ def tui_rename_item_wizard(stdscr, app_state, target_side):
 				stdscr.addstr(sy + r, sx, "|" + " " * (box_w - 2) + "|")
 		stdscr.addstr(sy + 1, sx + 3, f"RENAME: '{old_nm[:36]}'", curses.A_BOLD)
 		stdscr.addstr(sy + 2, sx + 2, "-" * (box_w - 4))
-		disp_nm = "".join(name_buf)[-36:]
-		stdscr.addstr(sy + 4, sx + 3, f" New Name : [ {disp_nm:<36} ] ", curses.color_pair(3))
+		form.put_text(stdscr, 0, sx + 3, sy + 4, f" New Name : [ {name_field.show(36)}] ", curses.color_pair(3), name_field, True)
 		if err_msg:
 			stdscr.addstr(sy + 6, sx + 3, f"{err_msg:<{box_w - 6}}"[:box_w - 6], curses.color_pair(2) | curses.A_BOLD)
 		footer = " [ENTER] Rename | [ESC] Cancel "
 		stdscr.addstr(sy + 8, sx + max(2, (box_w - len(footer)) // 2), footer, curses.A_REVERSE)
+		form.footer(sx + max(2, (box_w - len(footer)) // 2), sy + 8, footer)
 		stdscr.attroff(curses.color_pair(4))
 		stdscr.refresh()
 
-		k = stdscr.getch()
+		k, _ = form.read_text(stdscr)
+		if k < 0:
+			continue
 		err_msg = ""
 		if k == 27:
 			app_state["command_buffer"] = "Rename cancelled."
 			return False
-		elif k in (8, 127, 263, curses.KEY_BACKSPACE):
-			if name_buf:
-				name_buf.pop()
-		elif 32 <= k <= 126:
-			ch = chr(k)
-			if len(name_buf) < max_len and ch not in '\\/:*?"<>|':
-				name_buf.append(ch.lower() if is_vfs else ch)
 		elif k in (10, 13):
-			ok, msg = RenameEngine.rename_selected_item(panel, "".join(name_buf))
+			ok, msg = RenameEngine.rename_selected_item(panel, name_field.text)
 			if not ok:
 				err_msg = msg
 				continue
 			app_state["command_buffer"] = msg
 			return True
+		else:
+			name_field.text_key(k)
 
-def tui_rename_disk_wizard(stdscr, app_state, target_side):
+def tui_rename_disk_wizard(stdscr, app_state, target_side, do_format=False):
+	"""Asks for a disk name and ID, then renames the disk or, with do_format, formats it."""
 	panel = app_state[target_side]
 	if not RenameEngine.can_rename_disk_header(panel):
 		app_state["command_buffer"] = "ERROR: Active disk/partition header cannot be modified."
@@ -11246,8 +16091,8 @@ def tui_rename_disk_wizard(stdscr, app_state, target_side):
 	except Exception:
 		pass
 
-	lbl_buf = list(cur_lbl[:16])
-	id_buf = list(cur_id[:2])
+	form = FieldForm()
+	fields = (TextField(cur_lbl[:16], 16, str.lower), TextField(cur_id[:2], 2, str.upper))
 	fld = 0
 	max_y, max_x = stdscr.getmaxyx()
 	box_w, box_h = 62, 13
@@ -11255,44 +16100,99 @@ def tui_rename_disk_wizard(stdscr, app_state, target_side):
 	sy = max(0, (max_y - box_h) // 2)
 
 	while True:
+		form.start(sx, sx + box_w)
 		stdscr.attron(curses.color_pair(4))
 		for r in range(box_h):
 			if r == 0 or r == box_h - 1:
 				stdscr.addstr(sy + r, sx, "+" + "-" * (box_w - 2) + "+")
 			else:
 				stdscr.addstr(sy + r, sx, "|" + " " * (box_w - 2) + "|")
-		stdscr.addstr(sy + 1, sx + 3, f"RENAME {fmt} DISK HEADER & ID", curses.A_BOLD)
+		stdscr.addstr(sy + 1, sx + 3, f"FORMAT {fmt} DISK" if do_format else f"RENAME {fmt} DISK HEADER & ID", curses.A_BOLD)
 		stdscr.addstr(sy + 2, sx + 2, "-" * (box_w - 4))
-		r0 = f" Disk Label (16 max): [ {''.join(lbl_buf):<16} ] "
-		r1 = f" Disk ID	   (2 max) : [ {''.join(id_buf):<2} ] "
-		stdscr.addstr(sy + 4, sx + 3, r0, curses.color_pair(3) if fld == 0 else curses.color_pair(4))
-		stdscr.addstr(sy + 6, sx + 3, r1, curses.color_pair(3) if fld == 1 else curses.color_pair(4))
-		footer = " [UP/DN] Field | [ENTER] Save | [ESC] Cancel "
+		r0 = f" Disk Label (16 max): [ {fields[0].show(16)}] "
+		r1 = f" Disk ID    (2 max) : [ {fields[1].show(2)}] "
+		form.put_text(stdscr, 0, sx + 3, sy + 4, r0, curses.color_pair(3) if fld == 0 else curses.color_pair(4), fields[0], fld == 0)
+		form.put_text(stdscr, 1, sx + 3, sy + 6, r1, curses.color_pair(3) if fld == 1 else curses.color_pair(4), fields[1], fld == 1)
+		footer = f" [UP/DN] Field | [ENTER] {'Format' if do_format else 'Save'} | [ESC] Cancel "
 		stdscr.addstr(sy + 10, sx + max(2, (box_w - len(footer)) // 2), footer, curses.A_REVERSE)
+		form.footer(sx + max(2, (box_w - len(footer)) // 2), sy + 10, footer)
 		stdscr.attroff(curses.color_pair(4))
 		stdscr.refresh()
 
-		k = stdscr.getch()
+		k, clicked = form.read_text(stdscr)
+		if clicked is not None:
+			fld = clicked
+		if k < 0:
+			continue
 		if k == 27:
-			app_state["command_buffer"] = "Disk header rename cancelled."
+			app_state["command_buffer"] = "Format Disk cancelled." if do_format else "Disk header rename cancelled."
 			return False
 		elif k in (curses.KEY_UP, curses.KEY_DOWN, 9):
 			fld = 1 - fld
-		elif k in (8, 127, 263, curses.KEY_BACKSPACE):
-			if fld == 0 and lbl_buf:
-				lbl_buf.pop()
-			elif fld == 1 and id_buf:
-				id_buf.pop()
-		elif 32 <= k <= 126:
-			ch = chr(k).lower() if fld == 0 else chr(k).upper()
-			if fld == 0 and len(lbl_buf) < 16:
-				lbl_buf.append(ch)
-			elif fld == 1 and len(id_buf) < 2:
-				id_buf.append(ch)
 		elif k in (10, 13):
-			_, msg = RenameEngine.rename_disk_header(panel, "".join(lbl_buf), "".join(id_buf))
+			if do_format:
+				if not tui_confirm_delete(stdscr, "Warning: formatting erases everything on this disk image. This cannot be undone. Format it?"):
+					app_state["command_buffer"] = "Format Disk cancelled."
+					return False
+				_, msg = ImageCreatorEngine.format_disk(panel, fields[0].text, fields[1].text)
+			else:
+				_, msg = RenameEngine.rename_disk_header(panel, fields[0].text, fields[1].text)
 			app_state["command_buffer"] = msg
 			return True
+		else:
+			fields[fld].text_key(k)
+
+def tui_d81_names_dialog(stdscr, start_track, end_track):
+	"""Asks for the names of a new 1581 partition. Returns (file name, disk label, ID), or None if cancelled."""
+	curses.curs_set(0)
+	form, active = FieldForm(), 0
+	fields = (
+		(" Partition Filename : ", TextField("PARTITION", 16, allowed=lambda char: char not in '\\/:*?"<>|')),
+		(" Volume Disk Label  : ", TextField("PART TITLE", 16)),
+		(" 2-Char Disk ID     : ", TextField("82", 2)),
+	)
+	while True:
+		stdscr.erase()
+		stdscr.box()
+		width = stdscr.getmaxyx()[1]
+		form.start(0, width)
+		stdscr.addstr(1, 2, f"STEP 3: NAME THE NEW PARTITION (TRACKS {start_track} TO {end_track})", curses.A_BOLD)
+		stdscr.addstr(2, 2, "─" * (width - 4))
+		for idx, (label, field) in enumerate(fields):
+			attr = curses.color_pair(3) if idx == active else curses.color_pair(4)
+			form.put_text(stdscr, idx, 4, 4 + idx * 2, f"{label}[ {field.show(field.limit)}] ".ljust(50), attr, field, idx == active)
+		footer = " [UP/DN] Field | [ENTER] Create | [ESC] Cancel "
+		stdscr.addstr(11, 4, footer, curses.A_REVERSE)
+		form.footer(4, 11, footer)
+		stdscr.refresh()
+
+		k, clicked = form.read_text(stdscr)
+		if clicked is not None:
+			active = clicked
+		if k == 27:
+			return None
+		if k in (curses.KEY_UP, curses.KEY_DOWN, 9):
+			active = (active + (-1 if k == curses.KEY_UP else 1)) % 3
+		elif k in (10, 13, curses.KEY_ENTER):
+			return tuple(field.text.strip() or default for (_, field), default in zip(fields, ("PARTITION", "PART TITLE", "82")))
+		elif k >= 0:
+			fields[active][1].text_key(k)
+
+def tui_ask_line(stdscr, prompt, limit, color):
+	"""Asks for a line of text near the bottom of the screen. Returns None if cancelled."""
+	rows, cols = stdscr.getmaxyx()
+	form, field, y = FieldForm(), TextField("", limit), min(29, rows - 2)
+	while True:
+		form.start(0, cols)
+		form.put_text(stdscr, 0, 2, y, f"{prompt}[ {field.show(limit)}]".ljust(75)[:cols - 4], curses.color_pair(color), field, True)
+		stdscr.refresh()
+		k, _ = form.read_text(stdscr)
+		if k == 27:
+			return None
+		if k in (10, 13, curses.KEY_ENTER):
+			return field.text
+		if k >= 0:
+			field.text_key(k)
 
 def main_orchestration_loop(stdscr):
 	"""Main baseline launch controller coordinating curses events or handing off to Pygame."""
@@ -11348,6 +16248,7 @@ def main_orchestration_loop(stdscr):
 	saved_profile = ConfigurationManager.load_application_settings()
 	app_state["visual_mode"] = saved_profile.get("visual_mode", "STANDARD")
 
+	import textwrap
 	while True:
 		# --- NATIVE TUI TEXT FILE CONTENT PAGER CONTROLLER (AUTHENTIC ORIGINAL EXTRACTION) ---
 		if app_state.get("menu_mode") == "VIEWER":
@@ -11363,47 +16264,68 @@ def main_orchestration_loop(stdscr):
 				stdscr.attroff(curses.A_REVERSE)
 				stdscr.addstr(3, 4, "SELECT VIEWING DISPLAY LAYOUT REPRESENTATION MODE:")
 				stdscr.addstr(5, 6, "1. Modern Standard ASCII format representation")
-				stdscr.addstr(7, 6, "2. Authentic Commodore PETSCII to ANSI/Unicode Translation")
-				stdscr.addstr(9, 6, "3. Pure Style C64 Pro Mono TTF PUA Quadrant Mapping")
-				stdscr.addstr(11, 6, "4. Advanced 16-Byte Hexadecimal & ASCII Buffer Code Dump")
-				stdscr.addstr(14, 4, "Select mode (1-4) or press [ESC] to abort: ")
+				stdscr.addstr(6, 6, "2. Authentic Commodore PETSCII to ANSI/Unicode Translation")
+				stdscr.addstr(7, 6, "3. Pure Style C64 Pro Mono TTF PUA Quadrant Mapping")
+				stdscr.addstr(8, 6, "4. Advanced 16-Byte Hexadecimal & ASCII Buffer Code Dump")
+				no_basic = ProgramViewEngine.program(v_ctx)["kind"] == "NONE"
+				stdscr.addstr(10, 6, "5. BASIC program listing (with export to a text file)", curses.A_DIM if no_basic else 0)
+				stdscr.addstr(11, 6, "6. Machine language disassembly")
+				stdscr.addstr(13, 6, "7. Convert this text listing into a BASIC program (.prg)", 0 if no_basic else curses.A_DIM)
+				stdscr.addstr(15, 4, f"This file: {ProgramViewEngine.summary(v_ctx)}"[:w - 5])
+				for idx, line in enumerate(textwrap.wrap(v_ctx.get("notice", ""), max(20, w - 8))[:2]):
+					stdscr.addstr(17 + idx, 4, line, curses.A_BOLD)
+				stdscr.addstr(20, 4, "Select mode (1-7) or press [ESC] to abort: ")
 				stdscr.refresh()
 				
-				t_key = stdscr.getch()
+				t_key = EditorMouse.text_getch(stdscr)
+				if t_key == getattr(curses, "KEY_MOUSE", 409):
+					x, y = EditorMouse.text_click() or (-1, -1)
+					option = {5: "1", 6: "2", 7: "3", 8: "4", 10: "5", 11: "6", 13: "7"}.get(y) if 4 <= x < 72 else None
+					t_key = ord(option) if option else 27 if y == 20 and 4 <= x < 72 else -1
+				if t_key > 0:
+					v_ctx["notice"] = ""
 				if t_key == 27: 
 					app_state["menu_mode"] = "PANELS"
 				elif t_key == ord('1'): v_ctx["display_mode"] = "ASCII"; v_ctx["lowercase_toggle"] = True
 				elif t_key == ord('2'): v_ctx["display_mode"] = "ANSI_PETSCII"; v_ctx["lowercase_toggle"] = True
 				elif t_key == ord('3'): v_ctx["display_mode"] = "PUA_PETSCII"; v_ctx["lowercase_toggle"] = True
 				elif t_key == ord('4'): v_ctx["display_mode"] = "HEX_DUMP"; v_ctx["scroll_row"] = 0
+				elif t_key in (ord('5'), ord('6')):
+					v_ctx["notice"] = ProgramViewEngine.open(v_ctx, "BASIC_LIST" if t_key == ord('5') else "ML_LIST")
+				elif t_key == ord('7'):
+					v_ctx["notice"] = ProgramViewEngine.import_problem(v_ctx)
+					if not v_ctx["notice"]:
+						done, v_ctx["notice"] = tui_program_file_wizard(stdscr, app_state, v_ctx, False)
+						if done:
+							app_state["command_buffer"] = v_ctx["notice"]
+							app_state["menu_mode"] = "PANELS"
+							stdscr.clear()
 				continue
 				
-			# --- VIEW DESIGN LAYER B: AUTHENTIC 40-COLUMN STREAM RASTER ---
+			# --- VIEW DESIGN LAYER B: AUTHENTIC 40/80-COLUMN STREAM RASTER ---
 			C64_ANSI_COLOR_MAP = {
 				144: "0", 5: "15", 28: "124", 159: "87", 156: "127", 30: "34", 31: "19", 158: "220",
 				129: "130", 149: "94", 150: "210", 151: "240", 152: "245", 153: "121", 154: "117", 155: "250"
 			}
-			# FIXED HIGH-RESOLUTION GLYPHS: Replaced thin corner wires with dense geometric blocks!
-			# This closes the padding gaps, wiping away the lowercase 'r' visual artifacts completely.
-			C64_UNICODE_FALLBACK_ROM = {
-				0x20: " ", 0xa0: "\u2588", 0x60: "\u2584", 0x7c: "\u258c", 0x7b: "\u2588",
-				0xbd: "\u2597", 0xbe: "\u2598", 0xb1: "\u2598", 0xad: "\u2596", 0xae: "\u259d",
-				0xb2: "\u2584", 0xb3: "\u2580", 0xb4: "\u2590", 0xab: "\u258c", 0xbf: "\u2584",
-				0x7d: "\u2502", 0xa1: "\u258c", 0xa2: "\u2584", 0xa3: "\u2580", 0xa4: "\u2584",
-				0xa5: "\u258c", 0xa6: "\u2591", 0xa7: "\u2590", 0xa8: "\u2580", 0xaf: "\u2584",
-				0xb5: "\u258c", 0xb6: "\u2590", 0xb9: "\u2584", 0xba: "\u2584", 0xbb: "\u2584",
-				0x63: "\u2500", 0x64: "\u2500", 0x66: "\u2500", 0x68: "\u2500", 0x69: "\u2500",
-				0x6f: "\u2500", 0x76: "\u2500", 0x77: "\u2500", 0x78: "\u2500", 0x79: "\u2500",
-				0x61: "\u2660", 0x6b: "\u2665", 0x70: "\u2663", 0x74: "\u2666", 0x62: "\u259e"
-			}
-			
 			rendered_rows = []
 			current_line_text = ""
 			col_counter = 0
 			current_fg = "15"
-			reverse_mode = False
+			program_view = disp_m in ProgramViewEngine.MODES
+			if disp_m != "HEX_DUMP" and not program_view and "columns" not in v_ctx:
+				v_ctx["columns"] = PETSCIIAnsiMap.guess_columns(raw_payload, disp_m == "ASCII")
+			columns = v_ctx.get("columns", 40)
+			if disp_m in ("ANSI_PETSCII", "PUA_PETSCII"):
+				# Laying out a large file takes a moment, so it is kept until the number of columns changes
+				if v_ctx.get("layout_columns") != columns:
+					v_ctx["layout"] = PETSCIIAnsiMap.lay_out(raw_payload, columns)
+					v_ctx["layout_columns"] = columns
+				if not v_ctx.get("case_known"):
+					v_ctx["case_known"] = True
+					v_ctx["lowercase_toggle"] = PETSCIIAnsiMap.starts_lowercase(raw_payload, v_ctx["layout"])
 			lowercase_mode = v_ctx.get("lowercase_toggle", True)
-			quote_mode_active = False
+			wide_fits = w >= columns * 2 + 3
+			wide_mode = disp_m == "ANSI_PETSCII" and wide_fits and v_ctx.get("wide_toggle", False)
 			
 			def local_ansi_seq(fg, bg="0"):
 				return f"\x1b[0;48;5;{bg};38;5;{fg}m"
@@ -11411,120 +16333,49 @@ def main_orchestration_loop(stdscr):
 			current_line_text += local_ansi_seq(current_fg)
 			idx = 2 if len(raw_payload) > 2 and raw_payload == 0x01 and raw_payload == 0x08 else 0
 			
-			while idx < len(raw_payload):
-				# FIXED THREE-WAY ROUTER: Decouples hex compilation from standard text streams
-				if disp_m == "HEX_DUMP":
-					break
+			if disp_m in ("ANSI_PETSCII", "PUA_PETSCII"):
+				first_row = v_ctx.get("scroll_row", 0)
+				for row_no, row_cells in enumerate(v_ctx["layout"]):
+					if not first_row <= row_no < first_row + h: # Not on the screen now
+						rendered_rows.append("")
+						continue
+					line_text = ""
+					last_look = None
+					for cell in row_cells:
+						code, reverse_mode, color_code = cell or (0x20, False, 5)
+						current_fg = C64_ANSI_COLOR_MAP.get(color_code, "15")
+						if disp_m == "ANSI_PETSCII":
+							cells = PETSCIIAnsiMap.cells(code, lowercase_mode, reverse_mode, wide_mode)
+						else:
+							cells = [(chr((0xE100 if lowercase_mode else 0xE000) + (0x0200 if reverse_mode else 0) + code), False)]
+						for char_glyph, swapped in cells:
+							look = (current_fg, swapped)
+							if look != last_look:
+								line_text += local_ansi_seq("0", current_fg) if swapped else local_ansi_seq(current_fg)
+								last_look = look
+							line_text += char_glyph
+					rendered_rows.append(line_text + "\033[0m")
 
+			while disp_m == "ASCII" and idx < len(raw_payload):
 				b = raw_payload[idx]; idx += 1
-				
-				if disp_m == "ASCII":
-					if b in (10, 13):
-						rendered_rows.append(current_line_text.ljust(40) + "\033[0m")
-						current_line_text = local_ansi_seq(current_fg); col_counter = 0
-						if b == 13 and idx < len(raw_payload) and raw_payload[idx] == 10: idx += 1
-						continue
-					# FIXED TWO-WAY CASING: Shifts native uppercase capital text bytes down to standard lowercase words!
-					if lowercase_mode and 65 <= b <= 90:
-						char_str = chr(b + 32) # Shift capital letters down to lowercase slots
-					elif not lowercase_mode and 97 <= b <= 122:
-						char_str = chr(b - 32) # Shift lowercase letters up to capital slots
-					else:
-						char_str = chr(b) if 32 <= b <= 126 else "."
-					current_line_text += char_str
-					col_counter += 1
-					if col_counter == 40:
-						rendered_rows.append(current_line_text + "\033[0m")
-						current_line_text = local_ansi_seq(current_fg); col_counter = 0
+				if b in (10, 13):
+					rendered_rows.append(current_line_text.ljust(columns) + "\033[0m")
+					current_line_text = local_ansi_seq(current_fg); col_counter = 0
+					if b == 13 and idx < len(raw_payload) and raw_payload[idx] == 10: idx += 1
+					continue
+				# FIXED TWO-WAY CASING: Shifts native uppercase capital text bytes down to standard lowercase words!
+				if lowercase_mode and 65 <= b <= 90:
+					char_str = chr(b + 32) # Shift capital letters down to lowercase slots
+				elif not lowercase_mode and 97 <= b <= 122:
+					char_str = chr(b - 32) # Shift lowercase letters up to capital slots
 				else:
-					if quote_mode_active:
-						if b == 0x22: quote_mode_active = False
-						if disp_m == "PUA_PETSCII":
-							q_base = 0xE100 if lowercase_mode else 0xE000
-							if reverse_mode: q_base += 0x0200
-							char_glyph = chr(q_base + b)
-						else:
-							char_glyph = C64_UNICODE_FALLBACK_ROM.get(b, chr(b) if 32<=b<=126 else " ")
-						current_line_text += char_glyph; col_counter += 1
-						if col_counter == 40:
-							rendered_rows.append(current_line_text + "\033[0m")
-							current_line_text = local_ansi_seq(current_fg); col_counter = 0
-						continue
-						
-					if b == 0x22:
-						quote_mode_active = True
-						if disp_m == "PUA_PETSCII":
-							q_base = 0xE100 if lowercase_mode else 0xE000
-							if reverse_mode: q_base += 0x0200
-							char_glyph = chr(q_base + b)
-						else: char_glyph = '"'
-						current_line_text += char_glyph; col_counter += 1
-						if col_counter == 40:
-							rendered_rows.append(current_line_text + "\033[0m")
-							current_line_text = local_ansi_seq(current_fg); col_counter = 0
-						continue
+					char_str = chr(b) if 32 <= b <= 126 else "."
+				current_line_text += char_str
+				col_counter += 1
+				if col_counter == columns:
+					rendered_rows.append(current_line_text + "\033[0m")
+					current_line_text = local_ansi_seq(current_fg); col_counter = 0
 
-					# === [MODULE: TUIController] Part 5 (Authentic ANSI Engine - 2 of 2) ===
-					if b in C64_ANSI_COLOR_MAP:
-						current_fg = C64_ANSI_COLOR_MAP[b]
-						current_line_text += local_ansi_seq(current_fg, "0" if disp_m == "PUA_PETSCII" else current_fg)
-						continue
-					elif b == 18: reverse_mode = True; continue
-					elif b == 146: reverse_mode = False; continue
-					elif b == 14: lowercase_mode = True; continue
-					elif b == 142: lowercase_mode = False; continue
-					elif b == 13:
-						reverse_mode = False
-						needed_padding = 40 - col_counter
-						rendered_rows.append(current_line_text + (" " * needed_padding) + "\033[0m")
-						current_line_text = local_ansi_seq(current_fg); col_counter = 0; continue
-						
-					if disp_m == "PUA_PETSCII":
-						# FIXED GLOBAL BLANK SYMBOLS SUPPRESSION: Converts ALL uninitialized zero bytes 
-						# uniformly into clear space cells across the entire file stream to wipe out gold artifacts!
-						if b == 0x00:
-							current_line_text += " "
-						else:
-							sc = b
-							q_base = 0xE100 if lowercase_mode else 0xE000
-							if reverse_mode: q_base += 0x0200
-							current_line_text += chr(q_base + sc)
-
-					else:
-						if 0x40 <= b <= 0x5F:
-							char_glyph = chr(b).upper() if lowercase_mode else chr(b).lower()
-						elif 0xC0 <= b <= 0xDF:
-							char_glyph = chr(b - 0x40).upper() if lowercase_mode else chr(b - 0x40).lower()
-						else:
-							lookup_b = (b - 0x40) if (0xE0 <= b <= 0xFF) else b
-							char_glyph = C64_UNICODE_FALLBACK_ROM.get(lookup_b, chr(lookup_b) if 32 <= lookup_b <= 126 else " ")
-
-						# Invert block glyphs directly when reverse_mode is active so horizontal bars & spaces match C64 hardware
-						if reverse_mode:
-							invert_map = {
-								" ": "\u2588",
-								"\u2588": " ",
-								"\u2584": "\u2580",
-								"\u2580": "\u2584",
-								"\u258c": "\u2590",
-								"\u2590": "\u258c",
-								"\u2594": "\u2584",
-								"\u2583": "\u2580",
-								"\u2585": "\u2580",
-							}
-							if char_glyph in invert_map:
-								char_glyph = invert_map[char_glyph]
-								current_line_text += f"\x1b[0;48;5;0;38;5;{current_fg}m" + char_glyph
-							else:
-								current_line_text += f"\x1b[0;48;5;{current_fg};38;5;0m" + char_glyph
-						else:
-							current_line_text += f"\x1b[0;48;5;0;38;5;{current_fg}m" + char_glyph
-								
-					col_counter += 1
-					if col_counter == 40:
-						rendered_rows.append(current_line_text + "\033[0m")
-						current_line_text = local_ansi_seq(current_fg); col_counter = 0
-						
 			# FIXED LOCATION: Compiles your raw file data blocks cleanly into a 16-byte hex structure
 			if disp_m == "HEX_DUMP":
 				rendered_rows = []
@@ -11532,9 +16383,15 @@ def main_orchestration_loop(stdscr):
 					chunk = raw_payload[base_offset : base_offset + 16]
 					hex_str = " ".join(f"{b:02X}" for b in chunk).ljust(47)
 					ascii_str = "".join(chr(b) if 32 <= b <= 126 else "." for b in chunk)
-					row_line = f"\x1b[0;38;5;3m${base_offset:04X}:	\x1b[0;38;5;15m{hex_str}  \x1b[0;38;5;14m{ascii_str}"
+					row_line = f"\x1b[0;38;5;3m${base_offset:04X}:  \x1b[0;38;5;15m{hex_str}  \x1b[0;38;5;14m{ascii_str}"
 					rendered_rows.append(row_line)
-			elif current_line_text:
+			elif program_view:
+				first_row = v_ctx.get("scroll_row", 0)
+				kind_colors = {"N": "3", "B": "14", "T": "15", "C": "121", "A": "210"}
+				for row_no, row_parts in enumerate(ProgramViewEngine.rows(v_ctx, w - 2)):
+					on_screen = first_row <= row_no < first_row + h
+					rendered_rows.append("".join(f"\x1b[0;38;5;{kind_colors[kind]}m{text}" for kind, text in row_parts) if on_screen else "")
+			elif disp_m == "ASCII" and current_line_text:
 				rendered_rows.append(current_line_text + "\033[0m")
 				
 			if not rendered_rows: rendered_rows = ["--- EMPTY ---"]
@@ -11553,10 +16410,31 @@ def main_orchestration_loop(stdscr):
 			filename = v_ctx.get("file_name", "UNKNOWN")
 			line1 = f" Casing Status: {status_str:<20} | Total Rows: {total_rows:<5}".ljust(w - 1)[:w - 1]
 			if disp_m == "HEX_DUMP":
-				line2 = " [Q] or [ESC] : Return to Menu Layout panes ".ljust(w - 1)[:w - 1]
+				line2 = " [HOME/END]: Top/Bottom │ [Q] or [ESC] : Return to Menu Layout panes ".ljust(w - 1)[:w - 1]
+			elif program_view:
+				line1 = f" {ProgramViewEngine.summary(v_ctx)} | Total Rows: {total_rows}".ljust(w - 1)[:w - 1]
+				if disp_m == "BASIC_LIST":
+					mode_lbl = f"BASIC, {ProgramViewEngine.style_name(v_ctx)} style"
+					line2 = f" [C]: {'petcat' if v_ctx.get('magazine', True) else 'Magazine'} Style │ [E]: Export to Text File │ [HOME/END] │ [ESC]: Return "
+				else:
+					mode_lbl = "DISASSEMBLY"
+					line2 = f" Text: {ProgramViewEngine.text_codes(v_ctx)} │ [C]: {ProgramViewEngine.text_codes(v_ctx, True)} │ [HOME/END]: Top/Bottom │ [ESC]: Return "
+				line2 = line2.ljust(w - 1)[:w - 1]
 			else:
-				line2 = " [C]: Toggle Active Casing Mode │ [Q] or [ESC] : Return to Menu Panels ".ljust(w - 1)[:w - 1]
-			line3 = f" [ARROWS]: Scroll View Up/Down │ Viewing Virtual File: '{filename.upper()}' ({mode_lbl})".ljust(w - 1)[:w - 1]
+				col_key = f"[8]: {40 if columns == 80 else 80} Columns"
+				if disp_m == "ANSI_PETSCII":
+					width_key = f"[W]: {'Normal' if wide_mode else 'Double'} Width" + ("" if wide_fits else f" (at {columns * 2 + 3}+)")
+					line2 = f" [C]: Casing │ {width_key} │ {col_key} │ [ESC]: Return "
+				else:
+					line2 = f" [C]: Toggle Active Casing Mode │ {col_key} │ [Q] or [ESC] : Return "
+				line2 = line2.ljust(w - 1)[:w - 1]
+			# A picture wider than the terminal starts at the very edge, and scrolls sideways if that is not enough
+			picture_width = 0 if disp_m == "HEX_DUMP" or program_view else columns * (2 if wide_mode else 1)
+			left_margin, right_limit = (0, w) if picture_width > w - 2 else (1, w - 1)
+			max_side_scroll = max(0, picture_width - w)
+			side_scroll = min(v_ctx.get("scroll_col", 0), max_side_scroll)
+			scroll_keys = "Scroll Up/Down/Left/Right" if max_side_scroll else "Scroll Up/Down"
+			line3 = f" [ARROWS/WHEEL]: {scroll_keys} │ Viewing Virtual File: '{filename.upper()}' ({mode_lbl})".ljust(w - 1)[:w - 1]
 
 			stdscr.erase()
 			try:
@@ -11616,6 +16494,7 @@ def main_orchestration_loop(stdscr):
 					"14":  (16, True),
 				}
 
+			plain_blocks = disp_m == "ANSI_PETSCII" and PETSCIIAnsiMap.needs_plain()
 			import re
 			ansi_token_re = re.compile(r'\x1b\[([0-9;]*)m')
 
@@ -11624,7 +16503,8 @@ def main_orchestration_loop(stdscr):
 			for idx_r, r in enumerate(range(current_top_row, display_end)):
 				raw_line = rendered_rows[r]
 				parts = ansi_token_re.split(raw_line)
-				cur_col = 1
+				cur_col = left_margin
+				hidden = side_scroll
 				cur_attr = curses.color_pair(code_to_pair.get("15", (17, True))[0])
 				for p_idx, token in enumerate(parts):
 					if p_idx % 2 == 1:
@@ -11647,31 +16527,17 @@ def main_orchestration_loop(stdscr):
 					else:
 						if not token:
 							continue
-						avail = (w - 2) - (cur_col - 1)
+						if hidden:
+							cut = min(hidden, len(token))
+							token = token[cut:]
+							hidden -= cut
+							if not token:
+								continue
+						avail = right_limit - cur_col
 						if avail <= 0:
 							break
 						seg = token[:avail]
-						if disp_m == "PUA_PETSCII":
-							safe_seg = seg
-						else:
-							cp437_map = {
-								"\u2598": "\u2580",	 # Upper-left quadrant (190 / 254) -> upper half block ▀
-								"\u259d": "\u2580",	 # Upper-right quadrant -> upper half block ▀
-								"\u2596": "\u2584",	 # Lower-left quadrant -> lower half block ▄
-								"\u2597": "\u2584",	 # Lower-right quadrant -> lower half block ▄
-								"\u2594": "\u2500",	 # Upper one-eighth block -> horizontal line
-								"\u2583": "\u2584",	 # Lower three-eighths block -> lower half block
-								"\u2585": "\u2584",	 # Lower five-eighths block -> lower half block
-								"\u258f": "\u258c",	 # Left one-eighth block -> left half block
-								"\u258e": "\u258c",	 # Left one-quarter block -> left half block
-								"\u258d": "\u258c",	 # Left three-eighths block -> left half block
-								"\u2595": "\u2590",	 # Right one-eighth block -> right half block
-								"\u2592": "\u2591",	 # Medium shade -> light shade
-							}
-							safe_seg = "".join(
-								ch if ch.encode("cp437", errors="ignore") else cp437_map.get(ch, "│")
-								for ch in seg
-							)
+						safe_seg = PETSCIIAnsiMap.plain(seg) if plain_blocks else seg
 						try:
 							stdscr.addstr(3 + idx_r, cur_col, safe_seg, cur_attr)
 						except curses.error:
@@ -11680,6 +16546,8 @@ def main_orchestration_loop(stdscr):
 
 			try:
 				stdscr.addstr(3 + view_height, 0, "─" * max(1, w - 1))
+				if v_ctx.get("notice"):
+					stdscr.addstr(4 + view_height, 1, v_ctx["notice"][:w - 3], curses.A_BOLD)
 			except curses.error:
 				pass
 
@@ -11687,34 +16555,77 @@ def main_orchestration_loop(stdscr):
 			stdscr.refresh()
 			stdscr.timeout(-1)
 
-			ch = stdscr.getch()
+			ch = EditorMouse.text_getch(stdscr)
+			if ch == getattr(curses, "KEY_MOUSE", 409):
+				try:
+					_, click_x, click_y, _, bstate = curses.getmouse()
+				except Exception:
+					continue
+				if bstate & getattr(curses, "BUTTON4_PRESSED", 0x00010000):
+					v_ctx["scroll_row"] = max(0, current_top_row - 3)
+				elif bstate & getattr(curses, "BUTTON5_PRESSED", 0x00200000):
+					# Stops when the last row is in view, but never jumps back if the keys went further
+					v_ctx["scroll_row"] = max(current_top_row, min(current_top_row + 3, total_rows - view_height))
+				ch = EditorMouse.text_label_key(line2, click_x) if click_y == 1 and "press" in EditorMouse.text_kinds(bstate) else -1
+				if ch < 0:
+					continue
 			if ch in (0, 224):
 				ext = stdscr.getch()
 				if ext == 72:
 					ch = curses.KEY_UP
 				elif ext == 80:
 					ch = curses.KEY_DOWN
+				elif ext == 75:
+					ch = curses.KEY_LEFT
+				elif ext == 77:
+					ch = curses.KEY_RIGHT
 				elif ext == 73:
 					ch = curses.KEY_PPAGE
 				elif ext == 81:
 					ch = curses.KEY_NPAGE
+				elif ext == 71:
+					ch = curses.KEY_HOME
+				elif ext == 79:
+					ch = curses.KEY_END
+			if ch >= 0:
+				v_ctx["notice"] = ""
 
-			if ch in (curses.KEY_UP, getattr(curses, "KEY_A2", -1)):
+			if ch in (curses.KEY_UP, getattr(curses, "KEY_A2", -2)):
 				if current_top_row > 0:
 					v_ctx["scroll_row"] = current_top_row - 1
-			elif ch in (curses.KEY_DOWN, getattr(curses, "KEY_C2", -1)):
+			elif ch in (curses.KEY_DOWN, getattr(curses, "KEY_C2", -2)):
 				if current_top_row + 1 < total_rows:
 					v_ctx["scroll_row"] = current_top_row + 1
 			elif ch == curses.KEY_PPAGE:
 				v_ctx["scroll_row"] = max(0, current_top_row - view_height)
 			elif ch == curses.KEY_NPAGE:
 				v_ctx["scroll_row"] = min(max(0, total_rows - 1), current_top_row + view_height)
+			elif ch in (curses.KEY_HOME, getattr(curses, "KEY_A1", -2)):
+				v_ctx["scroll_row"] = 0
+			elif ch in (curses.KEY_END, getattr(curses, "KEY_C1", -2)):
+				v_ctx["scroll_row"] = max(0, total_rows - view_height)
+			elif disp_m == "BASIC_LIST" and ch in (ord('c'), ord('C')):
+				# Lines can take up a different number of rows now, so stay at about the same place
+				v_ctx["magazine"] = not v_ctx.get("magazine", True)
+				v_ctx["scroll_row"] = current_top_row * len(ProgramViewEngine.rows(v_ctx, w - 2)) // max(1, total_rows)
+			elif disp_m == "ML_LIST" and ch in (ord('c'), ord('C')):
+				ProgramViewEngine.next_text_codes(v_ctx)
+			elif disp_m == "BASIC_LIST" and ch in (ord('e'), ord('E')):
+				_, v_ctx["notice"] = tui_program_file_wizard(stdscr, app_state, v_ctx, True)
+				stdscr.clear()
 			elif ch in (27, ord('q'), ord('Q')):
 				stdscr.timeout(100)
 				stdscr.clear()
 				app_state["menu_mode"] = "PANELS"
 			elif ch in (ord('c'), ord('C')):
 				v_ctx["lowercase_toggle"] = not v_ctx.get("lowercase_toggle", True)
+			elif ch in (ord('w'), ord('W')) and disp_m == "ANSI_PETSCII" and wide_fits:
+				v_ctx["wide_toggle"] = not v_ctx.get("wide_toggle", False)
+			elif ch == ord('8') and disp_m != "HEX_DUMP" and not program_view:
+				v_ctx["columns"] = 40 if columns == 80 else 80
+				v_ctx["scroll_row"] = v_ctx["scroll_col"] = 0
+			elif ch in (curses.KEY_LEFT, curses.KEY_RIGHT):
+				v_ctx["scroll_col"] = max(0, min(max_side_scroll, side_scroll + (8 if ch == curses.KEY_RIGHT else -8)))
 			continue
 
 		
@@ -11724,6 +16635,10 @@ def main_orchestration_loop(stdscr):
 		# FIXED: Enforce a strict boundary preventing Pygame from hijacking 
 		# or overwriting native text viewports while an active file view track is running!
 		if app_state["visual_mode"] == "PETSCII" and app_state.get("menu_mode") not in ["VIEWER", "EDITOR", "PYGAME_VIEWER"]:
+			if pygame is None:
+				app_state["visual_mode"] = "STANDARD"
+				app_state["command_buffer"] = "ALERT: The graphical mode needs pygame, which is not installed."
+				continue
 			if not curses.isendwin():
 				curses.def_prog_mode()
 				curses.endwin()
@@ -11927,9 +16842,19 @@ def main_orchestration_loop(stdscr):
 					p_dict["highlight_index"] = clicked_idx
 			continue
 
+		in_editor = app_state.get("menu_mode") in EditorMouse.EDITOR_MODES
+		if in_editor != app_state.get("_editor_mouse", False):
+			app_state["_editor_mouse"] = in_editor
+			EditorMouse.set_text_mouse(in_editor)
+
 		if key_stroke == -1:
 			try:
-				key_stroke = stdscr.getch()
+				if in_editor and hasattr(stdscr, "getch_or_wheel"):
+					key_stroke = stdscr.getch_or_wheel(buttons=True)
+				elif app_state.get("menu_mode") == "PANELS":
+					key_stroke = getattr(stdscr, "getch_or_wheel", stdscr.getch)()
+				else:
+					key_stroke = stdscr.getch()
 			except KeyboardInterrupt:
 				break
 		if key_stroke != -1:
@@ -11942,6 +16867,21 @@ def main_orchestration_loop(stdscr):
 				continue
 			app_state["_last_tui_key"] = key_stroke
 			app_state["_last_tui_key_ts"] = now_ts
+
+		if in_editor and key_stroke == getattr(curses, "KEY_MOUSE", 409):
+			try:
+				_, mx, my, _, bstate = curses.getmouse()
+			except Exception:
+				continue
+			kinds = EditorMouse.text_kinds(bstate)
+			if app_state["menu_mode"] == "BAM_EDITOR":
+				for kind in kinds:
+					EditorMouse.bam_event(app_state.get("bam_editor_state", {}), kind, mx, my)
+				continue
+			option = EditorMouse.sector_press(app_state.get("editor_state", {}), mx, my) if "press" in kinds else None
+			if option is None:
+				continue
+			key_stroke = ord(option) # Goes on as if the key was pressed
 
 		if key_stroke == getattr(curses, "KEY_MOUSE", 409):
 				try:
@@ -12195,27 +17135,15 @@ def main_orchestration_loop(stdscr):
 				continue
 
 			elif key_stroke == ord('r') or key_stroke == ord('R'):
-				live_rows, live_cols = stdscr.getmaxyx()
-				
-				curses.flushinp()
-				curses.echo()
-				stdscr.timeout(-1)
-				
-				prompt_msg = "FORCE MANUALLY READ TARGET COORDINATES (Track,Sector): "
-				stdscr.addstr(live_rows - 2, 2, prompt_msg.ljust(live_cols - 4), curses.color_pair(3))
-				stdscr.refresh()
-				
-				input_bytes = stdscr.getstr(live_rows - 2, 2 + len(prompt_msg), 12)
-				
-				curses.noecho()
-				stdscr.timeout(100)
-				
-				if active_handler:
+				typed = tui_ask_line(stdscr, "READ THIS SECTOR (Track,Sector): ", 12, 3)
+				if typed is None:
+					ctx["status_msg"] = "Read cancelled."
+				elif active_handler:
 					try:
 						# FIXED: Parse parameters using dynamic format types (D64 vs DNP)
 						fmt = ctx.get("format_type", "D64")
 						
-						raw_input_str = input_bytes.decode('utf-8', errors='ignore').strip()
+						raw_input_str = typed.strip()
 						t_str, s_str = raw_input_str.split(",")
 						nt, ns = int(t_str.strip()), int(s_str.strip())
 						
@@ -12236,29 +17164,25 @@ def main_orchestration_loop(stdscr):
 				continue
 
 			elif key_stroke == ord('t') or key_stroke == ord('T'):
-				stdscr.timeout(-1); curses.echo(); curses.flushinp()
-				stdscr.addstr(29, 2, " " * 75, curses.color_pair(5))
-				stdscr.addstr(29, 2, "INJECT STRING DATA CHARACTERS: ", curses.color_pair(5))
-				try:
-					inp = stdscr.getstr(29, 33, 30).decode('utf-8')
+				inp = tui_ask_line(stdscr, "INJECT STRING DATA CHARACTERS: ", 30, 5)
+				if inp:
 					for i, char in enumerate(inp): ctx["buffer"][(c_off + i) % 256] = ord(char) & 0xFF
 					ctx["status_msg"] = "SUCCESS: String bytes written to block memory buffer."
-				except Exception: pass
-				curses.noecho(); stdscr.timeout(100); continue
+				continue
 			elif key_stroke == ord('@'):
-				stdscr.timeout(-1); curses.echo(); curses.flushinp()
-				stdscr.addstr(29, 2, " " * 75, curses.color_pair(5))
-				stdscr.addstr(29, 2, "OVERWRITE CELL HEX BYTE (e.g. A0): ", curses.color_pair(5))
+				inp = tui_ask_line(stdscr, "OVERWRITE CELL HEX BYTE (e.g. A0): ", 2, 5)
+				if inp is None:
+					ctx["status_msg"] = "Nothing was changed."
+					continue
 				try:
-					inp = stdscr.getstr(29, 37, 2).decode('utf-8').strip()
+					inp = inp.strip()
 					ctx["buffer"][c_off] = int(inp, 16) & 0xFF
 					ctx["status_msg"] = f"SUCCESS: Offset ${c_off:02X} updated to ${inp.upper()}."
 				except Exception: ctx["status_msg"] = "FAIL: Invalid hex byte execution parameters."
-				curses.noecho(); stdscr.timeout(100); continue
+				continue
 			elif key_stroke == ord('w') or key_stroke == ord('W'):
-				# Grab the active disk panel workspace currently targeted by the cursor
-				active_panel_side = app_state.get("active_panel", "left")
-				active_disk_plugin = app_state[active_panel_side].get("vfs_handler")
+				# Always the disk the editor was opened on, whichever panel it is in
+				active_disk_plugin = active_handler
 
 				if active_disk_plugin is not None:
 					# FIXED: Pull everything directly from the true live 'ctx' object already in scope!
@@ -12303,7 +17227,6 @@ def main_orchestration_loop(stdscr):
 			cur_t = ctx.get("cursor_track", 1)
 			cur_s = ctx.get("cursor_sector", 0)
 			max_t = ctx.get("max_track", 35)
-			view_height = 16
 
 			# Handle integer and string keystrokes cleanly from your main loop architecture
 			try:
@@ -12320,16 +17243,14 @@ def main_orchestration_loop(stdscr):
 			elif key_stroke == curses.KEY_UP:
 				if cur_s > 0:
 					ctx["cursor_sector"] -= 1
-					if ctx["cursor_sector"] < ctx["top_visible_sector"]:
-						ctx["top_visible_sector"] = ctx["cursor_sector"]
+					EditorMouse.bam_show_cursor(ctx)
 				continue
 
 			elif key_stroke == curses.KEY_DOWN:
 				current_track_max = ctx["sector_map"].get(cur_t, 21)
 				if cur_s < current_track_max - 1:
 					ctx["cursor_sector"] += 1
-					if ctx["cursor_sector"] >= ctx["top_visible_sector"] + view_height:
-						ctx["top_visible_sector"] = ctx["cursor_sector"] - view_height + 1
+					EditorMouse.bam_show_cursor(ctx)
 				continue
 
 			elif key_stroke == curses.KEY_LEFT:
@@ -12339,8 +17260,7 @@ def main_orchestration_loop(stdscr):
 					target_track_max = ctx["sector_map"].get(ctx["cursor_track"], 21)
 					if ctx["cursor_sector"] >= target_track_max:
 						ctx["cursor_sector"] = target_track_max - 1
-					if ctx["cursor_track"] < ctx["left_visible_track"]:
-						ctx["left_visible_track"] = ctx["cursor_track"]
+					EditorMouse.bam_show_cursor(ctx)
 				continue
 
 			elif key_stroke == curses.KEY_RIGHT:
@@ -12350,8 +17270,7 @@ def main_orchestration_loop(stdscr):
 					target_track_max = ctx["sector_map"].get(ctx["cursor_track"], 21)
 					if ctx["cursor_sector"] >= target_track_max:
 						ctx["cursor_sector"] = target_track_max - 1
-					if ctx["cursor_track"] >= ctx["left_visible_track"] + 8:
-						ctx["left_visible_track"] = ctx["cursor_track"] - 8 + 1
+					EditorMouse.bam_show_cursor(ctx)
 				continue
 
 			elif key_stroke == ord(' ') or key_char == ' ':
@@ -12379,7 +17298,7 @@ def main_orchestration_loop(stdscr):
 					
 					stdscr.attron(curses.A_BOLD)
 					stdscr.addstr(prompt_y - 2, prompt_x, "+" + "-" * 50 + "+")
-					stdscr.addstr(prompt_y - 1, prompt_x, "| WRITE CHANGES TO DISK IMAGE CANVASES?			  |")
+					stdscr.addstr(prompt_y - 1, prompt_x, "| WRITE CHANGES TO DISK IMAGE CANVASES?            |")
 					stdscr.addstr(prompt_y,		prompt_x, "| Are you sure you want to write BAM updates? (Y/N)|")
 					stdscr.addstr(prompt_y + 1, prompt_x, "+" + "-" * 50 + "+")
 					stdscr.attroff(curses.A_BOLD)
@@ -12497,14 +17416,7 @@ def main_orchestration_loop(stdscr):
 				
 				# Natively step out of active virtual containers back to host OS filesystem paths safely
 				if active_panel.get("is_in_container"):
-					active_panel["current_path"] = active_panel.get("backed_host_path", os.getcwd())
-					active_panel["file_list"] = HostSystemScanner.scan_directory(active_panel["current_path"])
-					active_panel["free_space_msg"] = TUIController.get_host_free_space_string(active_panel["current_path"])
-					active_panel["is_in_container"] = False
-					active_panel["vfs_handler"] = None
-					active_panel["disk_label_msg"] = None
-					active_panel["highlight_index"] = 0
-					active_panel["top_visible_row"] = 0
+					SharedVFSController.leave_container(active_panel)
 					app_state["command_buffer"] = "VFS Dropped: Returned cleanly to host filesystem views."
 			continue  # Block handled safely, re-kick the orchestration loop refresh cycle
 
@@ -12569,6 +17481,9 @@ def main_orchestration_loop(stdscr):
 					if m_idx == 3 and i_idx == 0:
 						TUIDropDownMenu.show_settings_popup(stdscr, app_state)
 						continue
+					elif m_idx == 2:
+						SharedVFSController.run_command_menu(app_state, i_idx, lambda msg: tui_show_copy_progress(stdscr, 1, 1, msg))
+						continue
 					elif m_idx == 3 and i_idx == 1:
 						TUIDropDownMenu.show_dev_mode_popup(stdscr, app_state)
 						continue
@@ -12577,22 +17492,10 @@ def main_orchestration_loop(stdscr):
 						continue
 					elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Rescan Directory" in items[i_idx]:
 						target_side = "left" if m_idx == 0 else "right"
-						t_p = app_state[target_side]
 						app_state["menu_mode"] = "PANELS"
-						if t_p.get("is_in_container") and t_p.get("vfs_handler"):
-							vh = t_p["vfs_handler"]
-							if hasattr(vh, "mount"):
-								vh.mount()
-							if hasattr(vh, "list_directory"):
-								res_fl = vh.list_directory()
-								if isinstance(res_fl, list):
-									vh.file_list = res_fl
-							t_p["file_list"] = getattr(vh, "file_list", [])
-							t_p["free_sectors_count"] = getattr(vh, "free_sectors_count", t_p.get("free_sectors_count", 0))
-							t_p["disk_label_msg"] = getattr(vh, "disk_label_msg", t_p.get("disk_label_msg", ""))
-						else:
-							FileCopyEngine._refresh_panel_view(t_p)
-						app_state["command_buffer"] = f"Rescanned {target_side.upper()} panel."
+						app_state["command_buffer"] = FileCopyEngine.rescan_panel(
+							app_state[target_side], target_side, lambda msg: tui_confirm_delete(stdscr, msg)
+						)
 						continue
 					elif (m_idx == 0 or m_idx == 4) and i_idx == 1 and show_editor:
 						# View Sector Editor action chosen
@@ -12604,7 +17507,7 @@ def main_orchestration_loop(stdscr):
 							handler_instance = menu_panel.get("vfs_handler")
 							driver_class_name = handler_instance.__class__.__name__.upper()
 							# FIXED: Queries the active panel's VFS handler directly for its encapsulated format type!
-							fmt_type = getattr(panel.get("vfs_handler"), "format_type", "D64")
+							fmt_type = getattr(handler_instance, "format_type", "D64")
 							start_t = handler_instance.default_dir_track
 							start_s = handler_instance.default_dir_sector
 							max_t = handler_instance.max_tracks_limit
@@ -12624,10 +17527,57 @@ def main_orchestration_loop(stdscr):
 							}
 							app_state["menu_mode"] = "EDITOR"
 							continue
+					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "View GCR Stream" in items[i_idx]:
+						target_side = "left" if m_idx == 0 else "right"
+						menu_panel = app_state[target_side]
+						handler_instance = menu_panel.get("vfs_handler")
+						
+						if menu_panel.get("is_in_container") and getattr(handler_instance, "format_type", "") == "G64":
+							# Capture raw binary track 18 data stream immediately upon entry
+							start_track = 18
+							if hasattr(handler_instance, "get_raw_gcr_track_stream"):
+								track_data, _ = handler_instance.get_raw_gcr_track_stream(start_track)
+								raw_bytes = bytearray(track_data)
+							else:
+								raw_bytes = bytearray()
+							
+							app_state["gcr_viewer_state"] = {
+								"archive_name": menu_panel["current_path"].split("//")[-1],
+								"track": start_track,
+								"scroll_offset": 0,
+								"raw_stream": raw_bytes,
+								"vfs_handler": handler_instance
+							}
+							app_state["menu_mode"] = "GCR_VIEWER"
+							continue
 					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Create Image" in items[i_idx]:
 						target_side = "left" if m_idx == 0 else "right"
 						app_state["menu_mode"] = "PANELS"
 						tui_create_image_wizard(stdscr, app_state, target_side)
+						continue
+					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Open Disk in VICE" in items[i_idx]:
+						app_state["menu_mode"] = "PANELS"
+						disk = ViceEngine.mounted_disk(app_state["left" if m_idx == 0 else "right"])
+						if disk:
+							app_state["command_buffer"] = tui_vice_disk_dialog(stdscr, app_state, disk)
+						continue
+					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Switch to C" in items[i_idx]:
+						app_state["menu_mode"] = "PANELS"
+						app_state["command_buffer"] = CPMFileSystem.switch_panel(app_state["left" if m_idx == 0 else "right"])
+						continue
+					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Copy CP/M System" in items[i_idx]:
+						app_state["menu_mode"] = "PANELS"
+						app_state["command_buffer"] = CPMFileSystem.run_copy_system(
+							app_state, "left" if m_idx == 0 else "right", lambda msg: tui_confirm_delete(stdscr, msg)
+						)
+						continue
+					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Recover CMD Image" in items[i_idx]:
+						app_state["menu_mode"] = "PANELS"
+						tui_recovery_dialog(stdscr, app_state, "left" if m_idx == 0 else "right")
+						continue
+					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Create Archive" in items[i_idx]:
+						app_state["menu_mode"] = "PANELS"
+						tui_create_archive_wizard(stdscr, app_state, "left" if m_idx == 0 else "right")
 						continue
 					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Make Subdir" in items[i_idx]:
 						target_side = "left" if m_idx == 0 else "right"
@@ -12645,9 +17595,15 @@ def main_orchestration_loop(stdscr):
 						if dc_warn and not tui_confirm_delete(stdscr, "Warning copying from .G64 to .D64 may result in missing format data inside the .D64 or a non-working .D64. Still proceed?"):
 							app_state["command_buffer"] = "Disk image copy cancelled."
 							continue
+						id_choices = DiskCopyEngine.get_zipcode_id_choices(app_state, src_side)
+						new_id = tui_choose_disk_id(stdscr, id_choices) if id_choices else None
+						if id_choices and new_id is None:
+							app_state["command_buffer"] = "Disk image copy cancelled."
+							continue
 						_, msg = DiskCopyEngine.execute_disk_copy(
 							app_state, src_side,
-							progress_cb=lambda m: tui_show_copy_progress(stdscr, 1, 1, m)
+							progress_cb=lambda m: tui_show_copy_progress(stdscr, 1, 1, m),
+							disk_id=new_id
 						)
 						app_state["command_buffer"] = msg
 						continue
@@ -12665,6 +17621,10 @@ def main_orchestration_loop(stdscr):
 						app_state["menu_mode"] = "PANELS"
 						tui_rename_disk_wizard(stdscr, app_state, target_side)
 						continue
+					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Format Disk" in items[i_idx]:
+						app_state["menu_mode"] = "PANELS"
+						tui_rename_disk_wizard(stdscr, app_state, "left" if m_idx == 0 else "right", do_format=True)
+						continue
 					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Import " in items[i_idx] and "Partition" in items[i_idx]:
 						src_side = "left" if m_idx == 0 else "right"
 						pt_side = "right" if src_side == "left" else "left"
@@ -12676,30 +17636,31 @@ def main_orchestration_loop(stdscr):
 						s_p = app_state[src_side]
 						s_it = s_p["file_list"][s_p["highlight_index"]]
 						def_nm = os.path.splitext(s_it.get("name", "IMPORT"))[0].upper()[:16]
-						p_buf = list(def_nm)
+						form = FieldForm()
+						name_field = TextField(def_nm, 16, str.upper, lambda char: char not in '\\/:*?"<>|')
 						my_i, mx_i = stdscr.getmaxyx()
 						bx_i, by_i = max(0, (mx_i - 58) // 2), max(0, (my_i - 9) // 2)
 						chosen_nm = None
 						while True:
+							form.start(bx_i, bx_i + 58)
 							stdscr.attron(curses.color_pair(4))
 							for r_i in range(9):
 								stdscr.addstr(by_i + r_i, bx_i, ("+" + "-" * 56 + "+") if r_i in (0, 8) else ("|" + " " * 56 + "|"))
 							stdscr.addstr(by_i + 1, bx_i + 3, "IMPORT DISK IMAGE AS NEW PARTITION", curses.A_BOLD)
 							stdscr.addstr(by_i + 3, bx_i + 3, f" Source : {s_it.get('name', '')[:38]}")
-							stdscr.addstr(by_i + 5, bx_i + 3, f" Partition Name: [ {''.join(p_buf):<16} ] ", curses.color_pair(3))
+							form.put_text(stdscr, 0, bx_i + 3, by_i + 5, f" Partition Name: [ {name_field.show(16)}] ", curses.color_pair(3), name_field, True)
 							stdscr.addstr(by_i + 7, bx_i + 12, " [ENTER] Import | [ESC] Cancel ", curses.A_REVERSE)
+							form.footer(bx_i + 12, by_i + 7, " [ENTER] Import | [ESC] Cancel ")
 							stdscr.attroff(curses.color_pair(4))
 							stdscr.refresh()
-							ki = stdscr.getch()
+							ki, _ = form.read_text(stdscr)
 							if ki == 27:
 								break
-							elif ki in (8, 127, 263, curses.KEY_BACKSPACE) and p_buf:
-								p_buf.pop()
-							elif 32 <= ki <= 126 and len(p_buf) < 16 and chr(ki) not in '\\/:*?"<>|':
-								p_buf.append(chr(ki).upper())
 							elif ki in (10, 13):
-								chosen_nm = "".join(p_buf).strip()
+								chosen_nm = name_field.text.strip()
 								break
+							elif ki >= 0:
+								name_field.text_key(ki)
 						if not chosen_nm:
 							app_state["command_buffer"] = "Partition import cancelled."
 							continue
@@ -12719,6 +17680,22 @@ def main_orchestration_loop(stdscr):
 							app_state["menu_mode"] = "PANELS"
 							tui_cmd_partition_wizard(stdscr, app_state, target_side)
 							continue
+						elif "Set Default Partition" in sel_txt:
+							app_state["menu_mode"] = "PANELS"
+							if not CMDPartitionManager.get_default_choices(t_handler):
+								app_state["command_buffer"] = "ALERT: There is no partition to set as the default yet."
+								continue
+							fl = t_panel.get("file_list", [])
+							hi = t_panel.get("highlight_index", 0)
+							start_id = fl[hi].get("sector") if fl and hi < len(fl) else None
+							new_id = tui_choose_default_partition(stdscr, t_handler, "SET DEFAULT PARTITION", start_id=start_id)
+							if new_id is None:
+								app_state["command_buffer"] = "Set Default Partition cancelled."
+								continue
+							_, msg = CMDPartitionManager.set_default_partition(t_handler, new_id)
+							FileCopyEngine._refresh_panel_view(t_panel)
+							app_state["command_buffer"] = msg
+							continue
 						elif "Delete Partition" in sel_txt:
 							app_state["menu_mode"] = "PANELS"
 							fl = t_panel.get("file_list", [])
@@ -12726,7 +17703,13 @@ def main_orchestration_loop(stdscr):
 							if fl and hi < len(fl) and fl[hi].get("name") not in ("..", "SYSTEM"):
 								p_item = fl[hi]
 								if tui_confirm_delete(stdscr, f"Delete partition '{p_item['name']}'?"):
-									_, msg = CMDPartitionManager.delete_partition(t_handler, p_item.get("sector", -1))
+									new_id = None
+									if CMDPartitionManager.needs_new_default(t_handler, p_item.get("sector", -1)):
+										new_id = tui_choose_default_partition(stdscr, t_handler, f"DELETING THE DEFAULT '{p_item['name']}': CHOOSE A NEW ONE", exclude_id=p_item["sector"])
+										if new_id is None:
+											app_state["command_buffer"] = "Delete cancelled: no new default partition was chosen."
+											continue
+									_, msg = CMDPartitionManager.delete_partition(t_handler, p_item.get("sector", -1), new_id)
 									FileCopyEngine._refresh_panel_view(t_panel)
 									app_state["command_buffer"] = msg
 							else:
@@ -12751,7 +17734,7 @@ def main_orchestration_loop(stdscr):
 								for r_e in range(7):
 									stdscr.addstr(by_e + r_e, bx_e, ("+" + "-" * 50 + "+") if r_e in (0, 6) else ("|" + " " * 50 + "|"))
 								stdscr.addstr(by_e + 1, bx_e + 3, "EXPORT 1541 PARTITION FORMAT", curses.A_BOLD)
-								stdscr.addstr(by_e + 3, bx_e + 3, " [D] Standard .D64	|	[G] GCR .G64   |   [ESC] ")
+								stdscr.addstr(by_e + 3, bx_e + 3, " [D] Standard .D64   |   [G] GCR .G64   |   [ESC] ")
 								stdscr.attroff(curses.color_pair(4))
 								stdscr.refresh()
 								while True:
@@ -12810,7 +17793,7 @@ def main_orchestration_loop(stdscr):
 								stdscr.addstr(1, 2, "🔨 COMMODORE 1581 VIRTUAL PARTITION ARCHITECT ENGINE", curses.A_BOLD)
 								stdscr.addstr(2, 2, "─" * (max_x - 4))
 								stdscr.addstr(4, 2, "👉 STEP 1: Select Your Partition Starting Track Coordinate Boundary")
-								stdscr.addstr(5, 2, "	(Use LEFT/RIGHT arrow keys, press [ENTER] to confirm selection lock-in)")
+								stdscr.addstr(5, 2, "   (Use LEFT/RIGHT arrow keys, press [ENTER] to confirm selection lock-in)")
 
 								window_start_t = max(1, min(69, active_track_cursor - 6))
 								
@@ -12899,7 +17882,7 @@ def main_orchestration_loop(stdscr):
 								stdscr.addstr(1, 2, "🔨 COMMODORE 1581 VIRTUAL PARTITION ARCHITECT ENGINE", curses.A_BOLD)
 								stdscr.addstr(2, 2, "─" * (max_x - 4))
 								stdscr.addstr(4, 2, f"👉 STEP 2: Select Your Partition Ending Track Ceiling (Starting Track: {start_track_selection})")
-								stdscr.addstr(5, 2, "	(Use LEFT/RIGHT arrow keys, press [ENTER] to confirm layout lock-in)")
+								stdscr.addstr(5, 2, "   (Use LEFT/RIGHT arrow keys, press [ENTER] to confirm layout lock-in)")
 
 								window_end_t = max(1, min(69, active_end_cursor - 6))
 								
@@ -12950,31 +17933,13 @@ def main_orchestration_loop(stdscr):
 								continue
 
 							# --- PHASE 3 BOARD LOOP: METADATA DATA TEXT PROMPTS ---
-							p_filename, p_label, p_id = "PARTITION", "PART TITLE", "82"
-							
-							def capture_text_field(prompt_str, max_len, default_val):
+							new_names = tui_d81_names_dialog(stdscr, start_track_selection, end_track_selection)
+							if new_names is None:
 								stdscr.clear()
-								stdscr.box()
-								stdscr.addstr(2, 2, "📝 STEP 3: Enter Your Partition Configuration Descriptors Metadata", curses.A_BOLD)
-								stdscr.addstr(4, 2, prompt_str)
-								stdscr.addstr(5, 4, f"(Press [ENTER] to lock string value. Default: '{default_val}')")
-								stdscr.move(4, len(prompt_str) + 3)
-								stdscr.refresh()
-								
-								curses.flushinp()
-								stdscr.timeout(-1)
-								curses.echo()
-								input_bytes = stdscr.getstr(4, len(prompt_str) + 3, min(48, max_len * 3))
-								curses.noecho()
-								stdscr.timeout(100)
-
-								decoded_str = input_bytes.decode('utf-8', 'ignore').strip()[:max_len]
-								return decoded_str if decoded_str else default_val
-
-
-							p_filename = capture_text_field("↳ Enter Partition Filename (16 chars max): ", 16, p_filename)
-							p_label	   = capture_text_field("↳ Enter Partition Volume Disk Label (16 chars max): ", 16, p_label)
-							p_id	   = capture_text_field("↳ Enter 2-Character Disk Partition ID (2 chars max): ", 2, p_id)
+								app_state["menu_mode"] = "PANELS"
+								app_state["command_buffer"] = "Create 1581 Partition cancelled."
+								continue
+							p_filename, p_label, p_id = new_names
 
 							# --- PHASE 4 EXECUTION BLOCK: COMMIT TRACK BYTES ---
 							stdscr.clear()
@@ -12999,29 +17964,6 @@ def main_orchestration_loop(stdscr):
 							app_state["menu_mode"] = "PANELS"
 							continue
 				# =========================================================================
-						elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "View GCR Stream" in items[i_idx]:
-							target_side = "left" if m_idx == 0 else "right"
-							menu_panel = app_state[target_side]
-							handler_instance = menu_panel.get("vfs_handler")
-							
-							if menu_panel.get("is_in_container") and getattr(handler_instance, "format_type", "") == "G64":
-								# Capture raw binary track 18 data stream immediately upon entry
-								start_track = 18
-								if hasattr(handler_instance, "get_raw_gcr_track_stream"):
-									track_data, _ = handler_instance.get_raw_gcr_track_stream(start_track)
-									raw_bytes = bytearray(track_data)
-								else:
-									raw_bytes = bytearray()
-								
-								app_state["gcr_viewer_state"] = {
-									"archive_name": menu_panel["current_path"].split("//")[-1],
-									"track": start_track,
-									"scroll_offset": 0,
-									"raw_stream": raw_bytes,
-									"vfs_handler": handler_instance
-								}
-								app_state["menu_mode"] = "GCR_VIEWER"
-								continue
 						else:
 							app_state["command_buffer"] = f"CRITICAL: Cannot open editor. The {target_side.upper()} panel has NO disk mounted."
 							continue
@@ -13121,6 +18063,10 @@ def main_orchestration_loop(stdscr):
 								app_state["menu_mode"] = "PANELS"
 								tui_file_info_modal(stdscr, app_state, app_state.get("active_side", "left"))
 								continue
+							elif i_idx == 5 and "Run in VICE" in items[i_idx]:
+								app_state["menu_mode"] = "PANELS"
+								tui_run_in_vice(stdscr, app_state, target_side)
+								continue
 			app_state["menu_mode"] = "PANELS"
 
 
@@ -13130,7 +18076,7 @@ def main_orchestration_loop(stdscr):
 		# --- FIXED STEP 2: STABLE DUAL SIDEPANELS BROWSING KEYMAPS ---
 		if key_stroke == 9: # TAB Key swaps active focus tracks
 			app_state["active_side"] = "right" if active_side == "left" else "left"
-		elif key_stroke in (curses.KEY_UP, getattr(curses, "KEY_SR", 337), getattr(curses, "KEY_A2", -1), 547, 566):
+		elif key_stroke in (curses.KEY_UP, getattr(curses, "KEY_SR", 337), getattr(curses, "KEY_A2", -2), 547, 566):
 			is_shift = key_stroke in (getattr(curses, "KEY_SR", 337), 547, 566)
 			if hasattr(curses, "PDC_get_key_modifiers") and (curses.PDC_get_key_modifiers() & 0x01):
 				is_shift = True
@@ -13153,7 +18099,7 @@ def main_orchestration_loop(stdscr):
 						it_r["selected"] = (lo_r <= idx_r <= hi_r)
 			else:
 				panel.pop("_sel_anchor", None)
-		elif key_stroke in (curses.KEY_DOWN, getattr(curses, "KEY_SF", 336), getattr(curses, "KEY_C2", -1), 548, 525):
+		elif key_stroke in (curses.KEY_DOWN, getattr(curses, "KEY_SF", 336), getattr(curses, "KEY_C2", -2), 548, 525):
 			is_shift = key_stroke in (getattr(curses, "KEY_SF", 336), 548, 525)
 			if hasattr(curses, "PDC_get_key_modifiers") and (curses.PDC_get_key_modifiers() & 0x01):
 				is_shift = True
@@ -13280,6 +18226,20 @@ def main_orchestration_loop(stdscr):
 				lambda msg: tui_confirm_delete(stdscr, msg)
 			)
 			continue
+		elif key_stroke == (curses.KEY_F0 + 4):
+			t_side = app_state.get("active_side", "left")
+			t_panel = app_state[t_side]
+			if (
+				t_panel.get("is_in_container") and not t_panel.get("no_sector_editor", False)
+				and getattr(t_panel.get("vfs_handler"), "format_type", "") not in ("D2M", "D4M", "DHD")
+			):
+				app_state["menu_mode"] = "MENU"
+				app_state["active_menu_header_idx"] = 0 if t_side == "left" else 4
+				app_state["active_menu_item_idx"] = 1
+				app_state["_auto_exec_menu"] = True
+			else:
+				app_state["command_buffer"] = CPMFileSystem.no_editor_text(app_state)
+			continue
 		elif key_stroke == (curses.KEY_F0 + 7):
 			t_side = app_state.get("active_side", "left")
 			t_panel = app_state[t_side]
@@ -13326,8 +18286,11 @@ class FileCopyEngine:
 		if not clean:
 			clean = "UNTITLED"
 
-		ext_map = {"PRG": ".prg", "SEQ": ".seq", "USR": ".usr", "REL": ".rel"}
+		ext_map = {"PRG": ".prg", "SEQ": ".seq", "USR": ".usr", "REL": ".r00", "GSEQ": ".cvt", "VLIR": ".cvt"}
 		target_ext = ext_map.get(str(file_type).upper(), ".prg")
+		if target_ext in (".cvt", ".r00"):
+			# GEOS files are always exported in Convert format and REL files as .R00, so the name must say so
+			return clean if clean.lower().endswith(target_ext) else clean + target_ext
 		if respect_ext and not clean.lower().endswith(tuple(ext_map.values())):
 			clean += target_ext
 		return clean
@@ -13339,7 +18302,7 @@ class FileCopyEngine:
 		ftype = str(default_type).upper() if str(default_type).upper() in ("PRG", "SEQ", "USR") else "PRG"
 
 		lower_b = base.lower()
-		ext_types = {".prg": "PRG", ".seq": "SEQ", ".usr": "USR", ".rel": "REL"}
+		ext_types = {".prg": "PRG", ".seq": "SEQ", ".usr": "USR"}
 		if respect_ext:
 			for ext, mapped_t in ext_types.items():
 				if lower_b.endswith(ext):
@@ -13360,21 +18323,28 @@ class FileCopyEngine:
 		return cbm_name, ftype
 
 	@staticmethod
-	def is_geos_or_unsupported_file(item):
-		"""Checks if a VFS entry is a REL file or a GEOS USR file (Info Block / VLIR)."""
-		ftype = str(item.get("type_display", "")).upper()
-		if ftype == "REL":
-			return (True, "REL files require a container (.LNX/.WRA) and cannot be copied flat.")
-
-		vfs_meta = item.get("vfs_meta") or {}
-		raw_slot = vfs_meta.get("raw_slot")
-		if ftype == "USR" and raw_slot and len(raw_slot) >= 24:
-			# Directory slot bytes 21-22 = Info Block T/S, byte 23 = GEOS file structure (0=Seq, 1=VLIR), byte 24 = GEOS type
-			info_t, info_s = raw_slot[21], raw_slot[22]
-			geos_type = raw_slot[24]
-			if info_t != 0 and geos_type != 0:
-				return (True, "GEOS USR files require a container (.CVT/.WRA) to preserve Info/VLIR blocks.")
+	def is_unsupported_file(item):
+		"""Checks if a VFS entry is a REL file without a record length: its records can't be told apart."""
+		if RELEngine.is_rel(item) and not RELEngine.record_length(item):
+			return (True, "the record length of this REL file is missing, so it can't be used.")
 		return (False, "")
+
+	@staticmethod
+	def get_geos_label(handler, item):
+		"""Returns 'VLIR' or 'GSEQ' if a VFS entry is a GEOS file (on a disk image or in a Wraptor archive), else None."""
+		vfs_meta = item.get("vfs_meta") or {}
+		if vfs_meta.get("is_geos"):
+			return str(item.get("type_display", "")).upper()
+		return GEOSEngine.file_label(handler, vfs_meta.get("raw_slot") or b"")
+
+	@staticmethod
+	def _sync_dnp_root_path(panel_dict):
+		"""Drops a folder from the panel's path line once its DNP image is back at the root directory."""
+		inner = getattr(panel_dict.get("vfs_handler"), "dnp_h", None)
+		if inner and (inner.current_track, inner.current_sector) == (1, 1):
+			base_path = panel_dict.get("active_partition_prefix") or f"VFS://{panel_dict.get('archive_root', '')}"
+			if str(panel_dict.get("current_path", "")).startswith(base_path + "\\"):
+				panel_dict["current_path"] = base_path
 
 	@staticmethod
 	def _refresh_panel_view(panel_dict):
@@ -13386,6 +18356,7 @@ class FileCopyEngine:
 			res_fl = h.list_directory()
 			if isinstance(res_fl, list):
 				h.file_list = res_fl
+			FileCopyEngine._sync_dnp_root_path(panel_dict)
 			panel_dict["file_list"] = getattr(h, "file_list", [])
 			panel_dict["free_sectors_count"] = getattr(h, "free_sectors_count", 0)
 			panel_dict["disk_label_msg"] = getattr(h, "disk_label_msg", panel_dict.get("disk_label_msg", ""))
@@ -13401,10 +18372,348 @@ class FileCopyEngine:
 			panel_dict["free_space_msg"] = TUIController.get_host_free_space_string(c_path)
 
 	@staticmethod
-	def execute_copy(app_state, prompt_overwrite_fn=None, progress_fn=None):
-		"""Copies the highlighted/selected file(s) from the active panel to the opposite panel.
-		prompt_overwrite_fn(filename) should return 'REPLACE', 'SKIP', or 'CANCEL'.
+	def refresh_after_host_change(app_state, side):
+		"""Refreshes the panel, and the other one too if it shows the same folder on the computer."""
+		panel, other = app_state[side], app_state["right" if side == "left" else "left"]
+		FileCopyEngine._refresh_panel_view(panel)
+		if panel.get("is_in_container") or other.get("is_in_container"):
+			return
+		here, there = panel.get("current_path", ""), other.get("current_path", "")
+		if os.path.isdir(here) and os.path.isdir(there) and os.path.samefile(here, there):
+			FileCopyEngine._refresh_panel_view(other)
+
+	@staticmethod
+	def _handler_bytes(handler):
+		"""The image bytes currently held in memory by a mounted image."""
+		inner = getattr(handler, "dnp_h", None)
+		if inner is not None and hasattr(getattr(inner, "stream", None), "buffer"):
+			return inner.stream.buffer
+		return getattr(handler, "payload", None)
+
+	@staticmethod
+	def _matches_parent_copy(handler):
+		"""True if the image (or partition) this one was opened from already holds the same bytes."""
+		data = FileCopyEngine._handler_bytes(handler)
+		p_dhd = getattr(handler, "parent_dhd_handler", None)
+		if p_dhd:
+			part = p_dhd.partitions_registry.get(getattr(handler, "parent_partition_id", None))
+			if not part:
+				return True
+			size = min(len(data), part["byte_length"])
+			start = part["byte_start"]
+			return bytes(p_dhd.payload[start : start + size]) == bytes(data[:size])
+		try:
+			return bytes(handler.parent_vfs_handler.extract_file_bytes(handler.parent_vfs_meta)) == bytes(data)
+		except Exception:
+			return False
+
+	@staticmethod
+	def _host_file_matches(path, data):
+		"""Compares a file on the computer with an image in memory, in pieces, as a .dhd can be very large."""
+		if os.path.getsize(path) != len(data):
+			return False
+		view, pos = memoryview(data), 0
+		with open(path, "rb") as f_in:
+			while pos < len(data):
+				chunk = f_in.read(1 << 20)
+				if not chunk or chunk != view[pos : pos + len(chunk)]:
+					return False
+				pos += len(chunk)
+		return True
+
+	@staticmethod
+	def _push_to_parent_or_host(handler, panel):
+		if getattr(handler, "dnp_h", None) is not None:
+			SubdirCreatorEngine._flush_dnp_to_parent(handler, handler.dnp_h)
+		elif hasattr(handler, "flush_dhd_to_disk"):
+			handler.flush_dhd_to_disk()
+		else:
+			DiskCopyEngine._flush_target_container(handler, panel)
+
+	@staticmethod
+	def save_pending_changes(panel, confirm_fn=None):
+		"""Makes sure every image in the open chain, from the innermost out to the file on the computer, is saved.
+		Changes are normally saved as they are made, so this usually finds nothing to do.
+		Returns (ok, message); the message is empty if everything was already saved."""
+		chain = [panel["vfs_handler"]]
+		while True:
+			parent = getattr(chain[-1], "parent_dhd_handler", None) or getattr(chain[-1], "parent_vfs_handler", None)
+			if not parent:
+				break
+			chain.append(parent)
+		if any(getattr(h, "read_only", False) for h in chain) or panel.get("read_only_container"):
+			return True, ""
+
+		outer = chain[-1]
+		name = getattr(outer, "archive_name", "") or ""
+		path = os.path.abspath(name)
+		if name and not os.path.isfile(path):
+			path = os.path.join(panel.get("backed_host_path", ""), os.path.basename(name))
+		if not name or not os.path.isfile(path):
+			return False, "NOT SAVED: the image file could not be found."
+		label = os.path.basename(path)
+
+		try:
+			# If the file differs from what is open here, another program may have changed it: never overwrite it unasked
+			outer_differs = not FileCopyEngine._host_file_matches(path, FileCopyEngine._handler_bytes(outer))
+			if outer_differs and not (confirm_fn and confirm_fn(
+				f"Warning: the file '{label}' is different from what is open here. Another program may have changed it. "
+				"Save what is open here over it?"
+			)):
+				return False, "NOT SAVED. Mount the image again to see the file's contents."
+
+			saved = outer_differs
+			for handler in chain[:-1]:
+				if not FileCopyEngine._matches_parent_copy(handler):
+					FileCopyEngine._push_to_parent_or_host(handler, panel)
+					saved = True
+					if not FileCopyEngine._matches_parent_copy(handler):
+						return False, "ERROR: Could not save into the image that holds this one."
+			if saved:
+				if not FileCopyEngine._host_file_matches(path, FileCopyEngine._handler_bytes(outer)):
+					FileCopyEngine._push_to_parent_or_host(outer, panel)
+				if not FileCopyEngine._host_file_matches(path, FileCopyEngine._handler_bytes(outer)):
+					return False, f"ERROR: Could not save changes to '{label}'."
+				return True, f"Saved changes to '{label}'."
+		except OSError as err:
+			return False, f"ERROR: Could not save changes to '{label}': {err.strerror}"
+		return True, ""
+
+	@staticmethod
+	def rescan_panel(panel, side, confirm_fn=None):
+		"""Saves anything not yet saved, then reloads the listing without leaving the current place."""
+		files = panel.get("file_list", [])
+		old_idx = panel.get("highlight_index", 0)
+		old_name = files[old_idx].get("name") if old_idx < len(files) else None
+
+		ok, note = True, ""
+		if panel.get("is_in_container") and panel.get("vfs_handler"):
+			ok, note = FileCopyEngine.save_pending_changes(panel, confirm_fn)
+		FileCopyEngine._refresh_panel_view(panel)
+
+		names = [f.get("name") for f in panel["file_list"]]
+		same_place = old_idx < len(names) and names[old_idx] == old_name
+		if not same_place:
+			old_idx = names.index(old_name) if old_name in names else min(old_idx, max(0, len(names) - 1))
+		panel["highlight_index"] = old_idx
+		panel["top_visible_row"] = min(panel.get("top_visible_row", 0), old_idx)
+		return f"Rescanned {side.upper()} panel. {note}".strip() if ok else note
+
+	@staticmethod
+	def _prompt_geos_disk_convert(app_state, disk_label="target disk"):
+		"""Prompts the user in TUI or Pygame whether to convert a standard CBM disk to GEOS format.
+		Returns: 'CONVERT', 'RAW', or 'CANCEL'
 		"""
+		msg1 = "Target disk is not GEOS-formatted."
+		msg2 = "Convert to GEOS format (adds Border sector)?"
+		msg3 = "[Y] Convert & Copy   [N] Copy Without Converting   [Esc] Cancel"
+
+		# 1. Pygame Modal Prompt
+		if "pygame" in sys.modules:
+			pg = sys.modules["pygame"]
+			surf = pg.display.get_surface()
+			if surf is not None:
+				sw, sh = surf.get_size()
+				bw, bh = min(640, sw - 40), 170
+				bx, by = (sw - bw) // 2, (sh - bh) // 2
+				font = pg.font.SysFont("Consolas", 16, bold=True)
+				overlay = pg.Surface((sw, sh), pg.SRCALPHA)
+				overlay.fill((0, 0, 0, 160))
+				surf.blit(overlay, (0, 0))
+				pg.draw.rect(surf, (24, 34, 68), (bx, by, bw, bh))
+				pg.draw.rect(surf, (130, 190, 255), (bx, by, bw, bh), 2)
+				surf.blit(font.render("GEOS DISK CONVERSION", True, (255, 225, 110)), (bx + 20, by + 16))
+				surf.blit(font.render(msg1, True, (235, 240, 255)), (bx + 20, by + 52))
+				surf.blit(font.render(msg2, True, (235, 240, 255)), (bx + 20, by + 78))
+				surf.blit(font.render(msg3, True, (140, 255, 170)), (bx + 20, by + 122))
+				pg.display.flip()
+				while True:
+					ev = pg.event.wait()
+					if ev.type == pg.QUIT:
+						return "CANCEL"
+					if ev.type == pg.KEYDOWN:
+						if ev.key in (pg.K_y, pg.K_RETURN):
+							return "CONVERT"
+						if ev.key == pg.K_n:
+							return "RAW"
+						if ev.key == pg.K_ESCAPE:
+							return "CANCEL"
+
+		# 2. Curses TUI Modal Prompt
+		if "curses" in sys.modules:
+			cs = sys.modules["curses"]
+			try:
+				scr = cs.initscr()
+				max_y, max_x = scr.getmaxyx()
+				bw = min(68, max_x - 4)
+				bh = 7
+				by, bx = max(1, (max_y - bh) // 2), max(1, (max_x - bw) // 2)
+				win = cs.newwin(bh, bw, by, bx)
+				win.keypad(True)
+				win.box()
+				win.addstr(1, 2, " GEOS DISK CONVERSION ", cs.A_BOLD)
+				win.addstr(2, 2, msg1[: bw - 4])
+				win.addstr(3, 2, msg2[: bw - 4])
+				win.addstr(5, 2, "[Y] Convert  [N] No Convert  [Esc] Cancel"[: bw - 4], cs.A_BOLD)
+				win.refresh()
+				while True:
+					ch = win.getch()
+					if ch in (ord("y"), ord("Y"), 10, 13):
+						return "CONVERT"
+					if ch in (ord("n"), ord("N")):
+						return "RAW"
+					if ch == 27:
+						return "CANCEL"
+			except Exception:
+				pass
+
+		return "CONVERT"
+
+	@staticmethod
+	def is_damaged_on_disk(handler, vfs_meta):
+		"""True if a file's chain of sectors on a disk image is broken, so that only part of it can be read."""
+		fmt = getattr(handler, "format_type", "")
+		track, sector = int(vfs_meta.get("track") or 0), int(vfs_meta.get("sector") or 0)
+		if fmt not in ("D64", "G64", "D71", "D81", "DNP") or not track:
+			return False
+		max_track = {"D64": 40 if len(handler.payload) >= 196608 else 35, "G64": 42, "D71": 70, "D81": 80}.get(fmt, 255)
+		visited = set()
+		while track:
+			if (track, sector) in visited or track > max_track or sector >= ImageGeometryRegistry.get_sectors_in_track(fmt, track):
+				return True
+			visited.add((track, sector))
+			if fmt == "G64" and handler.get_cached_sector_bit_offset(track, sector) is None:
+				return True
+			if fmt != "G64" and (ImageGeometryRegistry.translate_ts_to_block_index(fmt, track, sector) + 1) * 256 > len(handler.payload):
+				return True
+			link = handler.read_virtual_sector(track, sector)
+			track, sector = int(link[0]), int(link[1])
+		return False
+
+	@staticmethod
+	def _replacement_fits(handler, name, data, as_geos):
+		"""True if data fits on the disk once the file with that name is gone. Checked before deleting the old one."""
+		blocks = lambda size: max(1, (size + 253) // 254)
+		needed = RELEngine.blocks_needed(handler, data) if isinstance(data, RELData) else blocks(len(data))
+		parsed = GEOSEngine.parse_cvt(data) if as_geos else None
+		if parsed:
+			_, _, is_vlir, payload = parsed
+			needed = 1 + (1 + sum(blocks(len(rec)) for _, rec in payload if rec is not None) if is_vlir else blocks(len(payload)))
+		old = 0
+		for item in handler.file_list:
+			if item.get("name", "").replace("_", " ").rstrip().upper() == name.replace("_", " ").rstrip().upper():
+				old = int(re.sub(r"\D", "", str(item.get("size_display", ""))) or 0)
+				break
+		bam = BAMManager(handler, bam_track=getattr(handler, "current_dir_track", getattr(handler, "default_dir_track", 18)))
+		return needed <= bam.count_free_blocks() + old
+
+	@staticmethod
+	def _read_source(panel, item, default_type, damaged):
+		"""Reads a file from a panel. Returns (data, type, ""), or (None, None, message) if it can't be copied.
+		Names of files that are broken on their disk are added to damaged."""
+		name = item.get("name", "UNTITLED")
+		if not (panel.get("is_in_container") and panel.get("vfs_handler")):
+			path = os.path.join(panel["current_path"], name)
+			if not os.path.isfile(path):
+				return None, None, ""
+			try:
+				with open(path, "rb") as f_in:
+					return f_in.read(), default_type, ""
+			except Exception as err:
+				return None, None, f"READ ERROR '{name}': {err}"
+
+		handler, vfs_meta = panel["vfs_handler"], item.get("vfs_meta") or {}
+		blocked, reason = FileCopyEngine.is_unsupported_file(item)
+		if blocked:
+			return None, None, f"SKIPPED '{name}': {reason}"
+		geos_label = FileCopyEngine.get_geos_label(handler, item)
+		try:
+			if geos_label and not vfs_meta.get("is_geos"):
+				raw_bytes = GEOSEngine.read_file(handler, vfs_meta["raw_slot"])
+			else:
+				raw_bytes = handler.extract_file_bytes(vfs_meta)
+				if not geos_label and FileCopyEngine.is_damaged_on_disk(handler, vfs_meta):
+					damaged.append(name)
+		except Exception as err:
+			return None, None, f"READ ERROR '{name}': {err}"
+		if RELEngine.is_rel(item):
+			return RELData.make(raw_bytes, RELEngine.record_length(item)), "REL", ""
+		if getattr(handler, "has_pc_names", False):
+			return raw_bytes, default_type, ""
+		# "<" marks locked files and "*" unclosed ones
+		return raw_bytes, geos_label or str(item.get("type_display", "PRG")).upper().lstrip("<*"), ""
+
+	@staticmethod
+	def _r00_bytes(item, records):
+		"""A REL file in the form it has outside of Commodore disks."""
+		vfs_meta = item.get("vfs_meta") or {}
+		slot = vfs_meta.get("raw_slot")
+		raw_name = bytes(slot[3:19]) if slot else bytes(vfs_meta.get("raw_name") or item.get("name", "").upper().encode("ascii", "replace"))
+		return RELEngine.build_r00(raw_name.split(b"\xa0")[0], records)
+
+	@staticmethod
+	def _copy_to_cpm(app_state, src_panel, dst_panel, items, prompt_overwrite_fn, progress_fn):
+		"""Copies files to a CP/M disk. Everything is read and checked first, so if it doesn't fit, the disk isn't changed."""
+		cfg = ConfigurationManager.load_application_settings()
+		respect_ext, default_type = cfg.get("respect_cbm_extensions", True), cfg.get("default_cbm_filetype", "PRG")
+		disk = dst_panel["vfs_handler"]
+		pc_names = not src_panel.get("is_in_container") or getattr(src_panel.get("vfs_handler"), "has_pc_names", False)
+		ready, taken, damaged, notes = [], set(), [], []
+
+		def show(step, name):
+			if progress_fn:
+				try:
+					progress_fn(step, len(items), name)
+				except Exception:
+					pass
+
+		for index, item in enumerate(items):
+			show(index + 1, item.get("name", ""))
+			data, ftype, problem = FileCopyEngine._read_source(src_panel, item, default_type, damaged)
+			if data is None:
+				notes.append(problem)
+				continue
+			if ftype == "REL":
+				data = FileCopyEngine._r00_bytes(item, data)
+			ending = {"REL": "R00", "GSEQ": "CVT", "VLIR": "CVT"}.get(ftype, "")
+			name = CPMFileSystem.make_name(item["name"], "" if pc_names else ending or ftype, respect_ext or bool(ending), bool(ending) and not pc_names)
+			name = disk.free_name(name, taken) if name in taken else name # Two long names can become the same
+			if (0, name) in disk.files:
+				choice = prompt_overwrite_fn(name) if prompt_overwrite_fn else "SKIP"
+				if choice == "CANCEL":
+					app_state["command_buffer"] = "Copy operation cancelled by user."
+					return False
+				if choice == "SKIP":
+					notes.append(f"Skipped existing file '{name}'.")
+					continue
+			taken.add(name)
+			ready.append((name, bytes(data)))
+
+		problem = disk.space_problem([(name, len(data)) for name, data in ready])
+		if problem:
+			app_state["command_buffer"] = f"ERROR: {problem} Nothing was copied."
+			return False
+		copied = 0
+		for index, (name, data) in enumerate(ready):
+			show(index + 1, name)
+			ok, message = disk.write_file(name, data)
+			notes.append(message)
+			if not ok:
+				break
+			copied += 1
+		for node in src_panel.get("file_list", []):
+			node.pop("selected", None)
+		FileCopyEngine._refresh_panel_view(dst_panel)
+		last = next((note for note in reversed(notes) if note), "Nothing to copy.")
+		message = last if len(items) == 1 else f"Copied {copied}/{len(items)} file(s). {last}"
+		if damaged and copied:
+			message = f"WARNING: {len(damaged)} damaged on the source disk and may be incomplete, such as '{damaged[0]}'. {message}"
+		app_state["command_buffer"] = message
+		return copied > 0
+
+	@staticmethod
+	def execute_copy(app_state, prompt_overwrite_fn=None, progress_fn=None):
+		"""Copies the highlighted/selected file(s) from the active panel to the opposite panel."""
 		src_side = app_state.get("active_side", "left")
 		dst_side = "right" if src_side == "left" else "left"
 		src_panel = app_state[src_side]
@@ -13416,7 +18725,6 @@ class FileCopyEngine:
 			app_state["command_buffer"] = "ALERT: No file selected to copy."
 			return False
 
-		# Support multi-selected items if marked, otherwise copy current highlighted item
 		selected_items = [f for f in files if f.get("selected") and f.get("name") != ".."]
 		if not selected_items:
 			cand = files[h_idx]
@@ -13433,6 +18741,7 @@ class FileCopyEngine:
 		dst_is_vfs = bool(dst_panel.get("is_in_container") and dst_panel.get("vfs_handler"))
 		src_handler = src_panel.get("vfs_handler")
 		dst_handler = dst_panel.get("vfs_handler")
+		src_pc_names = not src_is_vfs or getattr(src_handler, "has_pc_names", False)
 
 		if dst_is_vfs:
 			if getattr(dst_handler, "read_only", False) or dst_panel.get("read_only_container", False):
@@ -13443,7 +18752,20 @@ class FileCopyEngine:
 				app_state["command_buffer"] = f"ALERT: Write support for {fmt} is coming in Phase 2."
 				return False
 
+			if isinstance(dst_handler, CPMFileSystem):
+				return FileCopyEngine._copy_to_cpm(app_state, src_panel, dst_panel, selected_items, prompt_overwrite_fn, progress_fn)
+
+		# Check if any selected file is GEOS (GSEQ / VLIR) and target disk is not yet GEOS-formatted
+		geos_convert_choice = None
+		has_geos_item = src_is_vfs and any(FileCopyEngine.get_geos_label(src_handler, it) for it in selected_items)
+		if dst_is_vfs and has_geos_item and hasattr(dst_handler, "is_geos_formatted") and not dst_handler.is_geos_formatted():
+			geos_convert_choice = FileCopyEngine._prompt_geos_disk_convert(app_state)
+			if geos_convert_choice == "CANCEL":
+				app_state["command_buffer"] = "Copy operation cancelled by user."
+				return False
+
 		copied_count = 0
+		damaged = []
 		last_status = ""
 
 		total_items = len(selected_items)
@@ -13455,39 +18777,29 @@ class FileCopyEngine:
 				except Exception:
 					pass
 
-			# 1. Extract source bytes & file type
-			if src_is_vfs:
-				blocked, reason = FileCopyEngine.is_geos_or_unsupported_file(item)
-				if blocked:
-					last_status = f"SKIPPED '{item_name}': {reason}"
-					continue
-				try:
-					raw_bytes = src_handler.extract_file_bytes(item.get("vfs_meta", {}))
-				except Exception as err:
-					last_status = f"READ ERROR '{item_name}': {err}"
-					continue
-				src_ftype = str(item.get("type_display", "PRG")).upper()
-			else:
-				src_full_path = os.path.join(src_panel["current_path"], item_name)
-				if not os.path.isfile(src_full_path):
-					continue
-				try:
-					with open(src_full_path, "rb") as f_in:
-						raw_bytes = f_in.read()
-				except Exception as err:
-					last_status = f"READ ERROR '{item_name}': {err}"
-					continue
-				src_ftype = default_type
+			vfs_meta = item.get("vfs_meta") or {}
+			src_full_path = os.path.join(src_panel.get("current_path", ""), item_name)
+			raw_bytes, src_ftype, problem = FileCopyEngine._read_source(src_panel, item, default_type, damaged)
+			if raw_bytes is None:
+				last_status = problem or last_status
+				continue
 
-			# 2. Write to Destination (VFS or Host OS)
 			if dst_is_vfs:
-				if src_is_vfs:
+				r00 = RELEngine.parse_r00(item_name, raw_bytes) if src_pc_names else None
+				if r00 is not None:
+					raw_bytes, src_ftype = r00, "REL"
+					stored_name = PETSCIIDecoder.decode_name(r00.raw_name).strip() or os.path.splitext(item_name)[0]
+					cbm_name, cbm_type = FileCopyEngine.sanitize_for_cbm_vfs(stored_name, False, "PRG")
+				elif not src_pc_names:
 					cbm_name, cbm_type = FileCopyEngine.sanitize_for_cbm_vfs(item_name, False, src_ftype)
 					cbm_type = src_ftype if src_ftype in ("PRG", "SEQ", "USR") else "PRG"
 				else:
 					cbm_name, cbm_type = FileCopyEngine.sanitize_for_cbm_vfs(item_name, respect_ext, default_type)
 
 				dup_check = dst_handler.check_target_for_duplicate_filename(cbm_name, force_replace=False)
+				if dup_check.get("is_directory"):
+					last_status = f"SKIPPED '{cbm_name}': a directory with that name already exists."
+					continue
 				if dup_check.get("exists"):
 					choice = prompt_overwrite_fn(cbm_name) if prompt_overwrite_fn else "SKIP"
 					if choice == "CANCEL":
@@ -13497,17 +18809,38 @@ class FileCopyEngine:
 						last_status = f"Skipped existing file '{cbm_name}'."
 						continue
 					elif choice == "REPLACE":
+						problem = RELEngine.size_problem(dst_handler, raw_bytes) if isinstance(raw_bytes, RELData) else ""
+						if problem:
+							last_status = f"ERROR: {problem} The old file was kept."
+							break
+						if not FileCopyEngine._replacement_fits(dst_handler, cbm_name, raw_bytes, src_ftype in ("GSEQ", "VLIR")):
+							last_status = f"ERROR: Not enough room to replace '{cbm_name}'. The old file was kept."
+							break
 						dst_handler.check_target_for_duplicate_filename(cbm_name, force_replace=True)
 
-				ok, msg = dst_handler.write_file(cbm_name, raw_bytes, cbm_type)
+				if src_ftype in ("GSEQ", "VLIR") and hasattr(dst_handler, "write_geos_file"):
+					do_conv = (geos_convert_choice == "CONVERT")
+					ok, msg = dst_handler.write_geos_file(cbm_name, raw_bytes, convert_disk=do_conv)
+				elif isinstance(raw_bytes, RELData):
+					ok, msg = RELEngine.write_file(dst_handler, cbm_name, raw_bytes)
+				else:
+					ok, msg = dst_handler.write_file(cbm_name, raw_bytes, cbm_type)
 				last_status = msg
 				if ok:
 					copied_count += 1
 				else:
 					break
 			else:
-				host_out_name = FileCopyEngine.sanitize_for_host_os(item_name, src_ftype, respect_ext)
+				if src_is_vfs:
+					host_out_name = FileCopyEngine.sanitize_for_host_os(item_name, src_ftype, respect_ext and not src_pc_names)
+					if isinstance(raw_bytes, RELData):
+						raw_bytes = FileCopyEngine._r00_bytes(item, raw_bytes)
+				else:
+					host_out_name = item_name
 				dst_full_path = os.path.join(dst_panel["current_path"], host_out_name)
+				if not src_is_vfs and os.path.exists(dst_full_path) and os.path.samefile(src_full_path, dst_full_path):
+					last_status = f"SKIPPED '{item_name}': both panels show the same folder."
+					continue
 				if os.path.exists(dst_full_path):
 					choice = prompt_overwrite_fn(host_out_name) if prompt_overwrite_fn else "SKIP"
 					if choice == "CANCEL":
@@ -13516,7 +18849,6 @@ class FileCopyEngine:
 					elif choice == "SKIP":
 						last_status = f"Skipped existing file '{host_out_name}'."
 						continue
-
 				try:
 					with open(dst_full_path, "wb") as f_out:
 						f_out.write(raw_bytes)
@@ -13530,7 +18862,11 @@ class FileCopyEngine:
 			f_clr.pop("selected", None)
 		FileCopyEngine._refresh_panel_view(dst_panel)
 		app_state["command_buffer"] = last_status if len(selected_items) == 1 else f"Copied {copied_count}/{len(selected_items)} file(s). {last_status}"
+		if damaged and copied_count:
+			names = f"'{damaged[0]}' is" if len(damaged) == 1 else f"'{damaged[0]}' and {len(damaged) - 1} more are"
+			app_state["command_buffer"] = f"WARNING: {names} damaged on the source disk and may be incomplete. {app_state['command_buffer']}"
 		return copied_count > 0
+
 
 # ----------------------------------------------------------------------------
 # MODULE: src/07_app_runtime/02_file_delete_engine.py
@@ -13547,14 +18883,9 @@ class FileDeleteEngine:
 		meta = item.get("vfs_meta") or {}
 
 		if fmt == "D81" and meta.get("is_1581_partition"):
-			saved_t = getattr(handler, "current_dir_track", 40)
-			try:
-				handler.current_dir_track = int(meta.get("track", saved_t))
-				entries = [e for e in handler.list_directory() if e.get("name") != ".."]
-				return len(entries) > 0
-			finally:
-				handler.current_dir_track = saved_t
-				handler.list_directory()
+			# Partitions that do not start on sector 0 have no directory and just reserve raw data
+			sectors = set(handler.get_partition_sectors(meta["raw_slot"]))
+			return int(meta["sector"]) != 0 or any(True for _ in handler.iter_directory_slots(meta["track"], sectors))
 
 		if fmt == "DNP" or hasattr(handler, "dnp_h"):
 			inner = getattr(handler, "dnp_h", handler)
@@ -13567,33 +18898,28 @@ class FileDeleteEngine:
 
 	@staticmethod
 	def _purge_vfs_directory_contents(handler, item):
-		"""Recursively scratches nested files/subdirs inside a 1581 CBM partition or DNP folder."""
-		fmt = getattr(handler, "format_type", "")
+		"""Recursively scratches nested files/subdirs inside a DNP folder.
+		1581 partitions need no purge: deleting one frees its whole sector range at once.
+		"""
 		meta = item.get("vfs_meta") or {}
-
-		if fmt == "D81" and meta.get("is_1581_partition"):
-			saved_t = getattr(handler, "current_dir_track", 40)
-			try:
-				handler.current_dir_track = int(meta.get("track", saved_t))
-				children = [e for e in list(handler.list_directory()) if e.get("name") != ".."]
-				for child in children:
-					if child.get("is_directory"):
-						FileDeleteEngine._purge_vfs_directory_contents(handler, child)
-					handler.delete_virtual_file_by_meta(child.get("vfs_meta"))
-			finally:
-				handler.current_dir_track = saved_t
-				handler.list_directory()
+		if getattr(handler, "format_type", "") != "DNP" and not hasattr(handler, "dnp_h"):
 			return
-
-		if fmt == "DNP" or hasattr(handler, "dnp_h"):
-			inner = getattr(handler, "dnp_h", handler)
-			t, s = int(meta.get("track", 0)), int(meta.get("sector", 0))
-			if t:
-				children = [e for e in TUIController.mine_dnp_entries(inner, t, s) if e.get("name") != ".."]
-				for child in children:
-					if child.get("is_directory"):
-						FileDeleteEngine._purge_vfs_directory_contents(handler, child)
-					handler.delete_virtual_file_by_meta(child.get("vfs_meta"))
+		inner = getattr(handler, "dnp_h", handler)
+		t, s = int(meta.get("track", 0)), int(meta.get("sector", 0))
+		if not t:
+			return
+		# Deleting the directory entry afterwards saves the image once for the whole tree
+		previous_defer = getattr(handler, "_defer_disk_flush", False)
+		handler._defer_disk_flush = True
+		try:
+			for child in TUIController.mine_dnp_entries(inner, t, s):
+				if child.get("name") == "..":
+					continue
+				if child.get("is_directory"):
+					FileDeleteEngine._purge_vfs_directory_contents(handler, child)
+				handler.delete_virtual_file_by_meta(child.get("vfs_meta"))
+		finally:
+			handler._defer_disk_flush = previous_defer
 
 	@staticmethod
 	def execute_delete(app_state, confirm_fn=None):
@@ -13636,7 +18962,7 @@ class FileDeleteEngine:
 
 			if is_batch:
 				has_non_empty = any(
-					it.get("is_directory") and FileDeleteEngine.inspect_vfs_dir_non_empty(handler, it)
+					it.get("is_directory") and FileDeleteEngine._inspect_vfs_dir_non_empty(handler, it)
 					for it in selected_items
 				)
 				prompt_m = (
@@ -13652,7 +18978,7 @@ class FileDeleteEngine:
 				name = item.get("name", "")
 				is_dir = bool(item.get("is_directory"))
 				if is_dir:
-					non_empty = FileDeleteEngine.inspect_vfs_dir_non_empty(handler, item)
+					non_empty = FileDeleteEngine._inspect_vfs_dir_non_empty(handler, item)
 					if not is_batch:
 						msg = (
 							f"Warning, directory '{name}' is not empty. Deleting will lose all files inside. Are you sure?"
@@ -13662,7 +18988,7 @@ class FileDeleteEngine:
 							app_state["command_buffer"] = "Delete cancelled."
 							return False
 					if non_empty:
-						FileDeleteEngine.purge_vfs_directory_contents(handler, item)
+						FileDeleteEngine._purge_vfs_directory_contents(handler, item)
 				elif not is_batch:
 					if not skip_file_prompt and confirm_fn:
 						if not confirm_fn(f"Scratch '{name}' from disk image?"):
@@ -13771,7 +19097,12 @@ class ImageCreatorEngine:
 		{"ext": "D2M", "label": "CMD FD-2000 Image (.d2m)",	   "fixed_bytes": 1658880, "dos_ver": "1H"},
 		{"ext": "D4M", "label": "CMD FD-4000 Image (.d4m)",	   "fixed_bytes": 3317760, "dos_ver": "1H"},
 		{"ext": "DHD", "label": "CMD Hard Drive Image (.dhd)", "fixed_bytes": None,	   "dos_ver": "1H"},
+		{"ext": "D64", "label": "C64 CP/M Disk (.d64)",		   "fixed_bytes": 174848,  "dos_ver": "2A", "cpm": "C64"},
+		{"ext": "D64", "label": "C128 CP/M 1541 Disk (.d64)",  "fixed_bytes": 174848,  "dos_ver": "2A", "cpm": "C128-41"},
+		{"ext": "D71", "label": "C128 CP/M 1571 Disk (.d71)",  "fixed_bytes": 349696,  "dos_ver": "2A", "cpm": "C128-71"},
+		{"ext": "D81", "label": "C128 CP/M 1581 Disk (.d81)",  "fixed_bytes": 819200,  "dos_ver": "3D", "cpm": "C128-81"},
 	]
+	CPM_HINT = "Empty CP/M disk. Use Switch to CP/M Mode to put files on it."
 
 	@staticmethod
 	def is_panel_writable(panel):
@@ -13781,7 +19112,7 @@ class ImageCreatorEngine:
 			h = panel.get("vfs_handler")
 			if not h or getattr(h, "read_only", False) or panel.get("read_only_container", False):
 				return False
-			return hasattr(h, "write_file")
+			return hasattr(h, "write_file") and getattr(h, "format_type", "") != "CPM" # Only files that are copied go there
 		c_path = panel.get("current_path", "")
 		return bool(c_path and os.path.isdir(c_path) and os.access(c_path, os.W_OK))
 
@@ -13846,6 +19177,38 @@ class ImageCreatorEngine:
 			code = ord(ch)
 			out[i] = code if 32 <= code <= 126 else 0x3F
 		return out
+
+	@classmethod
+	def can_format_disk(cls, panel):
+		"""Only a writable disk image seen from its top level: inside a folder or 1581 partition the whole disk isn't in view."""
+		if not RenameEngine.can_rename_disk_header(panel):
+			return False
+		h = panel["vfs_handler"]
+		fmt = getattr(h, "format_type", "")
+		if fmt == "D81":
+			return int(getattr(h, "current_dir_track", 40)) == 40
+		if fmt == "DNP":
+			inner = getattr(h, "dnp_h", h)
+			return (int(getattr(inner, "current_track", 1)), int(getattr(inner, "current_sector", 1))) == (1, 1)
+		return True
+
+	@classmethod
+	def format_disk(cls, panel, disk_label, disk_id):
+		"""Formats the open disk image like a new one. On a .g64 the ID also goes into every sector header,
+		which some programs check: Zip-Code II only starts from a disk whose ID is !!."""
+		if not cls.can_format_disk(panel):
+			return False, "ERROR: This disk cannot be formatted from here."
+		h = panel["vfs_handler"]
+		fmt = getattr(h, "format_type", "")
+		lbl = str(disk_label or "").strip().upper()[:16] or "NEW DISK"
+		did = str(disk_id or "").strip().upper()[:2] or next(s["dos_ver"] for s in cls.FORMAT_SPECS if s["ext"] == fmt)
+		if fmt == "DNP":
+			new_bytes = cls.build_dnp_bytes(lbl, did, len(h.payload) // 65536)
+		else:
+			new_bytes = {"D64": cls.build_d64_bytes, "G64": cls.build_g64_bytes, "D71": cls.build_d71_bytes, "D81": cls.build_d81_bytes}[fmt](lbl, did)
+		if DiskCopyEngine._commit_and_reload_target(h, panel, new_bytes) is False:
+			return False, "ERROR: The formatted disk could not be saved."
+		return True, f"SUCCESS: Formatted {fmt} disk '{lbl}' (ID: {did})."
 
 	@staticmethod
 	def _d64_sector_offset(track, sector):
@@ -14013,23 +19376,13 @@ class ImageCreatorEngine:
 		buf[s1 + 24 : s1 + 29] = b"\xA01H\xA0\xA0"
 		buf[s1 + 32 : s1 + 34] = bytes([1, 1])
 
-		for b_sec in range(2, 34):
-			b_off = b_sec * 256
-			buf[b_off] = 1 if b_sec < 33 else 0
-			buf[b_off + 1] = (b_sec + 1) if b_sec < 33 else 0xFF
+		# BAM: T1 S2-S33, one bit per sector, 32 bytes per track from S2 +$20. HD-DOS refuses the partition
+		# (74, DRIVE NOT READY) unless S2 carries 'H' and its complement. There are no T/S links, and tracks
+		# beyond the partition are marked free, exactly as its own NEW command leaves them.
 		s2 = 2 * 256
-		buf[s2 + 2 : s2 + 9] = bytes([0x48, 0x00]) + id_b + bytes([0xC0, 0x00, tracks])
-
-		for t in range(1, tracks + 1):
-			bam_sec = 2 + ((t - 1) // 8)
-			trk_off = (bam_sec * 256) + 0x20 + (((t - 1) % 8) * 32)
-			if trk_off + 32 > len(buf):
-				break
-			if t == 1:
-				buf[trk_off : trk_off + 8] = b"\x00" * 8
-				buf[trk_off + 8 : trk_off + 32] = b"\xFF" * 24
-			else:
-				buf[trk_off : trk_off + 32] = b"\xFF" * 32
+		buf[s2 : 34 * 256] = b"\xFF" * (32 * 256)
+		buf[s2 : s2 + 32] = (b"\x00\x00\x48\xB7" + id_b + bytes([0xC0, 0x00, tracks])).ljust(32, b"\x00")
+		buf[s2 + 32 : s2 + 37] = b"\x00\x00\x00\x00\x1F" # T1 S0-S34: boot, header, BAM, first directory sector
 
 		buf[34 * 256 : 34 * 256 + 2] = bytes([0x00, 0xFF])
 		return bytes(buf)
@@ -14056,7 +19409,7 @@ class ImageCreatorEngine:
 			buf[cfg + 0xA9] = blocks & 0xFF
 
 			buf[cfg + 0xE0 : cfg + 0xF0] = bytes([0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
-			buf[cfg + 0xF0 : cfg + 0x100] = b"CMD FD SERIES	  "
+			buf[cfg + 0xF0 : cfg + 0x100] = b"CMD FD SERIES   "
 
 			pt_base = t81 + 0x0800
 			for sec_i in range(4):
@@ -14272,6 +19625,9 @@ class CMDPartitionManager:
 		{"code": 0x07, "short": "FOR", "label": "Foreign Partition", "fixed_cbm": None},
 	]
 
+	# Partition types the drive can start in (not SYSTEM, printer buffer or foreign)
+	DEFAULT_CAPABLE_TYPES = (0x01, 0x02, 0x03, 0x04, 0x05)
+
 	@staticmethod
 	def is_cmd_pt_view(panel):
 		if not panel or not panel.get("is_in_container"):
@@ -14311,6 +19667,71 @@ class CMDPartitionManager:
 				max_lba += int(p.get("blocks_count", 0))
 		max_lba = max(max_lba, len(raw) // 512)
 		return pt_base, 32, sys_end, max_lba
+
+	@staticmethod
+	def mark_default_partition(handler, device_block):
+		"""Called on mount: finds the partition the drive starts in and flags its row in the listing.
+		The device block stores that partition's number twice, at $E2 and $E3."""
+		handler.device_block_offset = device_block
+		stored = handler.payload[device_block + 0xE2]
+		handler.default_partition_id = None
+		for part_id, part in handler.partitions_registry.items():
+			if part["number"] == stored and part["type_flag"] in CMDPartitionManager.DEFAULT_CAPABLE_TYPES:
+				handler.default_partition_id = part_id
+		for item in handler.file_list:
+			item["is_default_partition"] = (
+				handler.default_partition_id is not None and bool(item.get("is_virtual_container"))
+				and item.get("sector") == handler.default_partition_id
+			)
+
+	@staticmethod
+	def _store_default_number(handler, number):
+		if isinstance(handler.payload, bytes):
+			handler.payload = bytearray(handler.payload)
+		dev = handler.device_block_offset
+		handler.payload[dev + 0xE2] = number
+		handler.payload[dev + 0xE3] = number
+
+	@staticmethod
+	def get_default_label(handler):
+		"""Short text for the bottom of a partition table panel; empty for any other view."""
+		if getattr(handler, "format_type", "") not in ("D2M", "D4M", "DHD") or not hasattr(handler, "default_partition_id"):
+			return ""
+		part = handler.partitions_registry.get(handler.default_partition_id)
+		return f">DEFAULT: {part['number']}" if part else ">DEFAULT: NONE"
+
+	@staticmethod
+	def get_default_choices(handler, exclude_id=None):
+		"""Lists (part_id, text) for every partition the drive can start in, in table order."""
+		choices = []
+		for part_id, part in getattr(handler, "partitions_registry", {}).items():
+			if part["type_flag"] not in CMDPartitionManager.DEFAULT_CAPABLE_TYPES or part_id == exclude_id:
+				continue
+			mark = ">" if part_id == getattr(handler, "default_partition_id", None) else " "
+			choices.append((part_id, f"{mark}{part['number']:>3}  {part['name']:<16}  {part['type_string']:<4} {part['blocks_count'] * 2:>8} blocks"))
+		return choices
+
+	@staticmethod
+	def set_default_partition(handler, part_id):
+		"""Makes an existing partition the one the drive starts in, and flushes to disk."""
+		part = getattr(handler, "partitions_registry", {}).get(part_id)
+		if not part or part["type_flag"] not in CMDPartitionManager.DEFAULT_CAPABLE_TYPES:
+			return False, "ERROR: That partition cannot be the default."
+		CMDPartitionManager._store_default_number(handler, part["number"])
+		handler.is_dirty = True
+		saved = handler.flush_dhd_to_disk()
+		handler.mount()
+		if not saved:
+			return False, "ERROR: Could not save the new default partition."
+		return True, f"SUCCESS: Default partition is now {part['number']} '{part['name']}'."
+
+	@staticmethod
+	def needs_new_default(handler, part_id):
+		"""True if deleting this partition removes the default while others could take its place."""
+		return (
+			part_id == getattr(handler, "default_partition_id", None)
+			and bool(CMDPartitionManager.get_default_choices(handler, exclude_id=part_id))
+		)
 
 	@staticmethod
 	def get_free_space_summary(handler):
@@ -14433,6 +19854,10 @@ class CMDPartitionManager:
 		type_map = {t["short"]: t["code"] for t in CMDPartitionManager.HD_TYPES}
 		p_code = type_map.get(type_short, 0x01)
 
+		# The first usable partition in the table becomes the default
+		if p_code in CMDPartitionManager.DEFAULT_CAPABLE_TYPES and not CMDPartitionManager.get_default_choices(handler):
+			CMDPartitionManager._store_default_number(handler, (target_off - pt_base) // 32)
+
 		# Extend dynamic DHD payload if new partition extends past current physical EOF
 		end_byte = (start_lba + blocks) * 512
 		if end_byte > len(handler.payload):
@@ -14458,13 +19883,22 @@ class CMDPartitionManager:
 		return True, f"SUCCESS: Created {type_short} partition '{clean_name}' ({blocks * 2} CBM blocks)."
 
 	@staticmethod
-	def delete_partition(handler, part_id):
-		"""Marks partition slot p_type = 0x00 (CMD scratch) and flushes to disk."""
+	def delete_partition(handler, part_id, new_default_id=None):
+		"""Marks partition slot p_type = 0x00 (CMD scratch) and flushes to disk.
+		Deleting the default partition needs new_default_id, unless no other partition can be the default."""
 		part_info = getattr(handler, "partitions_registry", {}).get(int(part_id))
 		if not part_info:
 			return False, "ERROR: Invalid partition selection."
 		if part_info.get("type_flag") == 0xFF or part_info.get("name") == "SYSTEM":
 			return False, "LOCKOUT: Cannot delete the SYSTEM partition."
+
+		was_default = int(part_id) == getattr(handler, "default_partition_id", None)
+		new_default = None
+		if CMDPartitionManager.needs_new_default(handler, int(part_id)):
+			valid_ids = [c[0] for c in CMDPartitionManager.get_default_choices(handler, exclude_id=int(part_id))]
+			if new_default_id not in valid_ids:
+				return False, "ALERT: Choose a new default partition before deleting this one."
+			new_default = handler.partitions_registry[new_default_id]
 
 		pt_base, max_secs, _, _ = CMDPartitionManager._get_table_geometry(handler)
 		if isinstance(handler.payload, bytes):
@@ -14492,14 +19926,43 @@ class CMDPartitionManager:
 			return False, f"ERROR: Could not locate '{target_name}' in partition table."
 
 		handler.payload[found_off + 2] = 0x00
+		if was_default:
+			# With nothing left to start in, go back to 1, as on a newly made image
+			CMDPartitionManager._store_default_number(handler, new_default["number"] if new_default else 1)
 		handler.is_dirty = True
 		handler.flush_dhd_to_disk()
 		handler.mount()
+		if new_default:
+			return True, f"Deleted partition '{target_name}'. Default is now {new_default['number']} '{new_default['name']}'."
 		return True, f"Deleted partition '{target_name}'."
 
 	@staticmethod
+	def _remap_default_partition(handler, new_numbers):
+		"""Keeps the drive starting in the same partition after a renumber. The device block stores that
+		number twice, at $E2 and $E3. If the partition no longer exists, the drive starts in partition 1."""
+		if not new_numbers:
+			return
+		dev_block = handler.device_block_offset
+		for off in (dev_block + 0xE2, dev_block + 0xE3):
+			if handler.payload[off] != 0:
+				handler.payload[off] = new_numbers.get(handler.payload[off], 1)
+
+	@staticmethod
+	def _repair_fd_signature(handler, pt_base):
+		"""Older versions of this program wrote a TAB in the "CMD FD SERIES" signature of new D2M/D4M images,
+		which makes a real FD drive answer 74 DRIVE NOT READY. Only that exact mistake is corrected."""
+		if getattr(handler, "format_type", "") not in ("D2M", "D4M"):
+			return False
+		sig = pt_base - 0x300 + 0xF0
+		if bytes(handler.payload[sig : sig + 16]) != b"CMD FD SERIES\x09  ":
+			return False
+		handler.payload[sig : sig + 16] = b"CMD FD SERIES   "
+		return True
+
+	@staticmethod
 	def cleanup_partitions(handler):
-		"""Compacts active user partitions into contiguous LBA space and rewrites the partition table."""
+		"""Compacts active user partitions into contiguous LBA space and rewrites the partition table.
+		They are renumbered in disk order, as if they had just been created one after the other."""
 		pt_base, max_secs, lba_min, _ = CMDPartitionManager._get_table_geometry(handler)
 		if isinstance(handler.payload, bytes):
 			handler.payload = bytearray(handler.payload)
@@ -14519,7 +19982,7 @@ class CMDPartitionManager:
 				s_lba = (raw_entry[21] << 16) | (raw_entry[22] << 8) | raw_entry[23]
 				blks = (raw_entry[29] << 16) | (raw_entry[30] << 8) | raw_entry[31]
 				if blks > 0:
-					active_parts.append((s_lba, blks, raw_entry))
+					active_parts.append((s_lba, blks, raw_entry, sec_i * 8 + slot_i))
 
 		active_parts.sort(key=lambda x: x[0])
 
@@ -14527,7 +19990,8 @@ class CMDPartitionManager:
 		cursor_lba = lba_min
 		moved_count = 0
 		compacted_entries = []
-		for old_lba, blks, raw_entry in active_parts:
+		new_numbers = {} # Old partition number -> new one
+		for old_lba, blks, raw_entry, old_number in active_parts:
 			byte_len = blks * 512
 			if old_lba != cursor_lba:
 				src_b = old_lba * 512
@@ -14539,6 +20003,7 @@ class CMDPartitionManager:
 			raw_entry[22] = (cursor_lba >> 8) & 0xFF
 			raw_entry[23] = cursor_lba & 0xFF
 			compacted_entries.append(raw_entry)
+			new_numbers[old_number] = len(compacted_entries)
 			cursor_lba += blks
 
 		# Rewrite partition table slots cleanly while preserving sector T/S links (bytes +0..+1)
@@ -14555,11 +20020,13 @@ class CMDPartitionManager:
 					entry_idx += 1
 				else:
 					handler.payload[off + 2 : off + 32] = b"\x00" * 30
+		CMDPartitionManager._remap_default_partition(handler, new_numbers)
+		sig_note = " FD drive signature repaired." if CMDPartitionManager._repair_fd_signature(handler, pt_base) else ""
 
 		handler.is_dirty = True
 		handler.flush_dhd_to_disk()
 		handler.mount()
-		return True, f"Partition Cleanup complete ({moved_count} partition(s) compacted)."
+		return True, f"Partition Cleanup complete ({moved_count} partition(s) compacted).{sig_note}"
 
 # ----------------------------------------------------------------------------
 # MODULE: src/07_app_runtime/05_subdir_creator.py
@@ -14978,7 +20445,11 @@ class FileInfoEngine:
 					byte_size = cbm_blocks * 254
 
 		# Assumed 16-bit little-endian load address & Start..End memory range
-		if not is_dir and len(raw_bytes) >= 2:
+		if fmt.startswith(("CPM", "CP/M")):
+			is_program = name.upper().endswith(".COM")
+			load_str = "$0100 (256)" if is_program else "N/A (CP/M file)"
+			range_str = f"$0100 - ${byte_size + 255:04X} ({byte_size} B)" if is_program and 0 < byte_size < 65280 else "N/A"
+		elif not is_dir and len(raw_bytes) >= 2:
 			load_addr = raw_bytes[0] | (raw_bytes[1] << 8)
 			payload_len = max(0, len(raw_bytes) - 2)
 			end_addr = load_addr + max(0, payload_len - 1)
@@ -15109,13 +20580,6 @@ class ZipCodeEngine:
 		6: (33, 40),
 	}
 
-	SIXPACK_INTERLEAVES = {
-		0: (0, 8, 16, 3, 11, 19, 6, 14, 1, 9, 17, 4, 12, 20, 7, 15, 2, 10, 18, 5, 13),	# Tracks 1-17
-		1: (0, 8, 16, 5, 13, 2, 10, 18, 7, 15, 4, 12, 1, 9, 17, 6, 14, 3, 11),			# Tracks 18-24
-		2: (0, 8, 16, 6, 14, 4, 12, 2, 10, 1, 9, 17, 7, 15, 5, 13, 3, 11),				# Tracks 25-30
-		3: (0, 8, 16, 7, 15, 6, 14, 5, 13, 4, 12, 3, 11, 2, 10, 1, 9),					# Tracks 31-40
-	}
-
 	@staticmethod
 	def parse_sixpack_zipcode_name(filename):
 		"""Returns (part_num:int, base_name:str) if filename is SixPack 1!!xxxx..6!!xxxx."""
@@ -15128,14 +20592,20 @@ class ZipCodeEngine:
 		return None
 
 	@classmethod
-	def _sixpack_interleave_for_track(cls, trk):
-		if trk <= 17:
-			return cls.SIXPACK_INTERLEAVES[0]
-		if trk <= 24:
-			return cls.SIXPACK_INTERLEAVES[1]
-		if trk <= 30:
-			return cls.SIXPACK_INTERLEAVES[2]
-		return cls.SIXPACK_INTERLEAVES[3]
+	def _sixpack_slot_order(cls, sec_count):
+		"""Order in which the real six-packer reads the sectors it found on a track: every 8th, then the next unread one.
+		It depends on how many sectors were found, so a track with a missing sector has a different order."""
+		order = []
+		slot = 0
+		while slot < sec_count:
+			order.append(slot)
+			if sec_count < 8:
+				slot += 1
+				continue
+			slot = (slot + 8) % sec_count
+			while slot in order and slot < sec_count:
+				slot += 1
+		return order
 
 	@classmethod
 	def decode_sixpack_parts(cls, parts_bytes_dict):
@@ -15191,10 +20661,8 @@ class ZipCodeEngine:
 				gcr_headers = [bytes(desc_blk[i * 10 : (i + 1) * 10]) for i in range(sec_count)]
 
 				# Read 326-byte GCR data blocks in track interleave order and map back to header group index
-				interleave = cls._sixpack_interleave_for_track(trk)
-				valid_slots = [idx for idx in interleave if idx < sec_count]
 				gcr_data_by_slot = {}
-				for slot_idx in valid_slots:
+				for slot_idx in cls._sixpack_slot_order(sec_count):
 					blk326 = buf[pos : pos + 326]
 					pos += 326
 					# Reorder split 1541 overflow buffer: last 70 bytes [0:70] go AFTER first 256 bytes [70:326]
@@ -15295,14 +20763,16 @@ class ZipCodeEngine:
 		return bytes(out)
 
 	@classmethod
-	def build_g64_from_sector_map(cls, sector_map, max_tracks=35, disk_id=b"2A"):
-		"""Builds a complete valid .g64 binary image from decoded {(track, sector): 256-byte sector} data."""
+	def build_g64_from_sector_map(cls, sector_map, max_tracks=35, disk_id=None):
+		"""Builds a complete valid .g64 binary image from decoded {(track, sector): 256-byte sector} data.
+		disk_id is the real ID from the sector headers; without it, the ID text in the BAM is used."""
 		t18_s0 = sector_map.get((18, 0))
-		if t18_s0 and len(t18_s0) >= 0xA4 and (t18_s0[0xA2] != 0 or t18_s0[0xA3] != 0):
+		if disk_id and len(disk_id) >= 2:
+			id1, id2 = disk_id[0], disk_id[1]
+		elif t18_s0 and len(t18_s0) >= 0xA4 and (t18_s0[0xA2] != 0 or t18_s0[0xA3] != 0):
 			id1, id2 = int(t18_s0[0xA2]), int(t18_s0[0xA3])
 		else:
-			id1 = disk_id[0] if len(disk_id) >= 1 else 0x32
-			id2 = disk_id[1] if len(disk_id) >= 2 else 0x41
+			id1, id2 = 0x32, 0x41
 
 		num_half_tracks = 84
 		header = bytearray(0x0C + (num_half_tracks * 4) + (num_half_tracks * 4))
@@ -15363,7 +20833,7 @@ class ZipCodeEngine:
 
 		max_tracks = 40 if (5 in parts_bytes_dict and parts_bytes_dict[5]) else 35
 		sector_map = {}
-		disk_id = b"2A"
+		disk_id = None
 
 		for part_num in sorted(parts_bytes_dict.keys()):
 			buf = parts_bytes_dict[part_num]
@@ -15448,7 +20918,13 @@ class ZipCodeEngine:
 					return None, f"ERROR: Unsupported ZipCode compression flag 11 at T{trk_num}:S{sec_num}."
 
 		g64_bytes = cls.build_g64_from_sector_map(sector_map, max_tracks=max_tracks, disk_id=disk_id)
-		return g64_bytes, f"Mounted ZipCode ({len(parts_bytes_dict)}-part, {max_tracks}-trk) as Read-Only G64."
+		missing = sum(
+			(trk, sec) not in sector_map
+			for trk in range(1, max_tracks + 1)
+			for sec in range(ImageGeometryRegistry.get_sectors_in_track("D64", trk))
+		)
+		note = f" WARNING: {missing} sector(s) are missing from the archive and were left empty." if missing else ""
+		return g64_bytes, f"Mounted ZipCode ({len(parts_bytes_dict)}-part, {max_tracks}-trk) as Read-Only G64.{note}"
 
 	@classmethod
 	def try_mount_zipcode_from_panel(cls, app_state, side_key, progress_cb=None):
@@ -15526,6 +21002,8 @@ class ZipCodeEngine:
 		g64_handler.parent_vfs_handler = parent_handler
 		g64_handler.parent_vfs_meta = None
 		g64_handler.read_only = True
+		if not is_sixpack:
+			g64_handler.is_zipcode_4pack = True
 		g64_handler.list_directory()
 
 		panel["vfs_handler"] = g64_handler
@@ -15582,8 +21060,36 @@ class DiskCopyEngine:
 		if dst_ro:
 			return True, False, f" Disk copy to {dst_short} unavail - Read only ", False
 
-		warn = (src_fmt == "G64" and dst_fmt == "D64")
+		# A 4-pack holds plain sectors only, so no format data can get lost. Its disk ID is checked separately.
+		warn = (src_fmt == "G64" and dst_fmt == "D64" and not getattr(src_h, "is_zipcode_4pack", False))
 		return True, True, f" Disk image copy from {src_label} to {dst_label} ", warn
+
+	@classmethod
+	def get_zipcode_id_choices(cls, app_state, src_side):
+		"""For a mounted 4-pack ZipCode copied to a D64, returns [(id_bytes, text), ...] if its two disk IDs differ:
+		the sector header ID (stored at the start of part 1!) and the one in track 18 sector 0.
+		Returns an empty list when there is nothing to choose."""
+		src_h = app_state[src_side].get("vfs_handler")
+		dst_h = app_state["right" if src_side == "left" else "left"].get("vfs_handler")
+		if not getattr(src_h, "is_zipcode_4pack", False) or getattr(dst_h, "format_type", "") != "D64":
+			return []
+		raw = bytes(src_h.payload)
+		off_pos = 0x0C + (18 - 1) * 2 * 4
+		trk_off = int.from_bytes(raw[off_pos : off_pos + 4], "little")
+		hdr8, _ = cls._decode_gcr_slice(raw[trk_off + 7 : trk_off + 17])
+		header_id = bytes([hdr8[5], hdr8[4]])
+		bam_id = bytes(src_h.read_virtual_sector(18, 0)[0xA2:0xA4])
+		if header_id == bam_id:
+			return []
+
+		def show(id_b):
+			txt = "".join(chr(b) if 0x20 <= b <= 0x5F else "?" for b in id_b)
+			return f"'{txt}' (${id_b[0]:02X} ${id_b[1]:02X})"
+
+		return [
+			(header_id, f"{show(header_id)}  Sector header ID, from 1!"),
+			(bam_id, f"{show(bam_id)}  Directory ID, from track 18 sector 0"),
+		]
 
 	@staticmethod
 	def _gcr_decode_5_to_4(b0, b1, b2, b3, b4):
@@ -15745,10 +21251,11 @@ class DiskCopyEngine:
 
 	@classmethod
 	def _commit_and_reload_target(cls, dst_h, dst_panel, new_bytes):
-		"""Flushes new_bytes to disk/parent and re-instantiates a fresh VFS handler so all caches reset."""
+		"""Flushes new_bytes to disk/parent and re-instantiates a fresh VFS handler so all caches reset.
+		Returns False if they could not be saved."""
 		mut_buf = bytearray(new_bytes)
 		dst_h.payload = mut_buf
-		cls._flush_target_container(dst_h, dst_panel)
+		saved = cls._flush_target_container(dst_h, dst_panel)
 
 		arch_name = getattr(dst_h, "archive_name", "")
 		fresh_h = VFSDriverRegistry.instantiate_handler(arch_name, bytes(mut_buf))
@@ -15773,10 +21280,14 @@ class DiskCopyEngine:
 		dst_panel["disk_label_msg"] = getattr(dst_h, "disk_label_msg", "")
 		dst_panel["highlight_index"] = 0
 		dst_panel["top_visible_row"] = 0
+		FileCopyEngine._sync_dnp_root_path(dst_panel)
+		return saved
 
 	@classmethod
-	def execute_disk_copy(cls, app_state, src_side, progress_cb=None):
-		"""Executes full disk image copy from src_side panel to opposite panel."""
+	def execute_disk_copy(cls, app_state, src_side, progress_cb=None, disk_id=None):
+		"""Executes full disk image copy from src_side panel to opposite panel.
+		disk_id: for G64 -> D64, the ID to write to track 18 sector 0. A D64 has no sector header IDs,
+		so this one stands for both and ID mismatch errors no longer apply."""
 		dst_side = "right" if src_side == "left" else "left"
 		src_panel = app_state[src_side]
 		dst_panel = app_state[dst_side]
@@ -15864,11 +21375,17 @@ class DiskCopyEngine:
 			sec_cnt = ImageGeometryRegistry.get_sectors_in_track("D64", trk)
 			for sec in range(sec_cnt):
 				sec256, err_code = cls._extract_g64_sector_with_error(src_h, trk, sec)
+				if disk_id and err_code == 0x0B:
+					err_code = 0x01
 				off = ImageCreatorEngine._d64_sector_offset(trk, sec)
 				d64_buf[off : off + 256] = sec256
 				err_table.append(err_code)
 				if err_code != 0x01:
 					error_count += 1
+
+		if disk_id:
+			id_off = ImageCreatorEngine._d64_sector_offset(18, 0) + 0xA2
+			d64_buf[id_off : id_off + 2] = disk_id
 
 		if error_count > 0 and not is_cmd_part:
 			d64_buf.extend(err_table)
@@ -15987,12 +21504,12 @@ class DiskCopyEngine:
 				out_b = bytearray(target_bytes_len)
 				out_b[:len(src_bytes)] = src_bytes
 				tgt_trks = max(2, min(255, target_bytes_len // 65536))
-				if len(out_b) >= 512 + 9:
+				if len(out_b) >= 34 * 256: # BAM starts at T1 S2
 					old_max_t = max(2, min(255, len(src_bytes) // 65536))
-					out_b[256 + 8] = tgt_trks
+					out_b[512 + 8] = tgt_trks
 					for extra_t in range(old_max_t + 1, tgt_trks + 1):
-						bam_off = 256 + 32 + ((extra_t - 1) * 32)
-						if bam_off + 32 <= 256 + (32 * 256):
+						bam_off = 512 + (extra_t * 32)
+						if bam_off + 32 <= 34 * 256:
 							out_b[bam_off : bam_off + 32] = b"\xFF" * 32
 				return True, bytes(out_b), f"Imported DNP into {tgt_trks}-track NAT partition"
 			return True, bytes(src_bytes), f"Copied DNP ({max(2, len(src_bytes)//65536)} tracks)"
@@ -16111,6 +21628,12 @@ class DiskCopyEngine:
 
 		return show_export, show_import, imp_ok, imp_label
 
+	@staticmethod
+	def is_cpm_disk(d81_bytes):
+		"""True for a CP/M disk of the C128 in 1581 format: it has a CP/M directory, or the file that makes it boot."""
+		data = bytes(d81_bytes)
+		return RecoveryCPMVolume.is_directory(data[:4096]) or data[1563 * 256 + 2 : 1563 * 256 + 21] == b"\x83\x28\x04COPYRIGHT CBM 86"
+
 	@classmethod
 	def import_image_to_partition(cls, app_state, pt_side, new_part_name=None, progress_cb=None):
 		"""Creates a new matching CMD partition on pt_side and imports the opposite panel's disk image into it."""
@@ -16150,6 +21673,8 @@ class DiskCopyEngine:
 			req_cbm = 1368
 		elif type_short == "81":
 			req_cbm = 3200
+			if h.format_type == "DHD" and cls.is_cpm_disk(src_bytes):
+				type_short = "C81" # The hard drive only lets a C128 boot CP/M from this type. The data is the same
 		else:
 			trks = max(2, min(255, (len(src_bytes) + 65535) // 65536))
 			req_cbm = trks * 256
@@ -16196,7 +21721,7 @@ class DiskCopyEngine:
 		if hasattr(h, "mount"):
 			h.mount()
 		FileCopyEngine._refresh_panel_view(p_panel)
-		return True, f"SUCCESS: Imported '{s_name}' as {type_short} partition '{clean_p_name}' ({info_msg})."
+		return True, f"SUCCESS: Imported '{s_name}' as {'CP/M' if type_short == 'C81' else type_short} partition '{clean_p_name}' ({info_msg})."
 
 # ----------------------------------------------------------------------------
 # MODULE: src/07_app_runtime/09_disk_validator_engine.py
@@ -16218,6 +21743,11 @@ class DiskValidatorEngine:
 		if not h or getattr(h, "read_only", False):
 			return False
 		return getattr(h, "format_type", "") in cls.SUPPORTED_FORMATS
+
+	@staticmethod
+	def is_cut_short(handler):
+		"""True if a disk image ends before its last regular sector."""
+		return len(handler.payload) < {"D64": 174848, "D71": 349696, "D81": 819200}.get(getattr(handler, "format_type", ""), 0)
 
 	@staticmethod
 	def _walk_chain(handler, start_t, start_s, max_t, fmt, allocated_set):
@@ -16250,8 +21780,12 @@ class DiskValidatorEngine:
 		core_type = ft_raw & 0x07
 		start_t, start_s = int(slot_bytes[1]), int(slot_bytes[2])
 		ss_t, ss_s = int(slot_bytes[19]), int(slot_bytes[20])
-		geos_file_type = int(slot_bytes[21]) if len(slot_bytes) > 21 else 0
-		geos_struct = int(slot_bytes[22]) if len(slot_bytes) > 22 else 0
+		# On REL files slot[21] is the record length, so only other types can be GEOS
+		geos_struct = int(slot_bytes[21]) if core_type != 4 else 0
+		geos_file_type = int(slot_bytes[22]) if core_type != 4 else 0
+		if core_type in (1, 2) and not GEOSEngine.file_label(handler, slot_bytes):
+			# Some programs leave stray bytes in the entries of plain files. Following these would block free sectors
+			geos_struct = geos_file_type = 0
 
 		blocks = 0
 		# REL file (core_type == 4): walk side-sector chain at slot[19:21]
@@ -16266,13 +21800,10 @@ class DiskValidatorEngine:
 		if geos_struct == 1 and start_t > 0:
 			vlir_idx = handler.read_virtual_sector(start_t, start_s)
 			if vlir_idx and len(vlir_idx) >= 256:
-				allocated_set.add((start_t, start_s))
-				blocks += 1
 				for off in range(2, 256, 2):
 					rt, rs = int(vlir_idx[off]), int(vlir_idx[off + 1])
 					if rt > 0 and rt != 0xFF:
 						blocks += cls._walk_chain(handler, rt, rs, max_t, fmt, allocated_set)
-				return blocks
 
 		if start_t > 0:
 			blocks += cls._walk_chain(handler, start_t, start_s, max_t, fmt, allocated_set)
@@ -16320,6 +21851,23 @@ class DiskValidatorEngine:
 			if nt == 0:
 				break
 			cur_t, cur_s = nt, ns
+
+	@staticmethod
+	def _repair_dnp_bam_header(handler, max_t):
+		"""Restores the BAM header and the unused track bits that HD-DOS expects. Native partitions made by
+		older versions of this program lack them, and HD-DOS answers those with 74, DRIVE NOT READY."""
+		for sec_no in range(2, 34):
+			old = bytes(handler.read_virtual_sector(1, sec_no))
+			new = bytearray(old)
+			if sec_no == 2:
+				new[0:4] = b"\x00\x00\x48\xB7"
+				new[8] = max_t
+			for idx in range(8):
+				if (sec_no - 2) * 8 + idx > max_t:
+					new[idx * 32 : idx * 32 + 32] = b"\xFF" * 32
+			if bytes(new) != old:
+				handler.write_virtual_sector(1, sec_no, bytes(new))
+
 	@classmethod
 	def validate_disk(cls, panel):
 		"""Validates active mounted CBM disk/partition, removes splat files, and rebuilds accurate BAM."""
@@ -16330,12 +21878,15 @@ class DiskValidatorEngine:
 		fmt = getattr(h, "format_type", "")
 		stats = {"splats": 0, "files": 0}
 		allocated = set()
+		if cls.is_cut_short(h):
+			return False, f"ERROR: This {fmt} image is cut short. Nothing was changed."
 
 		# --- CASE A: CMD NATIVE PARTITION (DNP / NAT) ---
 		if fmt == "DNP":
 			bam_mgr = BAMManager(h)
 			max_t = bam_mgr.params["max_tracks"]
-			for s in range(64):
+			# Boot, header and BAM. The rest of S0-S63 stays free for directory growth, as HD-DOS does
+			for s in range(34):
 				allocated.add((1, s))
 			hdr = h.read_virtual_sector(1, 1)
 			if hdr and len(hdr) >= 0xAD and hdr[0xAB] > 0 and hdr[0xAB] <= max_t:
@@ -16350,33 +21901,25 @@ class DiskValidatorEngine:
 					else:
 						bam_mgr.free_sector(t, s)
 			bam_mgr.flush_bam_changes_to_media()
+			cls._repair_dnp_bam_header(h, max_t)
 
 		# --- CASE B: HIGH-DENSITY 1581 (D81 ROOT OR NESTED CBM SUB-PARTITION) ---
 		elif fmt == "D81":
 			dir_t = int(getattr(h, "current_dir_track", 40))
+			# A partition's extent comes from its directory entry. Its own BAM cannot tell a full track
+			# from one that lies outside the partition.
+			own_scope = None
+			if dir_t != 40:
+				own_scope = h.find_partition_scope(dir_t)
+				if not own_scope:
+					return False, "ERROR: Partition entry not found in its parent directory. Nothing was changed."
 			bam_mgr = BAMManager(h, bam_track=dir_t)
-			if dir_t == 40:
-				own_start, own_end = 1, 80
-			else:
-				own_start = dir_t
-				own_end = dir_t
-				for t_chk in range(dir_t + 1, 81):
-					if t_chk == 40:
-						break
-					b_sec = 1 if t_chk <= 40 else 2
-					l_t = t_chk if t_chk <= 40 else (t_chk - 40)
-					b_data = h.read_virtual_sector(dir_t, b_sec)
-					t_off = 16 + ((l_t - 1) * 6)
-					if b_data and len(b_data) >= t_off + 6:
-						cnt = int(b_data[t_off])
-						mask5 = b_data[t_off + 1 : t_off + 6]
-						if cnt > 0 or any(b != 0 for b in mask5):
-							own_end = t_chk
-						else:
-							break
 
 			for s in range(3):
 				allocated.add((dir_t, s))
+			if GEOSEngine.is_disk_formatted(h):
+				hdr = h.read_virtual_sector(dir_t, 0)
+				cls._walk_chain(h, hdr[0xAB], hdr[0xAC], 80, "D81", allocated)
 
 			cur_t, cur_s = dir_t, 3
 			visited_dirs = set()
@@ -16402,11 +21945,7 @@ class DiskValidatorEngine:
 					core_type = ft_raw & 0x07
 					sub_t = int(slot[1])
 					if core_type == 5 and sub_t > 0:
-						blk_cnt = struct.unpack("<H", slot[28:30])[0] if len(slot) >= 30 else 0
-						tot_trks = max(1, (blk_cnt // 40) + 1)
-						for pt in range(sub_t, min(80, sub_t + tot_trks - 1) + 1):
-							for ps in range(40):
-								allocated.add((pt, ps))
+						allocated.update(h.get_partition_sectors(slot))
 						stats["files"] += 1
 					else:
 						cls._walk_file_and_aux_chains(h, slot, 80, "D81", allocated)
@@ -16420,7 +21959,8 @@ class DiskValidatorEngine:
 
 			for t in range(1, 81):
 				for s in range(40):
-					if t < own_start or t > own_end or t == 40 or t == dir_t or (t, s) in allocated:
+					# Unused directory track sectors stay free, so the directory can still grow
+					if (t, s) in allocated or (own_scope is not None and (t, s) not in own_scope):
 						bam_mgr.allocate_sector(t, s)
 					else:
 						bam_mgr.free_sector(t, s)
@@ -16432,7 +21972,7 @@ class DiskValidatorEngine:
 			max_t = bam_mgr.params["max_tracks"]
 			allocated.add((18, 0))
 			if fmt == "D71":
-				allocated.add((53, 0))
+				allocated.update((53, s) for s in range(19)) # A 1571 keeps this whole track for its second BAM
 
 			hdr = h.read_virtual_sector(18, 0)
 			if hdr and len(hdr) >= 0xAD and hdr[0xAB] > 0 and hdr[0xAB] <= max_t:
@@ -16570,6 +22110,10 @@ class RenameEngine:
 			return False, "ERROR: Container is read-only."
 
 		fmt = getattr(h, "format_type", "")
+		if fmt == "CPM":
+			result = h.rename_file(item.get("vfs_meta") or {}, new_clean)
+			FileCopyEngine._refresh_panel_view(panel)
+			return result
 		pet16 = cls._encode_petscii_16(new_clean)
 		disp_new = new_clean.upper()[:16]
 
@@ -16646,6 +22190,14 @@ class RenameEngine:
 		FileCopyEngine._refresh_panel_view(panel)
 		return True, f"SUCCESS: Renamed '{old_name}' -> '{disp_new}'."
 
+	@staticmethod
+	def _clear_id_mismatch_marks(handler):
+		"""Clears error 29 (disk ID mismatch) from a .d64's error table and keeps all other errors.
+		The marks were made against the old ID, and emulators would go on failing every marked sector."""
+		start = {175531: 174848, 197376: 196608}.get(len(handler.payload))
+		if start is not None:
+			handler.payload[start:] = bytes(handler.payload[start:]).replace(b"\x0B", b"\x01")
+
 	@classmethod
 	def rename_disk_header(cls, panel, new_label, new_id):
 		"""Updates the 16-char disk/partition label and 2-char ID on the active mounted CBM volume."""
@@ -16654,6 +22206,8 @@ class RenameEngine:
 
 		h = panel["vfs_handler"]
 		fmt = getattr(h, "format_type", "")
+		if DiskValidatorEngine.is_cut_short(h):
+			return False, f"ERROR: This {fmt} image is cut short. Nothing was changed."
 		pet_lbl = cls._encode_petscii_16(new_label)
 		pet_id = cls._encode_petscii_2(new_id, "81" if fmt == "D81" else "2A")
 
@@ -16661,6 +22215,8 @@ class RenameEngine:
 			hdr = bytearray(h.read_virtual_sector(18, 0))
 			if len(hdr) < 165:
 				return False, "ERROR: Track 18 Sector 0 unreadable."
+			if fmt == "D64" and hdr[162:164] != pet_id:
+				cls._clear_id_mismatch_marks(h)
 			hdr[144:160] = pet_lbl
 			hdr[162:164] = pet_id
 			h.write_virtual_sector(18, 0, bytes(hdr))
@@ -16692,6 +22248,3733 @@ class RenameEngine:
 		return True, f"SUCCESS: Updated {fmt} header to '{str(new_label).strip().upper()[:16]}' (ID: {str(new_id).strip().upper()[:2]})."
 
 # ----------------------------------------------------------------------------
+# MODULE: src/07_app_runtime/11_archive_create_engine.py
+# ----------------------------------------------------------------------------
+
+import heapq
+
+class ArchiveCreateEngine:
+	"""Makes archives in one panel from the files (or, for zip-code, the 1541 disk) in the other panel."""
+
+	# key, extension, label, what the user should know about it
+	FORMATS = [
+		("ARC", ".arc", "ARC", "Packed. Unpack with ARC on the C64 or C128."),
+		("LNX", ".lnx", "Lynx", "Not packed. Unpack with Lynx on the C64."),
+		("LBR", ".lbr", "Library", "Not packed. Unpack with Library on the C64."),
+		("LHA", ".lha", "LHA", "Packed. Unpack with LHA programs."),
+		("SFX", ".sfx", "Self-extracting LHA", "Packed. RUN it on a C64, or a C128 in 128 mode, to unpack."),
+		("WR3", ".wr3", "Wraptor 3", "Packed. Unpack with Wraptor 3 on the C64."),
+		("ZC4", "", "Zip-Code 4-pack (1! to 4!)", "The whole disk in 4 files. Errors and copy protection can't be kept."),
+		("ZC6", "", "Zip-Code six-pack (1!! to 6!!)", "The whole disk in 6 files, with its errors."),
+	]
+	ZIPCODE_PREFIX = {"ZC4": "1!", "ZC6": "1!!"}
+	REL_FORMATS = ("ARC", "LNX")
+	NEED_IMAGE_NOTE = "Mount the source image in the other panel first (.d64, .g64 or 1541 partition)."
+	NEED_FILES_NOTE = "Select the files to archive in the other panel first."
+	# The unpacker keeps its tables from $D900 on, and a C128 in 128 mode loads the program at $1C01
+	SFX_MAX_BYTES = 2 + 0xD900 - 0x1C01
+	LYNX_SIGNATURE = b"*LYNX XV  BY WILL CORLEY"
+	LYNX_BASIC = (
+		b"\x01\x08\x5b\x08\x0a\x00\x9753280,0:\x9753281,0:\x97646,\xc2(162):\x99\"\x93" + b"\x11" * 8 +
+		b"\":\x99\"     USE LYNX TO DISSOLVE THIS FILE\":\x8910\x00\x00\x00\r"
+	)
+
+	# ------------------------------------------------------------------ what can be made
+
+	@staticmethod
+	def other_side(side):
+		return "right" if side == "left" else "left"
+
+	@staticmethod
+	def is_1541_source(panel):
+		h = panel.get("vfs_handler")
+		return bool(panel.get("is_in_container") and h and getattr(h, "format_type", "") in ("D64", "G64"))
+
+	@classmethod
+	def get_source_items(cls, app_state, target_side):
+		"""The marked files of the other panel, or the highlighted one if none are marked."""
+		panel = app_state[cls.other_side(target_side)]
+		if CMDPartitionManager.is_cmd_pt_view(panel):
+			return []
+		files = panel.get("file_list", [])
+		items = [f for f in files if f.get("selected") and f.get("name") != ".."]
+		h_idx = panel.get("highlight_index", 0)
+		if not items and h_idx < len(files) and files[h_idx].get("name") != ".." and not files[h_idx].get("is_directory"):
+			items = [files[h_idx]]
+		return items
+
+	@staticmethod
+	def _item_size(panel, item):
+		"""Size of a file in bytes, without unpacking it. For files on a disk image, rounded up to whole blocks."""
+		if not panel.get("is_in_container"):
+			try:
+				return os.path.getsize(os.path.join(panel["current_path"], item["name"]))
+			except OSError:
+				return 0
+		size = (item.get("vfs_meta") or {}).get("bytes")
+		if size is not None:
+			return int(size)
+		digits = re.sub(r"\D", "", str(item.get("size_display", "")))
+		return int(digits or 0) * 254
+
+	@staticmethod
+	def _is_rel_source(panel, item):
+		if panel.get("is_in_container") and not getattr(panel.get("vfs_handler"), "has_pc_names", False):
+			return RELEngine.is_rel(item)
+		if panel.get("is_in_container") or not re.search(r"\.r\d\d$", item.get("name", "").lower()):
+			return False
+		try:
+			with open(os.path.join(panel["current_path"], item["name"]), "rb") as f_in:
+				return RELEngine.parse_r00(item["name"], f_in.read(64)) is not None
+		except OSError:
+			return False
+
+	@classmethod
+	def _items_problem(cls, panel, items):
+		if not items:
+			return cls.NEED_FILES_NOTE
+		for item in items:
+			name = item.get("name", "")
+			kind = str(item.get("type_display", "")).upper().lstrip("<*").rstrip("<")
+			if item.get("is_directory"):
+				return f"'{name}' is a folder. Only files can be archived."
+			if panel.get("is_in_container") and kind in ("DEL", "CBM", "???"):
+				return f"'{name}' is not a normal file."
+		return ""
+
+	@classmethod
+	def get_dialog(cls, app_state, target_side):
+		"""Everything the pop-up shows, the same for both screen modes."""
+		target, source = app_state[target_side], app_state[cls.other_side(target_side)]
+		items = cls.get_source_items(app_state, target_side)
+		problem = cls._items_problem(source, items)
+		sizes = [cls._item_size(source, item) for item in items]
+		blocks = sum((size + 253) // 254 for size in sizes)
+		free = ImageCreatorEngine.get_available_free_bytes(target)
+		in_image = bool(target.get("is_in_container"))
+
+		rows = []
+		rel_name = next((item.get("name", "") for item in items if cls._is_rel_source(source, item)), "")
+		for key, ext, label, note in cls.FORMATS:
+			reason = ""
+			if key in cls.ZIPCODE_PREFIX:
+				if not cls.is_1541_source(source):
+					reason = cls.NEED_IMAGE_NOTE
+			elif problem:
+				reason = problem
+			elif rel_name and key not in cls.REL_FORMATS:
+				reason = f"'{rel_name}' is a REL file. Only ARC and Lynx can hold these."
+			elif key in ("LNX", "LBR"):
+				needed = blocks + 1 if key == "LNX" else (sum(sizes) + 253) // 254
+				if needed * 254 > free + 254:
+					reason = f"Needs {needed} blocks, but only {free // 254} are free."
+			if rel_name and key == "LNX":
+				note = "Not packed. Unpack REL files with Lynx XV, not Ultimate Lynx 3."
+			text = f"{label} ({ext})" if ext else label
+			rows.append({"key": key, "label": text, "enabled": not reason, "note": reason or note})
+
+		side = cls.other_side(target_side).upper()
+		if items:
+			what = f"'{items[0].get('name', '')[:20]}'" if len(items) == 1 else f"{len(items)} files"
+			source_text = f"Files from {side} panel: {what}, {blocks} blocks"
+		else:
+			source_text = f"Files from {side} panel: none selected"
+		if in_image:
+			free_text = f"Free where the archive goes: {free // 254} blocks"
+		else:
+			free_text = f"Free where the archive goes: {free / 1048576:,.0f} MB"
+		first = next((i for i, row in enumerate(rows) if row["enabled"]), 0)
+		return {"rows": rows, "source_text": source_text, "free_text": free_text, "first_row": first, "name": cls._default_name(source, items)}
+
+	@classmethod
+	def _default_name(cls, source, items):
+		if items:
+			base = re.sub(r"\.[A-Za-z0-9]{1,3}$", "", str(items[0].get("name", ""))) if len(items) == 1 else ""
+		else:
+			base = ""
+		if not base and source.get("is_in_container"):
+			quoted = re.search(r'"([^"]*)"', str(source.get("disk_label_msg", "")))
+			base = quoted.group(1) if quoted else ""
+		base = re.sub(r"^[1-6]!!?", "", base)
+		clean = "".join(ch for ch in base if cls.is_name_char(ch)).strip()
+		return clean.lower()[:12].strip() or "archive"
+
+	@staticmethod
+	def is_name_char(ch):
+		return 32 <= ord(ch) <= 126 and ch not in '\\/:*?"<>|,=@$#'
+
+	@classmethod
+	def max_name_length(cls, key, target_panel):
+		if key in cls.ZIPCODE_PREFIX:
+			return 16 - len(cls.ZIPCODE_PREFIX[key])
+		return 12 if target_panel.get("is_in_container") else 48
+
+	# ------------------------------------------------------------------ reading the source files
+
+	@staticmethod
+	def _to_petscii(text):
+		return bytes(ord(c) - 32 if "a" <= c <= "z" else ord(c) + 128 if "A" <= c <= "Z" else ord(c) if 32 <= ord(c) <= 126 else 63 for c in text)
+
+	@classmethod
+	def _load_files(cls, panel, items, progress_fn=None, native_geos=False):
+		"""Returns [(PETSCII name, type letter, data), ...]. Raises ValueError with a message for the user.
+		With native_geos, GEOS files (and .cvt files in a PC folder) get the letter G and keep their GEOS name."""
+		cfg = ConfigurationManager.load_application_settings()
+		respect_ext, default_type = cfg.get("respect_cbm_extensions", True), cfg.get("default_cbm_filetype", "PRG")
+		handler = panel.get("vfs_handler") if panel.get("is_in_container") else None
+		pc_names = handler is None or getattr(handler, "has_pc_names", False)
+		out, seen = [], set()
+		for index, item in enumerate(items):
+			name = item.get("name", "")
+			if progress_fn:
+				progress_fn(index + 1, len(items), name)
+			geos = FileCopyEngine.get_geos_label(handler, item) if handler else None
+			try:
+				if handler is None:
+					with open(os.path.join(panel["current_path"], name), "rb") as f_in:
+						data = f_in.read()
+				elif geos and not (item.get("vfs_meta") or {}).get("is_geos"):
+					data = GEOSEngine.read_file(handler, item["vfs_meta"]["raw_slot"])
+				else:
+					data = handler.extract_file_bytes(item.get("vfs_meta") or {})
+			except Exception as err:
+				raise ValueError(f"Could not read '{name}': {err}") from None
+			if not data:
+				raise ValueError(f"'{name}' is empty. Commodore archives can't hold empty files.")
+
+			r00 = RELEngine.parse_r00(name, data) if pc_names else None
+			parsed = GEOSEngine.parse_cvt(data) if native_geos and (geos or pc_names) else None
+			if parsed:
+				raw_name, letter = parsed[0][3:19].split(b"\xa0")[0].split(b"\x00")[0] or b"NONAME", "G"
+			elif r00 is not None:
+				data, letter = RELEngine.whole_records(r00), "R"
+				raw_name = r00.raw_name or cls._to_petscii(FileCopyEngine.sanitize_for_cbm_vfs(name[:-4], False)[0].lower())
+			elif pc_names:
+				cbm_name, cbm_type = FileCopyEngine.sanitize_for_cbm_vfs(name, respect_ext, default_type)
+				raw_name, letter = cls._to_petscii(cbm_name.lower()), cbm_type[0]
+			else:
+				meta = item.get("vfs_meta") or {}
+				slot = meta.get("raw_slot")
+				raw_name = bytes(slot[3:19]) if slot else bytes(meta.get("raw_name") or cls._to_petscii(name))
+				raw_name = raw_name.split(b"\xa0")[0].replace(b"\r", b"")[:16] or b"NONAME"
+				letter = str(item.get("type_display", "PRG")).upper().lstrip("<*")[:1]
+				if geos:
+					# GEOS files travel in Convert format, and the name says so
+					raw_name = (raw_name if raw_name.upper().endswith(b".CVT") else raw_name[:12] + b".CVT")
+				if RELEngine.is_rel(item) and handler is not None:
+					if not RELEngine.record_length(item):
+						raise ValueError(f"The record length of the REL file '{name}' is missing, so it can't be used.")
+					data = RELEngine.whole_records(RELData.make(data, RELEngine.record_length(item)))
+				elif geos or letter not in "PSU":
+					letter = "P"
+			if raw_name in seen:
+				raise ValueError(f"Two files would both be named '{PETSCIIDecoder.decode_name(raw_name)}' in the archive. Rename one first.")
+			seen.add(raw_name)
+			out.append((raw_name, letter, data if letter == "R" else bytes(data)))
+		return out
+
+	# ------------------------------------------------------------------ packing methods
+
+	class _LowBitWriter:
+		"""Collects bits into bytes, filling each byte from its lowest bit."""
+		def __init__(self):
+			self.out, self.acc, self.count = bytearray(), 0, 0
+
+		def put(self, bits, count):
+			"""The lowest bit of 'bits' goes first."""
+			self.acc |= bits << self.count
+			self.count += count
+			while self.count >= 8:
+				self.out.append(self.acc & 0xFF)
+				self.acc >>= 8
+				self.count -= 8
+
+		def finish(self):
+			if self.count:
+				self.out.append(self.acc & 0xFF)
+			return bytes(self.out)
+
+	class _HighBitWriter:
+		"""Collects bits into bytes, filling each byte from its highest bit."""
+		def __init__(self):
+			self.out, self.acc, self.count = bytearray(), 0, 0
+
+		def put(self, value, count):
+			self.acc = (self.acc << count) | value
+			self.count += count
+			while self.count >= 8:
+				self.count -= 8
+				self.out.append((self.acc >> self.count) & 0xFF)
+			self.acc &= (1 << self.count) - 1
+
+		def finish(self):
+			if self.count:
+				self.out.append((self.acc << (8 - self.count)) & 0xFF)
+			return bytes(self.out)
+
+	@staticmethod
+	def _arc_rle(data):
+		"""Runs of 4 or more become $FE, count, value. Every $FE in the data is stored that way too."""
+		out = bytearray()
+		for match in re.finditer(rb"(?s)(.)\1{0,254}", data):
+			run = match.group()
+			if len(run) > 3 or run[0] == 0xFE:
+				out += bytes((0xFE, len(run), run[0]))
+			else:
+				out += run
+		return bytes(out)
+
+	@classmethod
+	def _arc_squeeze(cls, data):
+		"""Huffman coding with the 256-entry table ARC expects. Codes are kept to 16 bits at most."""
+		counts = [0] * 256
+		for b in data:
+			counts[b] += 1
+		while True:
+			heap = [(count, sym, None) for sym, count in enumerate(counts) if count]
+			heapq.heapify(heap)
+			serial = 256
+			while len(heap) > 1:
+				a, b = heapq.heappop(heap), heapq.heappop(heap)
+				heapq.heappush(heap, (a[0] + b[0], serial, (a, b)))
+				serial += 1
+			codes = {}
+			todo = [(heap[0], 0, 0)]
+			while todo:
+				(_, sym, pair), code, length = todo.pop()
+				if pair:
+					todo.append((pair[0], code, length + 1))
+					todo.append((pair[1], code | (1 << length), length + 1))
+				else:
+					codes[sym] = (code, max(1, length))
+			if max(length for _, length in codes.values()) <= 16:
+				break
+			counts = [(count + 1) // 2 for count in counts]
+		writer = cls._LowBitWriter()
+		for sym in range(256):
+			code, length = codes.get(sym, (0, 0))
+			writer.put(length, 5)
+			writer.put(code, length)
+		for b in data:
+			writer.put(*codes[b])
+		return writer.finish()
+
+	@classmethod
+	def _arc_crunch(cls, data):
+		"""LZW with 9 to 12 bit codes; code 256 ends the data."""
+		writer = cls._LowBitWriter()
+		reverse = [int(f"{i:012b}"[::-1], 2) for i in range(4096)]
+		table = {bytes([i]): i for i in range(256)}
+		size, known = 9, 257
+
+		def emit(code):
+			nonlocal size, known
+			writer.put(reverse[code] >> (12 - size), size)
+			known += 1
+			if known >= (1 << size) - 1 and size < 12:
+				size += 1
+
+		current, next_code = b"", 258
+		for i in range(len(data)):
+			longer = current + data[i : i + 1]
+			if longer in table:
+				current = longer
+				continue
+			emit(table[current])
+			if next_code < 4096:
+				table[longer] = next_code
+				next_code += 1
+			current = data[i : i + 1]
+		emit(table[current])
+		writer.put(reverse[256] >> (12 - size), size)
+		return writer.finish()
+
+	@staticmethod
+	def _find_matches(data, min_len, max_len, max_dist, source_ok=None):
+		"""Splits data into single bytes and repeats. Yields (byte, 0) or (position it was seen before, length)."""
+		seen = {}
+		pos, total = 0, len(data)
+		while pos < total:
+			best_len, best_at = 0, 0
+			limit = min(max_len, total - pos)
+			if limit >= min_len:
+				tried = 0
+				for at in reversed(seen.get(data[pos : pos + min_len], ())):
+					if pos - at > max_dist or tried > 48:
+						break
+					tried += 1
+					if best_len and data[at + best_len : at + best_len + 1] != data[pos + best_len : pos + best_len + 1]:
+						continue
+					length = min_len
+					while length < limit and data[at + length] == data[pos + length]:
+						length += 1
+					if source_ok:
+						length = source_ok(at, pos, length)
+					if length > best_len and length >= min_len:
+						best_len, best_at = length, at
+						if length == limit:
+							break
+			step = best_len or 1
+			yield (best_at, best_len) if best_len else (data[pos], 0)
+			for i in range(pos, pos + step):
+				seen.setdefault(data[i : i + min_len], []).append(i)
+			pos += step
+
+	@classmethod
+	def _lha_pack_lh1(cls, data):
+		son, prnt, update, t_size, d_code, d_len = ARCFileSystemPlugin._lh1_codec()
+		root = t_size - 1
+		dist_code = {}
+		for index, high in enumerate(d_code):
+			dist_code.setdefault(high, (index >> (8 - d_len[index]), d_len[index]))
+		writer = cls._HighBitWriter()
+
+		def put_char(char):
+			node, code, length = prnt[char + t_size], 0, 0
+			while node != root:
+				code |= (node & 1) << length
+				length += 1
+				node = prnt[node]
+			writer.put(code, length)
+			update(char)
+
+		pos = 0
+		for value, length in cls._find_matches(data, 3, 60, 4096 - 60):
+			if not length:
+				put_char(value)
+				pos += 1
+				continue
+			put_char(256 - 3 + length)
+			dist = pos - value - 1
+			writer.put(*dist_code[dist >> 6])
+			writer.put(dist & 0x3F, 6)
+			pos += length
+		return writer.finish()
+
+	@classmethod
+	def _wr3_pack(cls, data):
+		"""Wraptor's packing: repeats of up to 31 bytes, found by their place in a 4096-byte window."""
+		writer = cls._HighBitWriter()
+		bits = 8
+
+		def usable(at, pos, length):
+			"""Shortens a repeat that would cross the end of the window or overlap the bytes being written."""
+			return min(length, 4095 - (at & 0x0FFF), pos - at)
+
+		for value, length in cls._find_matches(data, 3, 31, 4096 - 31, usable):
+			if not length:
+				writer.put(value, 9)
+				continue
+			offset = (value & 0x0FFF) + 1
+			while offset >= 1 << bits:
+				writer.put(1, 1)
+				writer.put(0, bits)
+				writer.put(1, 1)
+				bits += 1
+			writer.put(1, 1)
+			writer.put(offset, bits)
+			writer.put(length, 5)
+		writer.put(1, 1)
+		writer.put(0, bits)
+		writer.put(0, 1)
+		return writer.finish()
+
+	# ------------------------------------------------------------------ archive formats
+
+	@staticmethod
+	def _dos_date_time():
+		now = datetime.now()
+		return ((now.year - 1980) << 9) | (now.month << 5) | now.day, (now.hour << 11) | (now.minute << 5) | (now.second // 2)
+
+	@classmethod
+	def build_arc(cls, files, progress_fn=None):
+		date, _ = cls._dos_date_time()
+		out = bytearray()
+		for index, (name, letter, data) in enumerate(files):
+			if progress_fn:
+				progress_fn(index + 1, len(files), PETSCIIDecoder.decode_name(name))
+			if len(data) > 0xFFFFFF:
+				raise ValueError("A file in an ARC archive can't be larger than 16 MB.")
+			packed = cls._arc_rle(data)
+			choices = [(0, data), (1, b"\xfe" + packed), (2, cls._arc_squeeze(data)), (3, cls._arc_crunch(packed)), (4, cls._arc_squeeze(packed))]
+			mode, body = min(choices, key=lambda choice: (len(choice[1]), choice[0]))
+			entry_size = 11 + len(name) + 3 + len(body)
+			blocks = (entry_size + 253) // 254
+			if blocks > 0xFFFF:
+				raise ValueError("A file in an ARC archive can't take more than 65535 blocks.")
+			out += bytes((2, mode)) + ARCFileSystemPlugin.arc_checksum(data).to_bytes(2, "little") + len(data).to_bytes(3, "little")
+			out += blocks.to_bytes(2, "little") + letter.encode("ascii") + bytes((len(name),)) + name + bytes((data.record_len if letter == "R" else 0xFE,)) + date.to_bytes(2, "little") + body
+			out += b"\x00" * (blocks * 254 - entry_size)
+		return bytes(out)
+
+	@classmethod
+	def build_lnx(cls, files):
+		entries = b""
+		for name, letter, data in files:
+			blocks = (len(data) + 253) // 254
+			last_used = len(data) - (blocks - 1) * 254 + 1
+			if letter == "R" and blocks > 720:
+				raise ValueError("A REL file in a Lynx archive can have 720 blocks at most. Try ARC.")
+			sides = RELEngine.count_sides(blocks, False) if letter == "R" else 0
+			record = f" {data.record_len} \r" if letter == "R" else ""
+			entries += name.ljust(16, b"\xa0") + f"\r {blocks + sides} \r{letter}\r{record} {last_used} \r".encode("ascii")
+		dir_blocks = 0
+		header = b""
+		while len(header) > dir_blocks * 254 or not dir_blocks:
+			dir_blocks += 1
+			header = cls.LYNX_BASIC + f" {dir_blocks}  ".encode("ascii") + cls.LYNX_SIGNATURE + f"\r {len(files)} \r".encode("ascii") + entries
+		out = bytearray(header.ljust(dir_blocks * 254, b"\x00"))
+		for index, (_, letter, data) in enumerate(files):
+			if letter == "R":
+				# The index goes first. Its block numbers belong to the old disk: Lynx puts in the new ones when it unpacks
+				blocks = (len(data) + 253) // 254
+				places = [(1 + n // 17, n % 17) for n in range(blocks + RELEngine.count_sides(blocks, False))]
+				for raw in RELEngine.build_sides(places[:blocks], places[blocks:], data.record_len, False):
+					out += raw[2:]
+			out += data
+			if index < len(files) - 1:
+				out += b"\x00" * (-len(data) % 254)
+		return bytes(out)
+
+	@staticmethod
+	def build_lbr(files):
+		out = bytearray(LBRFileSystemPlugin.SIGNATURE + f" {len(files)} \r".encode("ascii"))
+		for name, letter, data in files:
+			out += name + f"\r{letter}\r {len(data)} \r".encode("ascii")
+		for _, _, data in files:
+			out += data
+		return bytes(out)
+
+	@classmethod
+	def build_lha(cls, files, progress_fn=None):
+		date, time_now = cls._dos_date_time()
+		out = bytearray()
+		for index, (name, letter, data) in enumerate(files):
+			if progress_fn:
+				progress_fn(index + 1, len(files), PETSCIIDecoder.decode_name(name))
+			method, body = b"-lh1-", cls._lha_pack_lh1(data)
+			if len(body) >= len(data):
+				method, body = b"-lh0-", data
+			ascii_name = bytes(b + 32 if 65 <= b <= 90 else b - 128 if 193 <= b <= 218 else b - 32 if 97 <= b <= 122 else b for b in name) + b"\x00" + letter.encode("ascii")
+			header = method + len(body).to_bytes(4, "little") + len(data).to_bytes(4, "little") + time_now.to_bytes(2, "little") + date.to_bytes(2, "little")
+			header += b"\x00\x00" + bytes((len(ascii_name),)) + ascii_name + ARCFileSystemPlugin.lha_crc(data).to_bytes(2, "little")
+			out += bytes((len(header), sum(header) & 0xFF)) + header + body
+		return bytes(out) + b"\x00\x00"
+
+	@classmethod
+	def build_sfx(cls, files, progress_fn=None):
+		out = ARCFileSystemPlugin.get_sfx_stub_bytes() + cls.build_lha(files, progress_fn)
+		if len(out) > cls.SFX_MAX_BYTES:
+			raise ValueError(
+				f"Too large to run: the .sfx would be {(len(out) + 253) // 254} blocks, and a C128 in 128 mode can use {cls.SFX_MAX_BYTES // 254}. "
+				"Choose fewer files or another type."
+			)
+		return out
+
+	@staticmethod
+	def _wr3_geos_body(cvt):
+		"""Lays out a GEOS file as Wraptor 3 does before packing. Returns (type id, bytes).
+		WRAFileSystemPlugin._split_vlir_records describes the segments of VLIR records."""
+		dir_ent, info_blk, is_vlir, payload = GEOSEngine.parse_cvt(cvt)
+		out = bytearray(dir_ent[21:30] + info_blk)
+		if not is_vlir:
+			return (dir_ent[0] & 0x0F) + 1, bytes(out + payload)
+		records = dict(payload)
+		for rec_no in range(127):
+			# The real index holds track and sector. Only "used", "empty" and "unused" matter for unpacking
+			out += b"\x00\x00" if rec_no not in records else b"\x00\xff" if records[rec_no] is None else b"\x01\x01"
+		for rec_no in range(127):
+			rest = records.get(rec_no)
+			more = True
+			while more:
+				if len(out) % 4096 >= 4093:
+					out += b"\x00" * (4096 - len(out) % 4096)
+				room = 4094 - len(out) % 4096
+				more = rest is not None and len(rest) + 1 > room
+				if more:
+					out += (0x8000 | room).to_bytes(2, "little") + rest[:room]
+					rest = rest[room:]
+				else:
+					out += b"\x00\x00" if rest is None else (len(rest) + 1).to_bytes(2, "little") + rest + b"\x00"
+		return (dir_ent[0] & 0x0F) + 1, bytes(out)
+
+	@classmethod
+	def build_wr3(cls, files, progress_fn=None):
+		type_ids = {"S": 2, "P": 3, "U": 4}
+		out = bytearray()
+		for index, (name, letter, data) in enumerate(files):
+			if progress_fn:
+				progress_fn(index + 1, len(files), PETSCIIDecoder.decode_name(name))
+			blocks = (len(data) + 253) // 254
+			if blocks > 0xFFFF:
+				raise ValueError("A file in a Wraptor archive can't be larger than 65535 blocks.")
+			if letter == "G":
+				type_id, full = cls._wr3_geos_body(data)
+			else:
+				type_id, full = type_ids[letter], b"\x00" * 7 + blocks.to_bytes(2, "little") + data
+			out += b"\xffBL\xff" + name + bytes((0, type_id)) + cls._wr3_pack(full) + WRAFileSystemPlugin.checksum(full).to_bytes(2, "little")
+		return bytes(out)
+
+	# ------------------------------------------------------------------ zip-code
+
+	GCR_VALUE = {g: v for v, g in enumerate((10, 11, 18, 19, 14, 15, 22, 23, 9, 25, 26, 27, 13, 29, 30, 21))}
+
+	@classmethod
+	def _gcr_decode(cls, bits, pos, count):
+		"""Decodes count bytes from a string of bits. A byte that isn't valid GCR becomes None."""
+		out = []
+		for at in range(pos, pos + count * 10, 10):
+			high, low = cls.GCR_VALUE.get(int(bits[at : at + 5] or "0", 2)), cls.GCR_VALUE.get(int(bits[at + 5 : at + 10] or "0", 2))
+			out.append(None if high is None or low is None else high * 16 + low)
+		return out
+
+	@staticmethod
+	def _bits_to_bytes(bits, pos, count):
+		return int(bits[pos : pos + count * 8], 2).to_bytes(count, "big")
+
+	@classmethod
+	def _read_g64_track(cls, stream):
+		"""Reads a track as a 1541 would. Returns a dict with:
+		all_sync: nothing but sync; sectors: [(decoded header, 10 header bytes, 326 data bytes, decoded data), ...];
+		other: number of other blocks that a standard disk doesn't have."""
+		bits = f"{int.from_bytes(stream, 'big'):0{len(stream) * 8}b}" if stream else ""
+		if "0" not in bits:
+			return {"all_sync": True, "sectors": [], "other": 0, "syncs": 0}
+		start = bits.rfind("0") + 1
+		bits = bits[start:] + bits[:start]
+		twice = bits + bits
+		syncs = [match.end() for match in re.finditer("1{10,}", bits)]
+		sectors, other = [], 0
+		for index, end in enumerate(syncs):
+			header = cls._gcr_decode(twice, end, 8)
+			if header[0] == 8 or twice[end : end + 8] == "01010010":
+				data_at = syncs[(index + 1) % len(syncs)]
+				sectors.append((
+					header, cls._bits_to_bytes(twice, end, 10),
+					cls._bits_to_bytes(twice + bits, data_at, 326), cls._gcr_decode(twice + bits, data_at, 258),
+				))
+			elif header[0] != 7:
+				other += 1
+		return {"all_sync": False, "sectors": sectors, "other": other, "syncs": len(syncs)}
+
+	@classmethod
+	def _read_disk(cls, handler):
+		"""Reads a mounted 1541 disk. Returns {track: result of _read_g64_track}, with half tracks at .5."""
+		if handler.format_type == "G64":
+			raw = bytes(handler.payload)
+			tracks = {}
+			for index in range(raw[9]):
+				offset = int.from_bytes(raw[12 + index * 4 : 16 + index * 4], "little")
+				if offset:
+					length = int.from_bytes(raw[offset : offset + 2], "little")
+					tracks[index / 2 + 1] = cls._read_g64_track(raw[offset + 2 : offset + 2 + length])
+			return tracks
+
+		# A .d64 holds sectors only: write them as the drive would, with the errors from its error table
+		raw = bytes(handler.payload)
+		track_count = 40 if len(raw) >= 196608 else 35
+		spt = lambda trk: 21 if trk < 18 else 19 if trk < 25 else 18 if trk < 31 else 17
+		total = sum(spt(trk) for trk in range(1, track_count + 1))
+		errors = raw[total * 256 : total * 257] if len(raw) == total * 257 else b"\x01" * total
+		bam_at = sum(spt(trk) for trk in range(1, 18)) * 256
+		id1, id2 = raw[bam_at + 0xA2], raw[bam_at + 0xA3]
+		encode = ZipCodeEngine._gcr_encode_block
+		tracks, index = {}, 0
+		for trk in range(1, track_count + 1):
+			sectors = []
+			for sec in range(spt(trk)):
+				data, error = raw[index * 256 : index * 256 + 256], errors[index]
+				index += 1
+				if error in (2, 3):
+					continue
+				h1, h2 = (id1 ^ 0xFF, id2) if error == 0x0B else (id1, id2)
+				header = [8, sec ^ trk ^ h2 ^ h1 ^ (0xFF if error == 9 else 0), sec, trk, h2, h1, 15, 15]
+				check = 0
+				for b in data:
+					check ^= b
+				block = [0 if error == 4 else 7, *data, check ^ (0xFF if error == 5 else 0)]
+				sectors.append((header, encode(bytes(header)), encode(bytes(block) + b"\x00\x00") + b"\x55", block))
+			tracks[float(trk)] = {"all_sync": False, "sectors": sectors, "other": 0, "syncs": len(sectors) * 2}
+		return tracks
+
+	@staticmethod
+	def _disk_id(tracks):
+		for header, *_ in tracks.get(18.0, {"sectors": []})["sectors"]:
+			if None not in header[:6]:
+				return header[4], header[5]
+		return None
+
+	@classmethod
+	def _sector_state(cls, sector, track, disk_id):
+		"""What a 1541 reports for this sector: "" if it is good, else the reason."""
+		header, _, _, block = sector
+		if None in header[:6]:
+			return "damaged header"
+		if header[1] ^ header[2] ^ header[3] ^ header[4] ^ header[5]:
+			return "header checksum error 27"
+		if header[3] != track:
+			return "wrong track number"
+		if (header[4], header[5]) != disk_id:
+			return "disk ID error 29"
+		if block[0] != 7:
+			return "data block error 22"
+		if None in block:
+			return "read error 24"
+		check = 0
+		for b in block[1:]:
+			check ^= b
+		return "data checksum error 23" if check else ""
+
+	@classmethod
+	def _pack_zipcode_sector(cls, track, sector, data):
+		"""One sector of a 4-pack: one repeated byte, runs replaced, or as it is."""
+		if data == data[:1] * 256:
+			return bytes((track | 0x40, sector, data[0]))
+		unused = next((value for value in range(256) if value not in data), None)
+		if unused is not None:
+			packed = bytearray()
+			for match in re.finditer(rb"(?s)(.)\1{0,254}", data):
+				run = match.group()
+				packed += bytes((unused, len(run), run[0])) if len(run) > 3 else run
+			if len(packed) < 252:
+				return bytes((track | 0x80, sector, len(packed), unused)) + packed
+		return bytes((track, sector)) + data
+
+	@classmethod
+	def build_zipcode_4pack(cls, tracks):
+		"""Returns ([4 parts], [what gets lost]). Raises ValueError where the real Zip-Code stops with an error."""
+		lost = []
+		disk_id = cls._disk_id(tracks)
+		if not disk_id:
+			raise ValueError("The real Zip-Code can't read this disk: no disk ID was found on track 18.")
+		parts = []
+		for part in (1, 2, 3, 4):
+			first, last = ZipCodeEngine.PART_TRACK_RANGES[part]
+			out = bytearray(b"\xfe\x03" + bytes((disk_id[1], disk_id[0])) if part == 1 else b"\x00\x04")
+			for trk in range(first, last + 1):
+				info = tracks.get(float(trk), {"all_sync": False, "sectors": [], "other": 0})
+				if info["all_sync"]:
+					raise ValueError(f"The real Zip-Code would stop forever on track {trk}, which holds only a sync mark.")
+				count = ImageGeometryRegistry.get_sectors_in_track("D64", trk)
+				good, reasons = {}, {}
+				for sector in info["sectors"]:
+					state = cls._sector_state(sector, trk, disk_id)
+					number = sector[0][2]
+					if state:
+						reasons.setdefault(number, state)
+					elif number not in good:
+						good[number] = bytes(sector[3][1:257])
+				for number in range(count):
+					if number not in good:
+						why = reasons.get(number, "sector not found")
+						raise ValueError(f"The real Zip-Code 4-pack would stop at track {trk}, sector {number}: {why}. Try the six-pack.")
+				if len(info["sectors"]) > count or info["other"]:
+					lost.append(f"extra data on track {trk}")
+				step = (count + 1) // 2
+				for slot in range(count):
+					number = slot // 2 + (step if slot % 2 else 0)
+					out += cls._pack_zipcode_sector(trk, number, good[number])
+			parts.append(bytes(out))
+		for trk, info in tracks.items():
+			if trk > 35 or trk % 1:
+				if info["sectors"] or info["other"]:
+					lost.append(f"track {trk:g}")
+		return parts, lost
+
+	@classmethod
+	def build_zipcode_sixpack(cls, tracks):
+		"""Returns ([6 parts], [what gets lost]). Raises ValueError where the real Zip-Code would never finish."""
+		lost = []
+		extended = any(35 < trk <= 40 and trk % 1 == 0 and info["sectors"] for trk, info in tracks.items())
+		last_track = 40 if extended else 35
+		parts = []
+		for part in range(1, 7):
+			first, last = ZipCodeEngine.SIXPACK_TRACK_RANGES[part]
+			out = bytearray(b"\xff\x03" + (b"\x29" if extended else b"\x24"))
+			for trk in range(first, min(last, last_track) + 1):
+				info = tracks.get(float(trk), {"all_sync": False, "sectors": [], "other": 0})
+				if info["all_sync"]:
+					raise ValueError(f"The real Zip-Code would stop forever on track {trk}, which holds only a sync mark.")
+				limit = ImageGeometryRegistry.get_sectors_in_track("D64", trk) if trk <= 35 else 17
+				sectors = info["sectors"][:limit]
+				if len(info["sectors"]) > limit or info["other"]:
+					lost.append(f"extra data on track {trk}")
+				table = b"".join(sector[1] for sector in sectors)
+				out += table.ljust(255, b"\x00") + bytes((len(sectors),))
+				for slot in ZipCodeEngine._sixpack_slot_order(len(sectors)):
+					data = sectors[slot][2]
+					# The drive holds the end of the block in front of its beginning
+					out += data[256:326] + data[:256]
+			parts.append(bytes(out))
+		for trk, info in tracks.items():
+			if trk % 1 or trk > last_track:
+				if info["sectors"] or info["other"]:
+					lost.append(f"track {trk:g}")
+		return parts, lost
+
+	# ------------------------------------------------------------------ writing the result
+
+	@staticmethod
+	def _existing_size(panel, file_name):
+		"""Bytes that replacing this file frees, or None if there is no such file."""
+		if panel.get("is_in_container"):
+			info = panel["vfs_handler"].check_target_for_duplicate_filename(file_name, force_replace=False)
+			if info.get("is_directory"):
+				raise ValueError(f"A folder named '{file_name}' is already there.")
+			if not info.get("exists"):
+				return None
+			for item in panel["vfs_handler"].file_list:
+				if item.get("name", "").replace("_", " ").strip().upper() == file_name.upper():
+					return int(re.sub(r"\D", "", str(item.get("size_display", ""))) or 0) * 254
+			return 0
+		path = os.path.join(panel["current_path"], file_name)
+		if os.path.isdir(path):
+			raise ValueError(f"A folder named '{file_name}' is already there.")
+		return os.path.getsize(path) if os.path.exists(path) else None
+
+	@classmethod
+	def _write_outputs(cls, panel, outputs, overwrite_fn):
+		"""Writes all files, or none. Returns "" if the user cancelled, else a message. Raises ValueError on failure."""
+		in_image = bool(panel.get("is_in_container"))
+		freed, replace = 0, set()
+		for name, _ in outputs:
+			old = cls._existing_size(panel, name)
+			if old is not None:
+				if not overwrite_fn or overwrite_fn(name) != "REPLACE":
+					return ""
+				replace.add(name)
+				freed += old
+		size = lambda data: (len(data) + 253) // 254 * 254 if in_image else len(data)
+		needed, free = sum(size(data) for _, data in outputs), ImageCreatorEngine.get_available_free_bytes(panel) + freed
+		if needed > free:
+			if in_image:
+				raise ValueError(f"Not enough room: {needed // 254} blocks needed, {free // 254} free. Nothing was written.")
+			raise ValueError(f"Not enough room: {needed:,} bytes needed, {free:,} free. Nothing was written.")
+
+		written = []
+		try:
+			for name, data in outputs:
+				if in_image:
+					handler = panel["vfs_handler"]
+					if name in replace:
+						handler.check_target_for_duplicate_filename(name, force_replace=True)
+					ok, message = handler.write_file(name, data, "PRG")
+					if not ok:
+						raise ValueError(message)
+					written.append(name)
+				else:
+					path = os.path.join(panel["current_path"], name)
+					written.append(name)
+					with open(path, "wb") as f_out:
+						f_out.write(data)
+		except (OSError, ValueError) as err:
+			for name in written:
+				try:
+					if in_image:
+						panel["vfs_handler"].check_target_for_duplicate_filename(name, force_replace=True)
+					else:
+						os.remove(os.path.join(panel["current_path"], name))
+				except (OSError, ValueError):
+					pass
+			text = getattr(err, "strerror", None) or str(err)
+			raise ValueError(f"Could not write the file: {text}") from None
+		names = f"'{outputs[0][0]}'" if len(outputs) == 1 else f"'{outputs[0][0]}' to '{outputs[-1][0]}'"
+		total = sum((len(data) + 253) // 254 for _, data in outputs)
+		return f"SUCCESS: Created {names} ({total} blocks)."
+
+	@classmethod
+	def create(cls, app_state, target_side, key, name, overwrite_fn=None, confirm_fn=None, progress_fn=None):
+		"""Makes the archive. Returns (done, message)."""
+		target, source = app_state[target_side], app_state[cls.other_side(target_side)]
+		name = str(name or "").strip()
+		if not name:
+			return False, "ERROR: Enter a name for the archive."
+		longest = cls.max_name_length(key, target)
+		if len(name) > longest:
+			return False, f"ERROR: The name can have {longest} characters at most for this type."
+		row = next(row for row in cls.get_dialog(app_state, target_side)["rows"] if row["key"] == key)
+		if not row["enabled"]:
+			return False, f"ERROR: {row['note']}"
+
+		note = ""
+		try:
+			if key in cls.ZIPCODE_PREFIX:
+				if progress_fn:
+					progress_fn(1, 1, "reading the disk")
+				tracks = cls._read_disk(source["vfs_handler"])
+				parts, lost = (cls.build_zipcode_4pack if key == "ZC4" else cls.build_zipcode_sixpack)(tracks)
+				if lost:
+					shown = ", ".join(lost[:6]) + (f" and {len(lost) - 6} more" if len(lost) > 6 else "")
+					if not confirm_fn or not confirm_fn(f"Warning: some data might be lost. Zip-Code can't keep: {shown}. Make the archive anyway?"):
+						return False, "Create Archive cancelled."
+					note = " Some data might be lost."
+				bang = cls.ZIPCODE_PREFIX[key][1:]
+				outputs = [(f"{index}{bang}{name}", part) for index, part in enumerate(parts, start=1)]
+				if not target.get("is_in_container"):
+					respect = ConfigurationManager.load_application_settings().get("respect_cbm_extensions", True)
+					outputs = [(FileCopyEngine.sanitize_for_host_os(out_name, "PRG", respect), part) for out_name, part in outputs]
+			else:
+				files = cls._load_files(source, cls.get_source_items(app_state, target_side), progress_fn, native_geos=key == "WR3")
+				if key == "LNX":
+					data = cls.build_lnx(files)
+				elif key == "LBR":
+					data = cls.build_lbr(files)
+				else:
+					builder = {"ARC": cls.build_arc, "LHA": cls.build_lha, "SFX": cls.build_sfx, "WR3": cls.build_wr3}[key]
+					data = builder(files, progress_fn)
+				ext = next(ext for fmt, ext, _, _ in cls.FORMATS if fmt == key)
+				outputs = [(name if name.lower().endswith(ext) else name + ext, data)]
+			message = cls._write_outputs(target, outputs, overwrite_fn)
+		except ValueError as err:
+			return False, f"ERROR: {err}"
+		if not message:
+			return False, "Create Archive cancelled."
+		for item in source.get("file_list", []):
+			item.pop("selected", None)
+		FileCopyEngine.refresh_after_host_change(app_state, target_side)
+		return True, message + note
+
+# ----------------------------------------------------------------------------
+# MODULE: src/07_app_runtime/12_program_view_engine.py
+# ----------------------------------------------------------------------------
+
+class ProgramViewEngine:
+	"""The BASIC and machine language views of the file viewer, and the files made from them. Both screen modes use it."""
+	MODES = ("BASIC_LIST", "ML_LIST")
+	MAX_LISTING = 1024 * 1024
+	TEXT_CODES = ("ASCII", "PETSCII", "Screen codes") # Ways to read the bytes next to the machine language as text
+
+	@staticmethod
+	def program(v_ctx):
+		"""Returns what BasicProgram found in the file being viewed."""
+		if "program" not in v_ctx:
+			v_ctx["program"] = BasicProgram.find(v_ctx.get("payload", b""))
+		return v_ctx["program"]
+
+	@classmethod
+	def summary(cls, v_ctx, short=False):
+		"""Says in one line if the file has BASIC, machine language after it, or neither."""
+		found = cls.program(v_ctx)
+		count = len(found["lines"])
+		if found["kind"] == "NONE":
+			start = f" It would load at ${found['load']:04X}." if found["load"] is not None else ""
+			return f"Loads at ${found['load']:04X}, no BASIC" if short and start else f"No BASIC found in this file.{start}"
+		text = f"BASIC, {count} line{'s' if count != 1 else ''}, loads at ${found['load']:04X}"
+		if short and found["kind"] == "MIX":
+			return f"BASIC + M/L, {count} line{'s' if count != 1 else ''}, loads at ${found['load']:04X}"
+		if found["kind"] == "MIX":
+			text += f", then {len(found['data']) - found['end']:,} bytes of M/L or data"
+		return text
+
+	@classmethod
+	def open(cls, v_ctx, mode):
+		"""Switches the viewer to one of the two views. Returns a message if that is not possible."""
+		found = cls.program(v_ctx)
+		if mode == "BASIC_LIST":
+			if found["kind"] == "NONE":
+				return "This file has no BASIC program to show."
+		elif found["load"] is None or len(found["data"]) < 3:
+			return "This file is too short to hold machine language."
+		v_ctx["display_mode"], v_ctx["scroll_row"], v_ctx["scroll_col"] = mode, 0, 0
+		return ""
+
+	# ------------------------------------------------------------------ the rows on the screen
+
+	@staticmethod
+	def _wrap(line, width):
+		"""Breaks a long BASIC line at the edge of the screen, but not inside a name in braces."""
+		rows, indent = [], ""
+		while len(indent) + len(line) > width:
+			cut = width - len(indent)
+			opened = line.rfind("{", 0, cut)
+			if opened > 0 and "}" not in line[opened:cut] and "}" in line[cut:]:
+				cut = opened
+			rows.append(indent + line[:cut])
+			line, indent = line[cut:], "      "
+		return rows + [indent + line]
+
+	@classmethod
+	def text_codes(cls, v_ctx, following=False):
+		"""Returns the name of the way the text column is shown, or of the one that comes after it."""
+		return cls.TEXT_CODES[(v_ctx.get("text_codes", 0) + (1 if following else 0)) % len(cls.TEXT_CODES)]
+
+	@classmethod
+	def next_text_codes(cls, v_ctx):
+		v_ctx["text_codes"] = (v_ctx.get("text_codes", 0) + 1) % len(cls.TEXT_CODES)
+
+	@classmethod
+	def _text_table(cls, codes):
+		"""Returns the character to show for each byte. A dot stands for anything that is no letter, digit or sign."""
+		table = [chr(byte) if 32 <= byte <= 126 else "." for byte in range(256)]
+		if codes != "ASCII": # Both as with the lowercase character set, where unshifted letters are small
+			small, capital = "abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+			table = [chr(byte) if 32 <= byte < 64 else "." for byte in range(256)]
+			letters = ((0x41, small), (0x61, capital), (0xC1, capital)) if codes == "PETSCII" else ((0x01, small), (0x41, capital))
+			for start, names in letters:
+				table[start : start + 26] = names
+			signs = 0x40 if codes == "PETSCII" else 0x00
+			table[signs], table[signs + 0x1B], table[signs + 0x1D] = "@", "[", "]"
+			if codes == "PETSCII":
+				table[0xA0] = " "
+			else:
+				table[128:] = table[:128] # The same characters in reverse
+		return table
+
+	@classmethod
+	def rows(cls, v_ctx, width):
+		"""Returns the rows of the view, each as a list of (kind, text). Kinds: N number, B bytes, T text, C comment, A bytes as text."""
+		mode, width = v_ctx["display_mode"], max(20, width)
+		look = (mode, width, v_ctx.get("magazine", True), v_ctx.get("text_codes", 0))
+		if v_ctx.get("program_look") == look: # Kept until something changes, as a large file takes a moment
+			return v_ctx["program_rows"]
+		found, rows = cls.program(v_ctx), []
+		if mode == "BASIC_LIST":
+			for line in BasicProgram.to_text(found, v_ctx.get("magazine", True)):
+				digits = len(line) - len(line.lstrip(" 0123456789"))
+				digits = line.index(" ", len(line) - len(line.lstrip(" "))) if digits else 0
+				for at, part in enumerate(cls._wrap(line, width)):
+					rows.append([("N", part[:digits]), ("T", part[digits:])] if at == 0 else [("T", part)])
+		else:
+			if len(found["data"]) > 0x10002: # More than the whole memory of a C64
+				found = dict(found, data=found["data"][:0x10002])
+				rows.append([("C", "; The file is larger than the memory of a C64. Only the first 64 KB are shown.")])
+			table = cls._text_table(cls.text_codes(v_ctx))
+			for line in Disassembler6502.list_file(found):
+				if line[0] == ";":
+					rows.append([("C", line)])
+				else:
+					text = "".join(table[byte] for byte in bytes.fromhex(line[7:17]))
+					rows.append([("N", line[:7]), ("B", line[7:17]), ("T", f"{line[17:]:<18}"), ("A", text)])
+		v_ctx["program_look"], v_ctx["program_rows"] = look, rows
+		return rows
+
+	@classmethod
+	def style_name(cls, v_ctx):
+		return "Magazine" if v_ctx.get("magazine", True) else "petcat"
+
+	# ------------------------------------------------------------------ export and import
+
+	@classmethod
+	def import_problem(cls, v_ctx):
+		"""Returns why the file can't be turned into a BASIC program, or "". Keeps the program if it can."""
+		if "import_result" not in v_ctx:
+			payload = v_ctx.get("payload", b"")
+			v_ctx["import_result"] = (None, "")
+			if cls.program(v_ctx)["kind"] != "NONE":
+				v_ctx["import_problem"] = "This file already is a BASIC program. Pick a text file with a listing."
+			elif len(payload) > cls.MAX_LISTING:
+				v_ctx["import_problem"] = "This file is too large to be a BASIC listing."
+			else:
+				try:
+					v_ctx["import_result"], v_ctx["import_problem"] = BasicProgram.from_text(payload), ""
+				except ValueError as err:
+					v_ctx["import_problem"] = str(err)
+		return v_ctx["import_problem"]
+
+	@staticmethod
+	def _targets(app_state, export):
+		"""Returns the places a file can be written to: (text, panel). Listings only go to folders on the computer."""
+		first = app_state.get("active_side", "left")
+		targets, folders = [], []
+
+		def add_folder(path, text):
+			if path and os.path.isdir(path) and os.access(path, os.W_OK) and not any(os.path.samefile(path, seen) for seen in folders):
+				folders.append(path)
+				targets.append((text, {"is_in_container": False, "current_path": path}))
+
+		for side in (first, "right" if first == "left" else "left"):
+			panel = app_state[side]
+			if not panel.get("is_in_container"):
+				add_folder(panel.get("current_path", ""), f"{side.upper()} panel")
+			elif not export and ImageCreatorEngine.is_panel_writable(panel):
+				targets.append((f"{side.upper()} panel", panel))
+		for side in (first, "right" if first == "left" else "left"):
+			if app_state[side].get("is_in_container"):
+				add_folder(app_state[side].get("backed_host_path", ""), "Folder of the disk image")
+		return targets
+
+	@classmethod
+	def get_dialog(cls, app_state, v_ctx, export):
+		"""Everything the pop-up shows that asks for the file name."""
+		found = cls.program(v_ctx)
+		name = str(v_ctx.get("file_name", "")).replace("_", " ").strip()
+		name = re.sub(r"\.(prg|p00|bas|txt|seq|usr|lst|asc)$", "", name, flags=re.IGNORECASE)
+		name = "".join(ch for ch in name if ArchiveCreateEngine.is_name_char(ch)).strip().lower() or "program"
+		if export:
+			title, notes = "EXPORT BASIC LISTING TO A TEXT FILE", [f"{len(found['lines'])} lines, {cls.style_name(v_ctx)} style"]
+			if found["kind"] == "MIX":
+				notes.append("Note: only the BASIC is exported, not the M/L or data after it.")
+		else:
+			title, notes = "CONVERT TEXT LISTING TO A BASIC PROGRAM", [v_ctx["import_result"][1]]
+		return {"title": title, "notes": notes, "name": name, "targets": cls._targets(app_state, export), "export": export}
+
+	@staticmethod
+	def name_limit(target, export):
+		return 16 if target[1].get("is_in_container") else 60
+
+	@staticmethod
+	def final_name(name, target, export):
+		"""Adds .txt or .prg on the computer. In a disk image, a program has no extension."""
+		name = name.strip()
+		if export:
+			return name if re.search(r"\.[A-Za-z0-9]{1,4}$", name) else name + ".txt"
+		bare = re.sub(r"\.prg$", "", name, flags=re.IGNORECASE)
+		return bare if target[1].get("is_in_container") else bare + ".prg"
+
+	@classmethod
+	def target_text(cls, target):
+		panel = target[1]
+		if panel.get("is_in_container"):
+			return f"{target[0]}: disk image, {ImageCreatorEngine.get_available_free_bytes(panel) // 254} blocks free"
+		path = panel["current_path"]
+		return f"{target[0]}: {path if len(path) <= 34 else '...' + path[-31:]}"
+
+	@classmethod
+	def save(cls, app_state, v_ctx, export, name, target, overwrite_fn):
+		"""Writes the file. Returns (done, message). An empty message means that it was not to be replaced."""
+		if not name.strip():
+			return False, "ERROR: Enter a name for the file."
+		file_name = cls.final_name(name, target, export)
+		if not file_name or file_name.lower() in (".prg", ".txt"):
+			return False, "ERROR: Enter a name for the file."
+		if len(file_name) > cls.name_limit(target, export) + 4 or target[1].get("is_in_container") and len(file_name) > 16:
+			return False, "ERROR: The name is too long for a disk image (16 characters)."
+		if export:
+			title = str(v_ctx.get("file_name", "")).encode("ascii", "replace").decode("ascii")
+			data = BasicProgram.to_file(cls.program(v_ctx), v_ctx.get("magazine", True), title)
+		else:
+			data = v_ctx["import_result"][0]
+		try:
+			message = ArchiveCreateEngine._write_outputs(target[1], [(file_name, data)], overwrite_fn)
+		except ValueError as err:
+			return False, f"ERROR: {err}"
+		if not message:
+			return False, ""
+		for side in ("left", "right"): # Both panels may show the place where the new file is
+			panel = app_state[side]
+			if panel is target[1] or not panel.get("is_in_container") and not target[1].get("is_in_container") and os.path.isdir(panel.get("current_path", "")) and os.path.samefile(panel["current_path"], target[1]["current_path"]):
+				FileCopyEngine._refresh_panel_view(panel)
+		if export:
+			return True, f"SUCCESS: Exported {len(cls.program(v_ctx)['lines'])} lines to '{file_name}'."
+		return True, f"SUCCESS: Created '{file_name}': {v_ctx['import_result'][1]}."
+
+# ----------------------------------------------------------------------------
+# MODULE: src/07_app_runtime/13_vice_engine.py
+# ----------------------------------------------------------------------------
+
+class ViceEngine:
+	"""Finds the VICE emulator and starts programs and disk images in it. Both screen modes use it."""
+	# Extension: (drive types that can read it, the one to use if the drive in VICE is set to something else)
+	DISKS = {
+		".d64": ((1540, 1541, 1542, 1570, 1571, 1573), 1541), ".g64": ((1540, 1541, 1542, 1570, 1571, 1573), 1541),
+		".d71": ((1571, 1573), 1571), ".d81": ((1581,), 1581), ".d2m": ((2000, 4000), 2000), ".d4m": ((4000,), 4000), ".dhd": ((4844,), 4844),
+	}
+	SIZES = {"D64": 174848, "D71": 349696, "D81": 819200}
+	START_CHOICES = (
+		("C64: attach the disk and start its first program", "x64sc", True),
+		("C64: only attach the disk", "x64sc", False),
+		("C128: attach the disk and start its first program", "x128", True),
+		("C128: only attach the disk", "x128", False),
+	)
+	_running = [] # (process, temporary folder)
+
+	# ------------------------------------------------------------------ settings
+
+	@staticmethod
+	def enabled():
+		return bool(ConfigurationManager.load_application_settings().get("vice_support", False))
+
+	@staticmethod
+	def clean_path(path):
+		return os.path.expanduser(str(path or "").strip().strip('"').strip())
+
+	@classmethod
+	def find(cls, path, name):
+		"""Returns the full path of an emulator, or "". The path can be its folder, the VICE folder or the program itself."""
+		folder = cls.clean_path(path)
+		if not folder:
+			return ""
+		if os.path.isfile(folder):
+			folder = os.path.dirname(os.path.abspath(folder))
+		exe = name + (".exe" if os.name == "nt" else "")
+		places = [(exe,), ("bin", exe)]
+		if sys.platform == "darwin": # Each emulator is an application there, next to or inside the others
+			for start in ((), ("..", "..", "..")):
+				places.append((*start, f"{name}.app", "Contents", "MacOS", name))
+				places.append((*start, "bin", name))
+			places.append(("..", "bin", name)) # x64sc.app itself was picked: in VICE 3.10 the real program is next to it
+			places += [("Contents", "MacOS", name), ("Contents", "Resources", "bin", name), ("VICE.app", "Contents", "Resources", "bin", name)]
+		for place in places:
+			full = os.path.normpath(os.path.join(folder, *place))
+			if os.path.isfile(full) and (os.name == "nt" or os.access(full, os.X_OK)):
+				return full
+		return ""
+
+	@classmethod
+	def status(cls, path):
+		"""Says in one line what is at the path in the settings. Returns (all right, text)."""
+		if not cls.clean_path(path):
+			return False, "No path set. Type it, or browse to x64sc."
+		if not cls.find(path, "x64sc"):
+			return False, "x64sc was not found there."
+		return True, "x64sc and x128 found." if cls.find(path, "x128") else "x64sc found, but no x128."
+
+	@classmethod
+	def browse_start(cls, path):
+		"""Returns the folder where browsing begins."""
+		folder = cls.clean_path(path)
+		if os.path.isfile(folder):
+			folder = os.path.dirname(folder)
+		if os.path.isdir(folder):
+			return os.path.abspath(folder)
+		installed = shutil.which("x64sc")
+		if installed:
+			return os.path.dirname(os.path.abspath(installed))
+		if os.name == "nt":
+			return "DRIVES://"
+		return "/Applications" if sys.platform == "darwin" else os.path.expanduser("~")
+
+	# ------------------------------------------------------------------ what can be started
+
+	@staticmethod
+	def _highlighted(panel):
+		files, at = panel.get("file_list", []), panel.get("highlight_index", 0)
+		return files[at] if 0 <= at < len(files) else None
+
+	@staticmethod
+	def _host_image(handler):
+		"""Returns the path of the file on the computer that a mounted image was read from, or ""."""
+		if getattr(handler, "parent_vfs_handler", None) or getattr(handler, "parent_dhd_handler", None):
+			return ""
+		path = str(getattr(handler, "archive_name", "") or "")
+		return os.path.abspath(path) if path and os.path.isfile(path) else ""
+
+	@classmethod
+	def mounted_disk(cls, panel):
+		"""Returns the disk that a panel is in: name, extension, and path or bytes. None if VICE can't use it."""
+		handler = panel.get("vfs_handler") if panel.get("is_in_container") else None
+		handler = getattr(handler, "cbm_handler", handler) # In CP/M mode, the disk itself
+		while handler is not None:
+			path, kind = cls._host_image(handler), str(getattr(handler, "format_type", "")).upper()
+			ext = os.path.splitext(path)[1].lower()
+			if path and ext in cls.DISKS:
+				return {"name": os.path.basename(path), "ext": ext, "path": path}
+			data = getattr(handler, "payload", b"") or b""
+			if kind == "G64" and bytes(data[:8]) == b"GCR-1541" or kind in cls.SIZES and len(data) >= cls.SIZES[kind]:
+				name = str(getattr(handler, "parent_vfs_name", "") or panel.get("current_path", "")).replace("\\", "/").rstrip("/").split("/")[-1]
+				return {"name": name or "disk", "ext": "." + kind.lower(), "data": handler}
+			# VICE has no drive for a native partition alone, but may have one for the image around it
+			handler = getattr(handler, "parent_dhd_handler", None) or getattr(handler, "parent_vfs_handler", None)
+		return None
+
+	@classmethod
+	def highlighted_disk(cls, panel):
+		"""Returns the highlighted disk image in the same way, or None."""
+		item = cls._highlighted(panel)
+		if not item or item.get("is_directory"):
+			return None
+		name = str(item.get("name", ""))
+		ext = os.path.splitext(name)[1].lower()
+		if ext not in cls.DISKS:
+			return None
+		if panel.get("is_in_container"):
+			return {"name": name, "ext": ext, "item": (panel["vfs_handler"], item.get("vfs_meta") or {})}
+		return {"name": name, "ext": ext, "path": os.path.abspath(os.path.join(panel["current_path"], name))}
+
+	# ------------------------------------------------------------------ starting VICE
+
+	@classmethod
+	def _emulator(cls, name):
+		"""Returns the full path of the emulator. Raises ValueError with what the user can do about it."""
+		path = ConfigurationManager.load_application_settings().get("vice_path", "")
+		found = cls.find(path, name)
+		if not found:
+			raise ValueError(f"{name} was not found. Set the VICE path in Options > Settings.")
+		return found
+
+	@classmethod
+	def _temp_file(cls, name, ext, data):
+		"""Writes a copy for VICE. Returns (path, folder). It is deleted once VICE was closed."""
+		import tempfile
+		folder = tempfile.mkdtemp(prefix="c64_file_explorer_vice_")
+		stem = re.sub(r"[^A-Za-z0-9 ._-]", "_", os.path.splitext(name)[0]).strip(" .") or "file"
+		path = os.path.join(folder, stem[:40] + ext)
+		with open(path, "wb") as f_out:
+			f_out.write(data)
+		return path, folder
+
+	@classmethod
+	def clean_up(cls):
+		"""Deletes the copies made for emulators that were closed since."""
+		for entry in list(cls._running):
+			if entry[0].poll() is not None:
+				if entry[1]:
+					shutil.rmtree(entry[1], ignore_errors=True)
+				cls._running.remove(entry)
+
+	@classmethod
+	def _launch(cls, emulator, options, folder=""):
+		"""Starts VICE on its own, so that it stays open when this program ends."""
+		cls.clean_up()
+		if not getattr(cls, "_undo_at_exit", False):
+			import atexit
+			cls._undo_at_exit = True
+			atexit.register(cls.clean_up)
+		env = dict(os.environ)
+		if getattr(sys, "frozen", False): # VICE must not use the libraries inside the standalone program
+			for key in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"):
+				if env.get(key + "_ORIG"):
+					env[key] = env[key + "_ORIG"]
+				else:
+					env.pop(key, None)
+		how = {"creationflags": 0x00000008 | 0x00000200} if os.name == "nt" else {"start_new_session": True}
+		try:
+			# With +saveres, options such as the drive type do not end up in the user's own VICE settings
+			process = subprocess.Popen(
+				[emulator, "+saveres", *options], cwd=os.path.dirname(emulator), env=env,
+				stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **how,
+			)
+		except OSError as err:
+			if folder:
+				shutil.rmtree(folder, ignore_errors=True)
+			raise ValueError(f"VICE could not be started: {err.strerror or err}") from None
+		cls._running.append((process, folder))
+		try:
+			code = process.wait(0.5)
+		except subprocess.TimeoutExpired:
+			return
+		if code:
+			raise ValueError("VICE stopped right away. Try to start it by itself to see why.")
+
+	@staticmethod
+	def _drive_type(machine):
+		"""Reads which drive 8 the user has in VICE. Their settings are only looked at, never changed."""
+		section, default = ("C64SC", 1542) if machine == "x64sc" else ("C128", 1571)
+		if os.name == "nt":
+			places = [os.path.join(os.environ.get("APPDATA", ""), "vice", "vice.ini")]
+		else:
+			config = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+			places = [os.path.join(config, "vice", "vicerc"), os.path.expanduser("~/Library/Application Support/vice/vicerc")]
+		for place in places:
+			try:
+				with open(place, "r", encoding="utf-8", errors="replace") as f_in:
+					text = f_in.read()
+			except OSError:
+				continue
+			part = re.search(r"^\[" + section + r"\]\s*$(.*?)(?=^\[|\Z)", text, re.MULTILINE | re.DOTALL)
+			value = re.search(r"^Drive8Type=(\d+)", part.group(1), re.MULTILINE) if part else None
+			return int(value.group(1)) if value else default
+		return default
+
+	@classmethod
+	def _drive_options(cls, machine, ext):
+		usable, best = cls.DISKS[ext]
+		return [] if cls._drive_type(machine) in usable else ["-drive8type", str(best)]
+
+	@classmethod
+	def _close_panels(cls, app_state, path):
+		"""Steps out of an image that VICE may write to. A panel would keep showing, and saving, the old content."""
+		closed = False
+		for side in ("left", "right"):
+			panel = app_state[side]
+			root = panel.get("vfs_handler") if panel.get("is_in_container") else None
+			while root is not None:
+				outer = getattr(root, "parent_dhd_handler", None) or getattr(root, "parent_vfs_handler", None)
+				if outer is None:
+					break
+				root = outer
+			used = cls._host_image(root) if root is not None else ""
+			if not used or not os.path.samefile(used, path):
+				continue
+			folder = os.path.dirname(used)
+			panel.update(
+				current_path=folder, backed_host_path=folder, is_in_container=False, read_only_container=False, no_sector_editor=False,
+				vfs_handler=None, disk_label_msg=None, active_partition_prefix="", top_visible_row=0,
+				file_list=HostSystemScanner.scan_directory(folder), free_space_msg=TUIController.get_host_free_space_string(folder),
+			)
+			names = [item.get("name") for item in panel["file_list"]]
+			panel["highlight_index"] = names.index(os.path.basename(used)) if os.path.basename(used) in names else 0
+			closed = True
+		return closed
+
+	@classmethod
+	def disk_notes(cls, app_state, disk):
+		"""Returns what the user should know before the disk is started, for the pop-up."""
+		if "path" not in disk:
+			return "VICE gets a copy of this disk, because it is inside another file. Changes made in VICE are not kept."
+		if any(app_state[side].get("is_in_container") for side in ("left", "right")):
+			return "VICE can write to this disk. If it is open in a panel, it is closed there first."
+		return "VICE can write to this disk. Close VICE before you change the disk here."
+
+	@classmethod
+	def open_disk(cls, app_state, disk, machine, start):
+		"""Starts VICE with a disk in drive 8. Returns a message."""
+		try:
+			emulator, folder, note = cls._emulator(machine), "", ""
+			if "path" in disk:
+				path = disk["path"]
+				if cls._close_panels(app_state, path):
+					note = " The disk was closed here, so that VICE can use it."
+			else:
+				if "item" in disk:
+					data = disk["item"][0].extract_file_bytes(disk["item"][1])
+				else:
+					data = disk["data"].payload
+				path, folder = cls._temp_file(disk["name"], disk["ext"], bytes(data))
+				note = " It is a copy, changes are not kept."
+			cls._launch(emulator, cls._drive_options(machine, disk["ext"]) + ["-attach8rw", "-autostart" if start else "-8", path], folder)
+		except (OSError, ValueError) as err:
+			return f"ERROR: {err}"
+		return f"SUCCESS: Opened '{disk['name']}' in {machine}.{note}"
+
+	@classmethod
+	def run_file(cls, app_state, side):
+		"""Runs the highlighted program. Returns a message."""
+		panel = app_state[side]
+		item = cls._highlighted(panel)
+		if not item or item.get("is_directory") or item.get("name") in ("..", "SYSTEM"):
+			return "ALERT: Highlight a program or a disk image first."
+		name, inside = str(item.get("name", "")), bool(panel.get("is_in_container"))
+		ext = os.path.splitext(name)[1].lower()
+		try:
+			if not inside:
+				path = os.path.abspath(os.path.join(panel["current_path"], name))
+				if ext in (".t64", ".tap", ".crt"):
+					cls._launch(cls._emulator("x64sc"), ["-cartcrt" if ext == ".crt" else "-autostart", path])
+					return f"SUCCESS: Started '{name}' in x64sc."
+				if os.path.getsize(path) > 0x10100:
+					return "ALERT: This file is not a program that VICE can run."
+				with open(path, "rb") as f_in:
+					data = f_in.read()
+				if ext not in (".prg", ".p00") and BasicProgram.find(data)["kind"] == "NONE":
+					return "ALERT: This file is not a program that VICE can run."
+			else:
+				kind = re.sub(r"[^A-Z]", "", str(item.get("type_display", "")).upper())
+				if kind and kind != "PRG":
+					return "ALERT: Only PRG files can be run."
+				data = bytes(panel["vfs_handler"].extract_file_bytes(item.get("vfs_meta") or {}))
+				if len(data) < 3 or len(data) > 0x10002:
+					return "ALERT: This file is not a program that VICE can run."
+			found = BasicProgram.find(data)
+			machine = "x128" if found["load"] in (0x1C01, 0x4001) else "x64sc"
+			emulator, options, folder, note = cls._emulator(machine), [], "", ""
+			if not inside:
+				if ext not in (".prg", ".p00"): # VICE goes by the extension
+					path, folder = cls._temp_file(name, ".prg", data)
+				options = ["-autostart", path]
+			else:
+				handler = panel["vfs_handler"]
+				image = cls._host_image(handler)
+				disk_ext = os.path.splitext(image)[1].lower()
+				if disk_ext in (".d64", ".g64", ".d71", ".d81"):
+					# The disk stays open here, so VICE must not write to it
+					options = cls._drive_options(machine, disk_ext) + ["-attach8ro"]
+					note = " Its disk is in drive 8, write-protected."
+					slot = bytes((item.get("vfs_meta") or {}).get("raw_slot") or b"")
+					raw_name = slot[3:19].split(b"\xa0")[0]
+					if re.fullmatch(rb"[A-Z0-9 .+!#&'()/-]+", raw_name) and not getattr(handler, "directory_history_stack", None):
+						options += ["-autostart", f"{image}:{raw_name.decode('ascii').lower()}"]
+					else: # A name that can't be typed in: put the program into memory, with the disk in the drive
+						path, folder = cls._temp_file(name, ".prg", data)
+						options += ["-8", image, "-autostartprgmode", "1", "-autostart", path]
+				else:
+					path, folder = cls._temp_file(name, ".prg", data)
+					options = ["-autostart", path]
+			if found["kind"] == "NONE":
+				note += f" It has no BASIC line to start it, and loads at ${found['load']:04X}."
+			cls._launch(emulator, options, folder)
+		except (OSError, ValueError) as err:
+			return f"ERROR: {err}"
+		return f"SUCCESS: Started '{name}' in {machine}.{note}"
+
+
+class ViceBrowser:
+	"""The list of folders in which the user looks for x64sc."""
+	def __init__(self, path):
+		self.entries, self.at = [], 0
+		self.go(path)
+
+	def go(self, path, highlight=""):
+		"""Shows a folder. Returns a message if it can't be read."""
+		entries, message = [], ""
+		if path == "DRIVES://":
+			entries = [(item["name"], "FOLDER", item["name"]) for item in HostSystemScanner.list_windows_drives()]
+		else:
+			try:
+				names = sorted(os.listdir(path), key=str.lower)
+			except OSError as err:
+				return f"Can't open this folder: {err.strerror or err}"
+			if ViceEngine.find(path, "x64sc"):
+				entries.append(("[ Use this folder, x64sc is here ]", "USE", path))
+			parent = os.path.dirname(path)
+			if parent != path or os.name == "nt":
+				entries.append(("..", "FOLDER", parent if parent != path else "DRIVES://"))
+			for name in names:
+				full = os.path.join(path, name)
+				if re.fullmatch(r"x(64sc|128)(\.exe|\.app)?", name, re.IGNORECASE):
+					entries.append((name, "USE", path))
+				elif os.path.isdir(full) and not name.startswith((".", "$")):
+					entries.append((name + os.sep, "FOLDER", full))
+		self.path, self.entries = path, entries
+		self.at = next((at for at, entry in enumerate(entries) if highlight and entry[2] == highlight), 0)
+		return message
+
+	def move(self, step):
+		self.at = max(0, min(len(self.entries) - 1, self.at + step))
+
+	def title(self, width):
+		path = "This computer" if self.path == "DRIVES://" else self.path
+		return path if len(path) <= width else "..." + path[3 - width:]
+
+	def visible(self, height):
+		"""Returns the first entry on the screen, and the entries that fit."""
+		top = max(0, min(self.at - height // 2, len(self.entries) - height))
+		return top, self.entries[top : top + height]
+
+	def choose(self):
+		"""Opens the highlighted folder, or picks it. Returns (picked path or "", message)."""
+		if not self.entries:
+			return "", ""
+		label, kind, path = self.entries[self.at]
+		if kind == "USE":
+			return path, "" if ViceEngine.find(path, "x64sc") else "x64sc is not in this folder."
+		return "", self.go(path, self.path if label == ".." else "")
+
+	def up(self):
+		if self.path != "DRIVES://":
+			parent = os.path.dirname(self.path)
+			if parent != self.path or os.name == "nt":
+				return self.go(parent if parent != self.path else "DRIVES://", self.path)
+		return ""
+
+# ----------------------------------------------------------------------------
+# MODULE: src/07_app_runtime/14_recovery_engine.py
+# ----------------------------------------------------------------------------
+
+# Repairs damaged .d2m, .d4m and .dhd images. The image itself is only read: everything goes to a copy.
+REC_SECTOR = 256
+REC_BLOCK = 512  # CMD partition tables count in blocks of 512 bytes
+REC_NAT, REC_P41, REC_P71, REC_P81, REC_CPM = 1, 2, 3, 4, 5
+REC_TYPE_NAMES = {REC_NAT: "NAT", REC_P41: "1541", REC_P71: "1571", REC_P81: "1581", REC_CPM: "1581 CP/M", 6: "PRINT BUFFER", 7: "FOREIGN"}
+REC_EMULATED_BLOCKS = {REC_P41: 342, REC_P71: 684, REC_P81: 1600, REC_CPM: 1600}
+REC_REAL_BLOCKS = {REC_P41: (342,), REC_P71: (683, 684), REC_P81: (1600,), REC_CPM: (1600,)}  # what is found in real partition tables
+REC_IMAGE_BYTES = {REC_P41: 174848, REC_P71: 349696, REC_P81: 819200, REC_CPM: 819200}
+REC_EXTENSIONS = {REC_NAT: ".dnp", REC_P41: ".d64", REC_P71: ".d71", REC_P81: ".d81", REC_CPM: ".d81"}
+REC_HEADER_SECTOR = {REC_NAT: 1, REC_P41: 357, REC_P71: 357, REC_P81: 1560, REC_CPM: 1560}
+REC_FD_LAYOUT = {"D2M": (1658880, 0x190000, 3200), "D4M": (3317760, 0x320000, 6400)}  # image size, system area, blocks
+REC_TABLE_PAGES = {"D2M": 4, "D4M": 4, "DHD": 32}
+REC_TABLE_EXTENSIONS = {"D2M": ".2PT", "D4M": ".4PT", "DHD": ".HPT"}
+REC_HD_CODE = b"\x8D\x03\x88\x8E\x02\x88\xEA\x60"
+REC_NEAR = 1 << 20   # a partition is looked for this far from where the table says it is
+REC_SNAP = 1 << 14   # a smaller gap or overlap between two partitions means that bytes were added or lost
+
+class RecoveryError(ValueError):
+	pass
+
+def rec_petscii_text(raw):
+	"""A CBM name as plain text. Both kinds of PETSCII capital letters are kept."""
+	out = ""
+	for byte in raw:
+		if byte in (0x00, 0xA0):
+			out += " "
+		elif 0xC1 <= byte <= 0xDA:
+			out += chr(byte - 0x80)
+		elif 0x61 <= byte <= 0x7A:
+			out += chr(byte - 0x20)
+		else:
+			out += chr(byte) if 32 <= byte <= 0x5F else "?"
+	return out.rstrip()
+
+def rec_safe_filename(text):
+	return "".join(c if c.isalnum() or c in " ._-+()!" else "_" for c in text).strip(" .") or "unnamed"
+
+def rec_load_image(path):
+	"""Maps an image read-only, so that hard drive images of several GB work too."""
+	import mmap
+	if os.path.getsize(path) == 0:
+		raise RecoveryError("This file is empty.")
+	with open(path, "rb") as f_in:
+		return mmap.mmap(f_in.fileno(), 0, access=mmap.ACCESS_READ)
+
+def rec_close_image(data):
+	if hasattr(data, "close"):
+		data.close()
+
+# VOLUMES: one partition or stand-alone disk image
+def rec_sectors_41(track):
+	return 21 if track < 18 else 19 if track < 25 else 18 if track < 31 else 17
+
+class RecoveryVolume:
+	"""Reads the file system of one partition. read(offset) returns the 256 bytes at that offset inside of it."""
+	BASE_41 = [0]
+	for _track in range(1, 36):
+		BASE_41.append(BASE_41[-1] + (21 if _track < 18 else 19 if _track < 25 else 18 if _track < 31 else 17))
+
+	def __init__(self, kind, size, read, write=None):
+		self.kind, self.size, self._read = REC_P81 if kind == REC_CPM else kind, size, read
+		self._write = write
+		self.tracks = {REC_P41: 35, REC_P71: 70, REC_P81: 80}.get(self.kind) or min(255, size // 65536)
+
+	def sectors_in(self, track):
+		if self.kind == REC_NAT:
+			return 256
+		return 40 if self.kind == REC_P81 else rec_sectors_41(track - 35 if track > 35 else track)
+
+	def index(self, track, sector):
+		"""The number of a sector, or -1 if there is no such sector."""
+		if not 1 <= track <= self.tracks or sector >= self.sectors_in(track):
+			return -1
+		if self.kind == REC_NAT:
+			return (track - 1) * 256 + sector
+		if self.kind == REC_P81:
+			return (track - 1) * 40 + sector
+		return self.BASE_41[track - 1] + sector if track <= 35 else 683 + self.BASE_41[track - 36] + sector
+
+	def position(self, index):
+		"""The track and sector of a sector number."""
+		if self.kind == REC_NAT:
+			return index // 256 + 1, index % 256
+		if self.kind == REC_P81:
+			return index // 40 + 1, index % 40
+		side = 35 if index >= 683 else 0
+		index -= 683 if side else 0
+		track = next(t for t in range(1, 36) if index < self.BASE_41[t])
+		return track + side, index - self.BASE_41[track - 1]
+
+	@property
+	def count(self):
+		return {REC_P41: 683, REC_P71: 1366, REC_P81: 3200}.get(self.kind) or self.tracks * 256
+
+	def read(self, track, sector):
+		index = self.index(track, sector)
+		data = self._read(index * REC_SECTOR) if index >= 0 else b""
+		return data if len(data) == REC_SECTOR else None
+
+	def chain(self, track, sector, limit=70000):
+		"""Follows a chain. Returns (sectors, True if it ends properly)."""
+		out, seen = [], set()
+		while track:
+			data = self.read(track, sector)
+			if data is None or (track, sector) in seen or len(out) >= limit:
+				return out, False
+			seen.add((track, sector))
+			out.append((track, sector))
+			track, sector = data[0], data[1]
+		return out, bool(out)
+
+	def data_of(self, chain):
+		out = bytearray()
+		for number, place in enumerate(chain):
+			data = self.read(*place)
+			out += data[2:] if number + 1 < len(chain) or data[0] else data[2 : data[1] + 1]
+		return bytes(out)
+
+	# --- DIRECTORIES -----------------------------------------------------------------------------
+	def directory_start(self):
+		if self.kind in (REC_P41, REC_P71):
+			return 18, 1
+		if self.kind == REC_P81:
+			return 40, 3
+		header = self.read(1, 1)
+		return (header[0], header[1]) if header and self.index(header[0], header[1]) > 33 else (1, 34)
+
+	def system_sectors(self):
+		if self.kind == REC_NAT:
+			return {(1, s) for s in range(34)}
+		if self.kind == REC_P81:
+			return {(40, 0), (40, 1), (40, 2)}
+		return {(18, 0)} | ({(53, s) for s in range(19)} if self.kind == REC_P71 else set())
+
+	def is_folder_header(self, track, sector):
+		data = self.read(track, sector)
+		return bool(data) and data[2] == 0x48 and data[32] == track and data[33] == sector and self.index(data[0], data[1]) >= 0
+
+	def slots(self, track, sector):
+		"""All directory entries of one directory, also the scratched ones: (track, sector, offset, 30 bytes)."""
+		for place in self.chain(track, sector)[0]:
+			data = self.read(*place)
+			for offset in range(2, 256, 32):
+				yield place[0], place[1], offset, data[offset : offset + 30]
+
+	def walk(self):
+		"""Goes through the whole directory tree. Sets files, folders, used (sectors) and scratched."""
+		self.files, self.folders, self.scratched = [], [], []
+		self.used = {self.index(*place) for place in self.system_sectors()}
+		todo, seen = [("", self.directory_start())], set()
+		while todo:
+			path, start = todo.pop()
+			if start in seen:
+				continue
+			seen.add(start)
+			self.used.update(self.index(*place) for place in self.chain(*start)[0])
+			for track, sector, offset, slot in self.slots(*start):
+				name, kind = rec_petscii_text(slot[3:19]), slot[0] & 0x0F
+				entry = {"path": path, "name": name, "slot": bytes(slot), "place": (track, sector, offset)}
+				if slot[0] == 0:
+					if self.index(slot[1], slot[2]) >= 0 and slot[1] and slot[3] not in (0, 0xA0):
+						self.scratched.append(entry)
+				elif kind == 6 and self.kind == REC_NAT:
+					if self.is_folder_header(slot[1], slot[2]):
+						self.used.add(self.index(slot[1], slot[2]))
+						header = self.read(slot[1], slot[2])
+						self.folders.append(entry)
+						todo.append((f"{path}{name}/", (header[0], header[1])))
+					else:
+						self.files.append({**entry, "ok": False, "sectors": []})
+				elif kind == 5 and self.kind == REC_P81:
+					first, size = self.index(slot[1], slot[2]), slot[28] + slot[29] * 256
+					if first >= 0:
+						self.used.update(range(first, min(first + size, self.count)))
+					self.files.append({**entry, "ok": 0 <= first and first + size <= self.count, "sectors": []})
+				else:
+					sectors, ok = self.file_sectors(slot)
+					self.used.update(self.index(*place) for place in sectors)
+					self.files.append({**entry, "ok": ok, "sectors": sectors})
+		return self
+
+	def file_sectors(self, slot):
+		"""All sectors of a file, and True if the file is complete."""
+		sectors, ok = self.chain(slot[1], slot[2])
+		kind, structure = slot[0] & 0x0F, slot[21]
+		is_geos = kind != 4 and slot[19] and (structure or slot[22])
+		if is_geos:
+			info = self.read(slot[19], slot[20])
+			is_geos = info is not None and info[2:5] == b"\x03\x15\xBF"
+		if is_geos or (kind == 4 and slot[19]):
+			extra, extra_ok = self.chain(slot[19], slot[20])
+			sectors, ok = sectors + extra, ok and extra_ok
+		if is_geos and structure == 1 and sectors:
+			index = self.read(slot[1], slot[2])
+			for offset in range(2, 256, 2):
+				if index[offset]:
+					extra, extra_ok = self.chain(index[offset], index[offset + 1])
+					sectors, ok = sectors + extra, ok and extra_ok
+		blocks = slot[28] + slot[29] * 256
+		return sectors, ok and (not blocks or blocks == len(sectors))
+
+	def file_data(self, entry):
+		"""The content of a file for the PC, and the extension for its name."""
+		slot, kind = entry["slot"], entry["slot"][0] & 0x0F
+		if kind == 4:
+			data = self.data_of(self.chain(slot[1], slot[2])[0])
+			return b"C64File\x00" + bytes(slot[3:19]).rstrip(b"\xA0").ljust(17, b"\x00") + bytes((slot[21],)) + data, ".r00"
+		converted = rec_geos_file(self, slot)
+		if converted:
+			return converted, ".cvt"
+		return self.data_of(entry["sectors"]), {1: ".seq", 3: ".usr"}.get(kind, ".prg")
+
+	# --- WRITING: only used to put lost files back into a repaired copy ---------------------------
+	def change(self, track, sector, offset, new_bytes):
+		data = bytearray(self.read(track, sector))
+		data[offset : offset + len(new_bytes)] = new_bytes
+		self._write(self.index(track, sector) * REC_SECTOR, bytes(data))
+
+	def _bam_place(self, track, sector):
+		"""Where the BAM bit of a sector is (track, sector, byte, bit mask), and where the counter of its track is."""
+		if self.kind == REC_NAT:
+			position = track * 32 + sector // 8
+			return (1, 2 + position // 256, position % 256, 0x80 >> sector % 8), None
+		if self.kind == REC_P81:
+			place, entry = (40, 1 if track <= 40 else 2), 16 + (track - 1) % 40 * 6
+			return (*place, entry + 1 + sector // 8, 1 << sector % 8), (*place, entry)
+		if track <= 35:
+			return (18, 0, track * 4 + 1 + sector // 8, 1 << sector % 8), (18, 0, track * 4)
+		return (53, 0, (track - 36) * 3 + sector // 8, 1 << sector % 8), (18, 0, 0xDD + track - 36)
+
+	def is_free(self, track, sector):
+		bam_track, bam_sector, byte, mask = self._bam_place(track, sector)[0]
+		return bool(self.read(bam_track, bam_sector)[byte] & mask)
+
+	def allocate(self, places):
+		for place in places:
+			(track, sector, byte, mask), counter = self._bam_place(*place)
+			value = self.read(track, sector)[byte]
+			if value & mask:
+				self.change(track, sector, byte, bytes((value & ~mask,)))
+				if counter:
+					count = self.read(counter[0], counter[1])[counter[2]]
+					self.change(*counter, bytes((max(0, count - 1),)))
+
+	def _free_slot(self):
+		"""A free place in the main directory. The directory is made longer if it is full."""
+		start = self.directory_start()
+		slots = list(self.slots(*start))
+		if not self.chain(*start)[1]:
+			raise RecoveryError("The directory of this partition is damaged. Save the files to a folder instead.")
+		for track, sector, offset, slot in slots:
+			if not any(slot):
+				return track, sector, offset
+		last = self.chain(*start)[0][-1]
+		tracks = range(1, self.tracks + 1) if self.kind == REC_NAT else [start[0]]
+		for place in ((t, s) for t in tracks for s in range(self.sectors_in(t))):
+			if self.is_free(*place) and self.index(*place) not in self.used:
+				self.allocate([place])
+				self.change(*place, 0, b"\x00\xFF" + bytes(254))
+				self.change(*last, 0, bytes(place))
+				return (*place, 2)
+		for track, sector, offset, slot in slots:  # no room: use the place of a deleted file
+			if slot[0] == 0:
+				return track, sector, offset
+		raise RecoveryError("The directory is full. Save the files to a folder instead.")
+
+	def put_back(self, item):
+		"""Makes a lost file or folder visible in the directory again and protects its sectors in the BAM."""
+		self.walk()
+		names = {bytes(entry["slot"][3:19]) for entry in self.files + self.folders if not entry["path"]}
+
+		def add(slot, place=None):
+			slot, number = bytearray(slot), 2
+			base = bytes(slot[3:19]).rstrip(b"\xA0")
+			while bytes(slot[3:19]) in names and place is None:
+				slot[3:19] = (base[:13] + b"/%d" % number)[:16].ljust(16, b"\xA0")
+				number += 1
+			names.add(bytes(slot[3:19]))
+			track, sector, offset = place or self._free_slot()
+			self.change(track, sector, offset, slot)
+			return track, sector, offset
+
+		if item["what"] == "scratched":
+			self.allocate(item["sectors"])
+			add(item["slot"], item["place"])
+		elif item["what"] == "chain":
+			if not item["ok"]:  # the chain breaks off: the file ends at the last sector that is left
+				self.change(*item["sectors"][-1], 0, b"\x00\xFF")
+			self.allocate(item["sectors"])
+			add(item["slot"])
+		else:
+			self.allocate(item["sectors"])
+			for entry in item["files"]:
+				self.allocate(entry["sectors"])
+			if item["start"]:
+				slot = bytearray(30)
+				slot[0], slot[1:3], slot[3:19], slot[28] = 0x86, bytes(item["start"]), item["raw_name"], 1
+				place = add(slot)
+				# The header of a folder knows its parent header and where its directory entry is
+				self.change(*item["start"], 34, bytes((1, 1, *place)))
+			else:
+				for entry in item["files"]:
+					add(entry["slot"])
+
+	# --- LOST FILES ------------------------------------------------------------------------------
+	@staticmethod
+	def _is_blank(data):
+		return len(set(data[2:])) <= 1
+
+	def find_lost(self):
+		"""Finds what no directory knows any more. Returns scratched files, folders and file chains without a name."""
+		self.walk()
+		taken, found = set(self.used), []
+
+		def claim(places):
+			numbers = [self.index(*place) for place in places]
+			if any(number in taken for number in numbers):
+				return False
+			taken.update(numbers)
+			return True
+
+		if self.kind == REC_NAT:
+			for number in range(self.count):
+				track, sector = self.position(number)
+				if number in taken or not self.is_folder_header(track, sector):
+					continue
+				header = self.read(track, sector)
+				inside, ok = self.chain(header[0], header[1])
+				if ok and claim([(track, sector)] + inside):
+					files, inner, folders = [], [(track, sector)] + inside, [("", (header[0], header[1]))]
+					while folders:
+						path, start = folders.pop()
+						for _, _, _, slot in self.slots(*start):
+							if slot[0] & 0x0F == 6 and self.is_folder_header(slot[1], slot[2]):
+								sub = self.read(slot[1], slot[2])
+								part = [(slot[1], slot[2])] + self.chain(sub[0], sub[1])[0]
+								if claim(part):
+									inner += part
+									folders.append((f"{path}{rec_petscii_text(slot[3:19])}/", (sub[0], sub[1])))
+							elif slot[0]:
+								sectors, good = self.file_sectors(slot)
+								if claim(sectors):
+									files.append({"path": path, "name": rec_petscii_text(slot[3:19]), "slot": bytes(slot), "sectors": sectors, "ok": good})
+					found.append({"what": "folder", "name": rec_petscii_text(header[4:20]), "raw_name": bytes(header[4:20]), "start": (track, sector), "files": files, "sectors": inner, "ok": True})
+
+		# Directory sectors that no directory leads to any more, for example because a link was destroyed
+		orphans = {}
+		for number in range(self.count):
+			if number not in taken:
+				data = self.read(*self.position(number))
+				if data and self._is_directory(data):
+					orphans[number] = self.index(data[0], data[1]) if data[0] else None
+		for number in sorted(set(orphans) - set(orphans.values())):
+			files, inside, here = [], [], number
+			while here in orphans and here not in inside:
+				inside.append(here)
+				here = orphans[here]
+			for here in inside:
+				data = self.read(*self.position(here))
+				for offset in range(2, 256, 32):
+					slot = data[offset : offset + 30]
+					if slot[0] & 0x80 and slot[0] & 0x0F in (1, 2, 3, 4):
+						sectors, ok = self.file_sectors(slot)
+						if ok and claim(sectors):
+							files.append({"path": "", "name": rec_petscii_text(slot[3:19]), "slot": bytes(slot), "sectors": sectors, "ok": True})
+			if files:
+				claim([self.position(n) for n in inside])
+				track, sector = self.position(number)
+				name = f"DIR T{track} S{sector}"
+				found.append({"what": "folder", "name": name, "raw_name": name.encode().ljust(16, b"\xA0"), "start": None, "files": files, "sectors": [], "ok": True})
+
+		for entry in self.scratched:
+			slot = bytearray(entry["slot"])
+			slot[0] = 0x82
+			if slot[19] and slot[21]:  # the type is erased, but only REL files have side sectors and a record length
+				info = self.read(slot[19], slot[20])
+				slot[0] = 0x83 if info and info[2:5] == b"\x03\x15\xBF" else 0x84
+			sectors, ok = self.file_sectors(slot)
+			if not ok or not claim(sectors):
+				continue
+			if slot[0] != 0x84:
+				slot[0] = 0x83 if slot[21] or slot[22] else 0x82 if self._looks_like_prg(sectors) else 0x81
+			found.append({**entry, "what": "scratched", "slot": bytes(slot), "sectors": sectors, "ok": True})
+
+		# Chains that nothing points to. A chain starts at a sector that no other free sector links to
+		links, targets = {}, set()
+		for number in range(self.count):
+			if number in taken:
+				continue
+			data = self.read(*self.position(number))
+			if data is None or self._is_blank(data) or data[2:5] == b"\x03\x15\xBF" or self._is_directory(data):
+				continue
+			target = self.index(data[0], data[1]) if data[0] else None
+			if target == -1 or target == number or (target is None and data[1] < 2):
+				continue
+			links[number] = target
+			if target is not None:
+				targets.add(target)
+		for number in sorted(links):
+			if number in targets or number in taken:
+				continue
+			chain, here = [], number
+			while here in links and here not in taken and here not in chain:
+				chain.append(here)
+				here = links[here]
+			taken.update(chain)
+			sectors = [self.position(n) for n in chain]
+			ok = here is None
+			if ok or len(chain) >= 3:
+				found.append({"what": "chain", "name": f"LOST T{sectors[0][0]} S{sectors[0][1]}", "path": "", "sectors": sectors, "ok": ok,
+					"slot": self._new_slot(sectors, f"LOST T{sectors[0][0]} S{sectors[0][1]}")})
+		return found
+
+	def _is_directory(self, data):
+		slots = [data[i : i + 30] for i in range(2, 256, 32)]
+		return any(slot[0] & 0x80 for slot in slots) and all(slot[0] == 0 or self.good_slot(slot) for slot in slots)
+
+	def is_empty_directory(self, data):
+		return data[0] == 0 and data[1] in (0, 0xFF) and not any(data[2:])
+
+	def good_slot(self, slot):
+		"""True if this looks like a directory entry."""
+		name = bytes(slot[3:19]).rstrip(b"\xA0")
+		return slot[0] & 0x0F <= 6 and slot[0] & 0x30 == 0 and (slot[0] & 0x0F == 0 or slot[1] > 0) and self.index(slot[1], slot[2]) >= 0 and 0 not in name and slot[28] + slot[29] * 256 <= self.count
+
+	def _looks_like_prg(self, sectors):
+		first = self.read(*sectors[0])
+		text = sum(1 for c in first[2:66] if 32 <= c <= 95 or 0xC1 <= c <= 0xDA or c in (10, 13))
+		return text < 52
+
+	def _new_slot(self, sectors, name):
+		slot = bytearray(30)
+		slot[0] = 0x82 if self._looks_like_prg(sectors) else 0x81
+		slot[1:3] = bytes(sectors[0])
+		slot[3:19] = name.encode("ascii", "replace")[:16].ljust(16, b"\xA0")
+		slot[28:30] = min(len(sectors), 65535).to_bytes(2, "little")
+		return bytes(slot)
+
+class RecoveryCPMVolume(RecoveryVolume):
+	"""A CP/M Plus disk of the C128 in a 1581 partition or image. Its files are found through the directory of CP/M,
+	which is at the beginning. Blocks have 2048 bytes. The first 20 sectors of track 40 belong to the 1581 and are skipped."""
+	DIRECTORY, CLUSTER, SKIP_AT, SKIP = 4096, 2048, 1560, 20
+	LAST_BLOCK = (3200 - 20) * REC_SECTOR // 2048 - 1
+
+	def __init__(self, size, read, write=None):
+		super().__init__(REC_P81, size, read, write)
+		self.kind = REC_CPM
+
+	def sectors_in(self, track):
+		return 40
+
+	@staticmethod
+	def name_of(entry):
+		raw = "".join(chr(byte & 0x7F) for byte in entry[1:12])
+		return raw[:8].rstrip() + ("." + raw[8:].rstrip() if raw[8:].strip() else "")
+
+	@classmethod
+	def good_entry(cls, entry):
+		"""True for the directory entry of a file, also if it is deleted (its first byte is $E5 then)."""
+		if entry[0] > 15 and entry[0] != 0xE5 or entry[12] > 31 or entry[14] > 63 or entry[15] > 128 or entry[1] & 0x7F == 0x20 and entry[15]:
+			return False
+		letters = [byte & 0x7F for byte in entry[1:12]]
+		blocks = [entry[at] | entry[at + 1] << 8 for at in range(16, 32, 2)]
+		used = [block for block in blocks if block]
+		return all(32 <= byte < 127 for byte in letters) and all(2 <= block <= cls.LAST_BLOCK for block in used) and len(set(used)) == len(used) \
+			and blocks[: len(used)] == used and len(used) == (entry[15] + 15) // 16
+
+	@classmethod
+	def is_directory(cls, raw):
+		"""True if these 4096 bytes are a CP/M directory with files."""
+		entries = [raw[at : at + 32] for at in range(0, len(raw) - 31, 32)]
+		files = [entry for entry in entries if entry[0] <= 15 and entry[15]]
+		good = sum(cls.good_entry(entry) for entry in files)
+		return good > 0 and good >= 0.7 * len(files) and all(entry[0] in (0x20, 0x21, 0xE5) for entry in entries if entry[0] > 15)
+
+	@staticmethod
+	def raw_directory(read):
+		return b"".join(read(at) for at in range(0, 4096, REC_SECTOR))
+
+	def block_places(self, block):
+		first = block * 8
+		return [self.position(number + (self.SKIP if number >= self.SKIP_AT else 0)) for number in range(first, first + 8)]
+
+	def position(self, index):
+		return index // 40 + 1, index % 40
+
+	def index(self, track, sector):
+		return (track - 1) * 40 + sector if 1 <= track <= 80 and sector < 40 else -1
+
+	def _entries(self, deleted):
+		"""Files of the directory: (user, name) -> [(number of the part, entry, its place)]."""
+		files = {}
+		for number in range(self.DIRECTORY // 32):
+			sector = self.read(*self.position(number // 8)) or bytes(REC_SECTOR)
+			entry = sector[number % 8 * 32 : number % 8 * 32 + 32]
+			if self.good_entry(entry) and (entry[0] == 0xE5) == deleted:
+				files.setdefault((entry[0], self.name_of(entry)), []).append((entry[12] + 32 * entry[14], entry, number))
+			elif not deleted and entry[0] <= 15:
+				files.setdefault((entry[0], self.name_of(entry) if all(byte & 0x7F > 31 for byte in entry[1:12]) else f"ENTRY {number + 1}"), []).append((-1, entry, number))
+		return files
+
+	def _file(self, user, name, parts):
+		parts.sort(key=lambda part: part[0])
+		blocks = [part[1][at] | part[1][at + 1] << 8 for part in parts if part[0] >= 0 for at in range(16, 32, 2)]
+		blocks = [block for block in blocks if block]
+		records = sum(part[1][15] for part in parts if part[0] >= 0)
+		complete = [part[0] for part in parts] == list(range(len(parts))) and all(part[1][15] == 128 for part in parts[:-1])
+		sectors = [place for block in blocks for place in self.block_places(block)]
+		return {"path": f"user {user}/" if user else "", "name": name, "slot": b"\x81" + bytes(29), "ok": complete and len(set(blocks)) == len(blocks),
+			"sectors": sectors, "blocks": blocks, "size": records * 128, "entries": [part[2] for part in parts]}
+
+	def walk(self):
+		self.files, self.folders, self.scratched = [], [], []
+		self.used = set(range(16)) | set(range(self.SKIP_AT, self.SKIP_AT + self.SKIP))
+		owner = {}
+		for (user, name), parts in self._entries(False).items():
+			entry = self._file(user, name, parts)
+			for block in entry["blocks"]:
+				if block in owner:  # two files can't have the same block
+					entry["ok"] = owner[block]["ok"] = False
+				owner[block] = entry
+			self.used.update(self.index(*place) for place in entry["sectors"])
+			self.files.append(entry)
+		return self
+
+	def file_data(self, entry):
+		return b"".join(self.read(*place) or bytes(REC_SECTOR) for place in entry["sectors"])[: entry["size"]], ""
+
+	def find_lost(self):
+		"""Deleted CP/M files whose blocks are still free."""
+		self.walk()
+		taken, found = set(self.used), []
+		for (_, name), parts in self._entries(True).items():
+			entry = self._file(0, name, parts)
+			numbers = {self.index(*place) for place in entry["sectors"]}
+			if entry["ok"] and entry["blocks"] and not numbers & taken:
+				taken |= numbers
+				found.append({**entry, "what": "scratched"})
+		return found
+
+	def put_back(self, item):
+		for number in item["entries"]:
+			self.change(*self.position(number // 8), number % 8 * 32, b"\x00")
+
+def rec_open_volume(kind, size, read, write=None):
+	"""The right kind of Volume for a partition. CP/M disks are recognized by their directory."""
+	if kind in (REC_P81, REC_CPM) and size >= 819200 and RecoveryCPMVolume.is_directory(RecoveryCPMVolume.raw_directory(read)):
+		return RecoveryCPMVolume(size, read, write)
+	return RecoveryVolume(kind, size, read, write)
+
+# SCANNING: finds partitions and system areas at any byte, also where bytes were lost or added
+class RecoveryScan:
+	NATIVE = re.compile(rb"\x01[\x01-\xFF]H[\x00-\xFF]{22}1H[\x00-\xFF]{5}\x01\x01")
+	NATIVE_BAM = re.compile(rb"\x00\x00H\xB7[\x00-\xFF]{4}[\x01-\xFF]\x00{7}")
+	FOLDER = re.compile(rb"[\x01-\xFF][\x00-\xFF]H[\x00-\xFF]{22}1H[\x00-\xFF]{5}[\x01-\xFF][\x00-\xFF]")
+	CBM_1581 = re.compile(rb"\x28\x03D[\x00-\xFF]{22}3D")
+	BAM_1581 = re.compile(rb"\x28\x02D\xBB")
+	CBM_1541 = re.compile(rb"\x12\x01A[\x00-\xFF]")
+	ENTRY = re.compile(rb"[\x01-\x07]\x00\x00[\x20-\xFF][\x20-\xFF]{15}[\x00-\xFF]{3}\x00{5}[\x00-\xFF]{3}")
+
+	def __init__(self, data):
+		self.data, self.length = data, len(data)
+		self.hits = self._find_partitions()
+		self.systems = self._find_systems()
+		self.tables = self._find_tables()
+
+	def read(self, offset, size=REC_SECTOR):
+		return bytes(self.data[offset : offset + size]) if offset >= 0 else b""
+
+	def volume(self, hit):
+		return rec_open_volume(hit["type"], hit["size"], lambda offset: self.read(hit["start"] + offset))
+
+	@staticmethod
+	def _bam_41_score(sector):
+		"""How many of the 35 tracks have a BAM entry that makes sense."""
+		good = 0
+		for track in range(1, 36):
+			free, bits = sector[track * 4], int.from_bytes(sector[track * 4 + 1 : track * 4 + 4], "little")
+			good += bits >> rec_sectors_41(track) == 0 and bin(bits).count("1") == free
+		return good
+
+	def _find_partitions(self):
+		hits = {}
+
+		def add(kind, start, name, size, by):
+			# Up to one mebibyte may be missing at the front of an image
+			if start > -REC_NEAR and size > 0 and start + REC_HEADER_SECTOR[kind] * REC_SECTOR < self.length:
+				hits.setdefault((kind, start), {"type": kind, "start": start, "name": name, "size": size, "found_by": by})
+
+		for match in self.NATIVE.finditer(self.data):
+			at = match.start()
+			bam = self.read(at + REC_SECTOR, 16)
+			tracks = bam[8] if len(bam) > 8 and bam[2:4] == b"H\xB7" else 0
+			if tracks:
+				add(REC_NAT, at - REC_SECTOR, rec_petscii_text(self.read(at + 4, 16)), tracks * 65536, "header")
+			else:
+				add(REC_NAT, at - REC_SECTOR, rec_petscii_text(self.read(at + 4, 16)), 1, "header only")
+		for match in self.NATIVE_BAM.finditer(self.data):
+			add(REC_NAT, match.start() - 2 * REC_SECTOR, "", self.data[match.start() + 8] * 65536, "BAM")
+		for match in self.CBM_1581.finditer(self.data):
+			add(REC_P81, match.start() - 1560 * REC_SECTOR, rec_petscii_text(self.read(match.start() + 4, 16)), 819200, "header")
+		for match in self.BAM_1581.finditer(self.data):
+			if self.read(match.start() + REC_SECTOR, 4) in (b"\x00\xFFD\xBB", b"\x00\xFFD\xFF"):
+				add(REC_P81, match.start() - 1561 * REC_SECTOR, "", 819200, "BAM")
+		for match in self.CBM_1541.finditer(self.data):
+			sector = self.read(match.start())
+			if len(sector) < REC_SECTOR or self._bam_41_score(sector) < 30:
+				continue
+			kind = REC_P71 if sector[3] == 0x80 else REC_P41
+			add(kind, match.start() - 357 * REC_SECTOR, rec_petscii_text(sector[144:160]), REC_EMULATED_BLOCKS[kind] * REC_BLOCK, "header")
+		for hit in hits.values():
+			hit["stored"] = hit["size"] > 1 and self._is_stored_file(hit)
+		return sorted(hits.values(), key=lambda hit: hit["start"])
+
+	def _is_stored_file(self, hit):
+		"""True if this is a disk image (.d64, .d71, .d81, .dnp) that is stored as a file, not a partition.
+		Files have two link bytes in every sector. That moves everything after the header, so the
+		sectors that belong next to it are not exactly where they are in a partition."""
+		volume = self.volume(hit)
+		if hit["type"] == REC_NAT:
+			if hit["found_by"] == "header":
+				return False  # its BAM was found exactly where it belongs
+			place = (1, 34)
+		elif hit["type"] == REC_P81:
+			if self.read(hit["start"] + 1561 * REC_SECTOR, 3) == b"\x28\x02D" or self.read(hit["start"] + 1562 * REC_SECTOR, 3) == b"\x00\xFFD":
+				return False
+			place = (40, 3)
+		else:
+			place = (18, 1)
+		data = volume.read(*place)
+		if data and (volume._is_directory(data) or (data[0] in (0, place[0]) and not any(data[i] for i in range(2, 256, 32)))):
+			return False
+		# The directory sector may be destroyed. Then this is only believed if any of its files can be read
+		return not any(entry["ok"] for entry in volume.walk().files)
+
+	def judge(self, hit):
+		"""Fills in how many files of a partition are intact, and a score that tells how trustworthy it is."""
+		if "score" not in hit:
+			volume = self.volume(hit).walk()
+			hit["good"] = sum(1 for entry in volume.files if entry["ok"])
+			hit["bad"] = len(volume.files) - hit["good"]
+			hit["folders"] = len(volume.folders)
+			# Damaged files count against a header, but lost bytes must not hide a real partition
+			hit["score"] = max(8, 10 + 5 * min(hit["good"] + hit["folders"], 200) - 2 * min(hit["bad"], 200))
+			hit["score"] -= 0 if hit["found_by"] == "header" else 6
+		return hit["score"]
+
+	def _find_systems(self):
+		"""System areas: (kind, offset of the area). The kind is FD or DHD."""
+		out = []
+		for match in re.finditer(rb"CMD FD SERIES", self.data):
+			out.append(("FD", match.start() - 0x5F0))
+		for match in re.finditer(rb"CMD HD  " + re.escape(REC_HD_CODE), self.data):
+			# The drive's own programs contain the same text. Only a real system area has a device list in front of it
+			if self.read(match.start() - 0xF0, 8) == b"\x00" + b"\xFF" * 7:
+				out.append(("DHD", match.start() - 0x5F0))
+		return out
+
+	@staticmethod
+	def parse_entries(raw):
+		"""The partitions in the bytes of a table: number -> entry."""
+		out = {}
+		for number in range(1, len(raw) // 32):
+			entry = raw[number * 32 : number * 32 + 32]
+			if not 1 <= entry[2] <= 7 or any(entry[3:5]) or any(entry[24:29]) or any(0 < c < 32 or 0x80 <= c < 0xA0 for c in entry[5:21]):
+				continue
+			blocks = int.from_bytes(entry[29:32], "big")
+			if blocks:
+				out[number] = {"number": number, "type": entry[2], "name": rec_petscii_text(entry[5:21]), "raw_name": bytes(entry[5:21]),
+					"start": int.from_bytes(entry[21:24], "big") * REC_BLOCK, "blocks": blocks}
+		return out
+
+	def _find_tables(self):
+		"""Partition tables: first by their beginning, then by single entries if that is destroyed."""
+		out = []
+		for match in re.finditer(rb"[\x00-\xFF]{2}\xFF\x00\x00SYSTEM\xA0{10}", self.data):
+			at = match.start()
+			pages = 0
+			while pages < 32 and at + pages * REC_SECTOR + REC_SECTOR <= self.length:
+				link = self.read(at + pages * REC_SECTOR, 2)
+				pages += 1
+				if link[0] != 1:
+					break
+			pages = max(4, pages) if pages < 32 else 32
+			raw = self.read(at, pages * REC_SECTOR)
+			entries = self.parse_entries(raw)
+			out.append({"at": at, "entries": entries, "system_start": int.from_bytes(raw[21:24], "big") * REC_BLOCK, "damaged": False})
+		return out
+
+	def loose_entries(self):
+		"""Tables whose beginning is destroyed, put together from their single entries."""
+		out = []
+		known = [(table["at"], table["at"] + 32 * REC_SECTOR) for table in self.tables if table["entries"]]
+		slots = [match.start() - 2 for match in self.ENTRY.finditer(self.data)]
+		slots = [at for at in slots if not any(low <= at < high for low, high in known)]
+		groups = []
+		for at in slots:
+			entry = self.parse_entries(bytes(32) + self.read(at, 32)).get(1)
+			if not entry or not self._entry_makes_sense(entry):
+				continue
+			if groups and at - groups[-1][-1][0] <= 0x2000 and (at - groups[-1][-1][0]) % 32 == 0:
+				groups[-1].append((at, entry))
+			else:
+				groups.append([(at, entry)])
+		for group in groups:
+			# Entry 0 is the system partition. Tables start at a multiple of 256 bytes, counted from any entry
+			first = group[0][0]
+			base = first - (first % REC_SECTOR if first % 32 == 0 else 32)
+			entries = {}
+			for at, entry in group:
+				number = (at - base) // 32
+				entries[number] = {**entry, "number": number}
+			out.append({"at": base, "entries": entries, "system_start": None, "damaged": True})
+		return out
+
+	@staticmethod
+	def _entry_makes_sense(entry):
+		fixed = REC_EMULATED_BLOCKS.get(entry["type"])
+		if fixed:
+			return entry["blocks"] in REC_REAL_BLOCKS[entry["type"]]
+		return entry["type"] == REC_NAT and entry["blocks"] % 128 == 0 and entry["blocks"] <= 255 * 128
+
+# PLANNING: decides which partitions there are, where they belong, and where bytes are missing
+def rec_same_partition(hit, kind, size):
+	"""True if a header that was found can belong to a partition of this type and size."""
+	if hit["type"] != (REC_P81 if kind == REC_CPM else kind):
+		return False
+	return kind != REC_NAT or hit["size"] in (size, 1)
+
+def rec_system_reference():
+	"""HDOS and the other files of a hard drive's system area, as Create Image writes them: offset -> bytes."""
+	prefix = bytes(ImageCreatorEngine.build_dhd_system_prefix("X", 40960, 0)[0])
+	return {start: prefix[start:end] for start, end in ((0x400, 0x500), (0x500, 0x600), (0xE00, 0x7A00), (0x7E00, 0x8000))}
+
+class RecoveryPlan:
+	def __init__(self, data, mode=None, name=""):
+		"""mode: D2M, D4M or DHD, if it is known. name: the file name, which helps if the system area is destroyed."""
+		self.name = name
+		self.data, self.scan = data, RecoveryScan(data)
+		self.notes, self.unused, self.entry_cache, self.patches = [], [], {}, {}
+		self.doubtful = {}  # break -> range in which it can really be
+		self.exact = set()  # breaks that are known to the byte
+		self.mode = mode or self.detect_mode()
+		self.parts = self._from_table() or self._from_scan()
+		self._add_unlisted()
+		self.parts.sort(key=lambda part: part["target"])
+		self._number()
+		self.regions = self._find_regions()
+		for part in self.parts:
+			self._check(part)
+		self._split_breaks()
+		self._refine_breaks()
+		self.repairs = []
+		for before, after in zip(self.regions, self.regions[1:]):
+			self._note_break(after[0], before[2], after[2])
+		self.system_notes = []
+		if self.mode == "DHD":
+			self._check_system_area()
+		self._rebuild_headers()
+		self.first_patches = dict(self.patches)
+
+	def _refine_breaks(self):
+		"""With several breaks, files that cross more than one can only be used when all of the others are known."""
+		for _ in range(2):
+			changed = False
+			for number in range(len(self.regions) - 1 if len(self.regions) > 2 else 0):
+				best = self.regions
+				(start, at, shift_a), (_, end, shift_b) = best[number : number + 2]
+				point = self._find_break(start, shift_a, end, shift_b)
+				if not start < point < end or point == at:
+					continue
+				touched = [part for part in self.parts if part["target"] < end and part["target"] + part["size"] > start]
+				before = sum(part["good"] for part in touched)
+				self._set_regions(best[:number] + [[start, point, shift_a], [point, end, shift_b]] + best[number + 2 :])
+				for part in touched:
+					self._check(part)
+				if sum(part["good"] for part in touched) > before:
+					changed = True
+				else:
+					self._set_regions(best)
+					for part in touched:
+						self._check(part)
+			if not changed:
+				return
+
+	def _shift_at(self, offset, default):
+		"""The offset change at a place, as far as it is known already."""
+		return next((shift for start, end, shift in getattr(self, "regions", []) if start <= offset < end), default)
+
+	def _split_breaks(self):
+		"""Sectors may be missing at two places of one partition. Every way to share them out is tried."""
+		number = 0
+		while number + 1 < len(self.regions):
+			(start, at, shift_a), (_, end, shift_b) = self.regions[number : number + 2]
+			number += 1
+			total = shift_b - shift_a
+			if total % REC_SECTOR or not 2 * REC_SECTOR <= abs(total) <= 16 * REC_SECTOR:
+				continue
+			touched = [part for part in self.parts if part["target"] <= at <= part["target"] + part["size"] and part["type"] in REC_EXTENSIONS]
+			if not touched:
+				continue
+			best, found = self.regions, None
+			low, high = max(start, touched[0]["target"]), min(end, touched[-1]["target"] + touched[-1]["size"])
+			count = sum(part["good"] for part in touched)
+			for middle in range(min(shift_a, shift_b) + REC_SECTOR, max(shift_a, shift_b), REC_SECTOR):
+				self._set_regions(best[: number - 1] + [[start, at, shift_a], [at, at, middle], [at, end, shift_b]] + best[number + 1 :])
+				first = self._find_break(low, shift_a, high, middle)
+				second = self._find_break(max(low, first), middle, high, shift_b)
+				if low <= first < second <= high:
+					self._set_regions(best[: number - 1] + [[start, first, shift_a], [first, second, middle], [second, end, shift_b]] + best[number + 1 :])
+					for part in touched:
+						self._check(part)
+					if sum(part["good"] for part in touched) > count:
+						count, found = sum(part["good"] for part in touched), self.regions
+				self._set_regions(best)
+			if found:
+				self._set_regions(found)
+				number += 1
+			for part in touched:
+				self._check(part)
+
+	def detect_mode(self):
+		length = self.scan.length
+		for mode, (size, system, _) in REC_FD_LAYOUT.items():
+			if abs(length - size) <= REC_SNAP * 4 and any(kind == "FD" and abs(at - system) <= REC_SNAP * 4 for kind, at in self.scan.systems):
+				return mode
+		if any(kind == "DHD" for kind, _ in self.scan.systems):
+			return "DHD"
+		for mode, (size, system, _) in REC_FD_LAYOUT.items():
+			if length < size + REC_NEAR and any(kind == "FD" and abs(at - system) < REC_NEAR // 2 for kind, at in self.scan.systems):
+				return mode
+		by_name = self.name.upper().rpartition(".")[2]
+		if by_name in REC_TABLE_PAGES:
+			return by_name
+		near = min(REC_FD_LAYOUT, key=lambda mode: abs(REC_FD_LAYOUT[mode][0] - length))
+		if abs(REC_FD_LAYOUT[near][0] - length) <= REC_NEAR // 2:
+			return near
+		return "DHD"
+
+	@property
+	def limit(self):
+		"""Where the last partition must end."""
+		return REC_FD_LAYOUT[self.mode][1] if self.mode in REC_FD_LAYOUT else (1 << 24) * REC_BLOCK
+
+	# --- WITH A PARTITION TABLE ------------------------------------------------------------------
+	def _table_value(self, table):
+		matched = 0
+		for entry in table["entries"].values():
+			matched += any(rec_same_partition(hit, entry["type"], entry["blocks"] * REC_BLOCK) and abs(hit["start"] - entry["start"]) < REC_NEAR for hit in self.scan.hits)
+		return (not table["damaged"], matched * 10 + len(table["entries"]))
+
+	def _is_own_table(self, table):
+		"""False for the table of another disk image that is stored as a file on this one."""
+		if self.mode in REC_FD_LAYOUT:
+			return abs(table["at"] - REC_FD_LAYOUT[self.mode][1] - 0x800) <= REC_SNAP * 4
+		if any(kind == "FD" and 0 <= table["at"] - at <= 0x1000 for kind, at in self.scan.systems):
+			return False
+		if table["system_start"] is not None and not table["damaged"]:
+			return abs(table["at"] - table["system_start"] - 0x10000) <= REC_SNAP * 4
+		checked = [entry for entry in table["entries"].values() if entry["type"] in REC_EXTENSIONS]
+		fitting = sum(any(rec_same_partition(hit, entry["type"], entry["blocks"] * REC_BLOCK) and abs(hit["start"] - entry["start"]) <= REC_SNAP * 4
+			for hit in self.scan.hits) for entry in checked)
+		return 2 * fitting >= len(checked) > 0
+
+	def _from_table(self):
+		if not any(table["entries"] and self._is_own_table(table) for table in self.scan.tables):
+			self.scan.tables += self.scan.loose_entries()
+		others = [table for table in self.scan.tables if not self._is_own_table(table)]
+		self.scan.tables = [table for table in self.scan.tables if table not in others]
+		if any(table["entries"] for table in others):
+			self.notes.append("The partition table of another disk image, which is stored as a file, was ignored.")
+		tables = sorted((table for table in self.scan.tables if table["entries"]), key=self._table_value, reverse=True)
+		self.table = tables[0] if tables else None
+		if not self.table:
+			self.notes.append("The partition table is empty." if self.scan.tables else "No partition table was found.")
+			if self.scan.hits:
+				self.notes.append("The partitions were found by scanning the image.")
+			self.table = self.scan.tables[0] if self.scan.tables else None
+			return []
+		if self.table["damaged"]:
+			self.notes.append("The beginning of the partition table is damaged. Its single entries were read.")
+		parts, shift, end = [], 0, 0
+		for entry in sorted(self.table["entries"].values(), key=lambda item: item["start"]):
+			part = {"number": entry["number"], "type": entry["type"], "name": entry["name"], "raw_name": entry["raw_name"],
+				"target": entry["start"], "size": entry["blocks"] * REC_BLOCK, "from": "table", "source": None}
+			hits = [hit for hit in self.scan.hits if abs(hit["start"] - shift - part["target"]) < REC_NEAR]
+			same = [hit for hit in hits if rec_same_partition(hit, part["type"], part["size"])]
+			exact = [hit for hit in hits if hit["start"] - shift == part["target"]]
+			bad_size = part["type"] in REC_EMULATED_BLOCKS and entry["blocks"] not in REC_REAL_BLOCKS[part["type"]]
+			if (part["target"] + part["size"] > self.limit or bad_size or part["target"] < end or not same) and exact:
+				best = max(exact, key=self.scan.judge)
+				fits = part["target"] + best["size"] <= self.limit
+				if fits and best["size"] > 1 and (best["type"] != part["type"] or best["size"] != part["size"]) and (bad_size or not same):
+					self.notes.append(f"Entry {part['number']} '{part['name']}' said {REC_TYPE_NAMES[part['type']]}, {entry['blocks']} blocks. "
+						f"The partition there is {REC_TYPE_NAMES[best['type']]}, {best['size'] // REC_BLOCK} blocks.")
+					part["type"], part["size"], same = best["type"], best["size"], [best]
+			if part["target"] + part["size"] > self.limit or part["target"] < end:
+				self.notes.append(f"Entry {part['number']} '{part['name']}' can't be right and was left out: it overlaps another partition or ends outside of the disk.")
+				continue
+			if same:
+				best = min(same, key=lambda hit: abs(hit["start"] - shift - part["target"]))
+				part["source"], shift = best["start"], best["start"] - part["target"]
+				if not part["name"].strip("?"):
+					part["name"], part["raw_name"] = best["name"], best["name"].encode("ascii", "replace")
+			elif part["type"] in REC_EXTENSIONS:
+				self.notes.append(f"The header of partition {part['number']} '{part['name']}' is damaged. It is taken from the place that the table says.")
+			end = part["target"] + part["size"]
+			parts.append(part)
+		return parts
+
+	# --- WITHOUT A TABLE -------------------------------------------------------------------------
+	def _type_of(self, hit):
+		"""A 1581 partition with CP/M files needs the CP/M type, so that the hard drive handles it right."""
+		return REC_CPM if hit["type"] == REC_P81 and self.mode == "DHD" and isinstance(self.scan.volume(hit), RecoveryCPMVolume) else hit["type"]
+
+	def _from_scan(self):
+		"""Picks the partitions that fit together best. Old headers of earlier partitions are often still in the image."""
+		hits = [hit for hit in self.scan.hits if hit["size"] > 1 and hit["size"] <= self.limit + REC_NEAR and not hit["stored"]]
+		hits += self._from_folders(hits)
+		hits.sort(key=lambda hit: hit["start"] + hit["size"])
+		best = []
+		for number, hit in enumerate(hits):
+			value = self.scan.judge(hit) + hit["size"] / (1 << 23)
+			chosen = (value, None)
+			for earlier in range(number):
+				gap = hit["start"] - (hits[earlier]["start"] + hits[earlier]["size"])
+				if gap > -REC_SNAP and hits[earlier]["start"] < hit["start"]:
+					total = best[earlier][0] + value - (3 if gap < 0 else 0)
+					if total > chosen[0]:
+						chosen = (total, earlier)
+			best.append(chosen)
+		picked, at = [], max(range(len(best)), key=lambda n: best[n][0]) if best else None
+		while at is not None:
+			picked.insert(0, hits[at])
+			at = best[at][1]
+		for hit, following in zip(picked, picked[1:]):
+			# 1571 partitions exist with 684 and with 683 blocks. The start of the next one shows which it is
+			if hit["type"] == REC_P71 and following["start"] - hit["start"] == 683 * REC_BLOCK:
+				hit["size"] = 683 * REC_BLOCK
+		parts, shift, end = [], 0, 0
+		for hit in picked:
+			target = hit["start"] - shift
+			if abs(target - end) < REC_SNAP:
+				target = end  # partitions follow each other without a gap
+			target = max(end, (target + REC_BLOCK // 2) // REC_BLOCK * REC_BLOCK)
+			if target + hit["size"] > self.limit:
+				self.notes.append(f"'{hit['name']}' does not fit on the disk and was left out.")
+				continue
+			shift, end = hit["start"] - target, target + hit["size"]
+			parts.append({"number": 0, "type": self._type_of(hit), "name": hit["name"], "raw_name": hit["name"].encode("ascii", "replace"),
+				"target": target, "size": hit["size"], "from": "scan", "source": hit["start"]})
+		return parts
+
+	def _from_folders(self, hits):
+		"""Native partitions whose header and BAM are both lost. Their folders still know where the partition begins."""
+		found = {}
+		# The main directory begins at track 1, sector 34. With more than 8 files it continues at sector 35
+		entry = rb"[\x81-\x86\xC1-\xC6][\x01-\xFF][\x00-\xFF][\x20-\xFF]{16}"
+		for match in (match for link in (rb"\x01\x23", rb"\x00\xFF") for match in re.finditer(link + entry, self.data)):
+			start = match.start() - 34 * REC_SECTOR
+			volume = RecoveryVolume(REC_NAT, 255 * 65536, lambda offset, start=start: self.scan.read(start + offset))
+			if start > -REC_NEAR and volume._is_directory(self.scan.read(match.start()) or bytes(REC_SECTOR)):
+				self._add_native(found, hits, start, match.start(), 3 if self.data[match.start()] else 1)
+		# A CP/M disk: the first file in its directory normally begins at block 2
+		cpm = []
+		for match in re.finditer(rb"\x02\x00(?<=[\x00-\x0F\xE5][\x21-\x5F\xA1-\xDF][\x20-\x5F\xA0-\xDF]{10}[\x00-\x1F]\x00[\x00-\x3F][\x01-\x80]\x02\x00)", self.data):
+			start = match.start() - 16  # searching for the two fixed bytes first is much faster
+			for _ in range(127):  # other files can come before it
+				entry = self.data[max(0, start - 32) : start]
+				if len(entry) < 32 or entry[0] > 15 and entry[0] != 0xE5 or not entry[15] or not RecoveryCPMVolume.good_entry(entry):
+					break
+				start -= 32
+			if not any(hit["type"] == REC_P81 and hit["start"] == start for hit in hits) and RecoveryCPMVolume.is_directory(self.scan.read(start, 4096)):
+				hit = {"type": REC_P81, "start": start, "name": "CP/M", "size": 819200, "found_by": "folder", "stored": False}
+				if self.scan.judge(hit) > 4 and hit["good"]:
+					cpm.append(hit)
+		# The same for the other types: their directories begin at track 18, sector 1 and at track 40, sector 3
+		others = {}
+		entry = rb"[\x81-\x86\xC1-\xC6][\x01-\x50][\x00-\x27][\x20-\xFF]{16}"
+		for match in (match for link in (rb"\x12[\x02-\x12]", rb"\x28[\x04-\x27]", rb"\x00\xFF") for match in re.finditer(link + entry, self.data)):
+			sector, link = self.scan.read(match.start()), self.data[match.start()]
+			for kind, first in ((REC_P41, 358), (REC_P71, 358), (REC_P81, 1563)):
+				start = match.start() - first * REC_SECTOR
+				if len(sector) < REC_SECTOR or link not in (0, 40 if kind == REC_P81 else 18) or start <= -REC_NEAR or any(hit["start"] == start and hit["type"] != REC_NAT for hit in hits):
+					continue
+				hit = {"type": kind, "start": start, "name": "RECOVERED", "size": REC_EMULATED_BLOCKS[kind] * REC_BLOCK, "found_by": "folder", "stored": False}
+				self.scan.judge(hit)
+				if hit["good"] >= 2 and hit["good"] > hit["bad"] and hit["good"] > others.get(start, hit | {"good": 0})["good"]:
+					others[start] = hit
+		for match in RecoveryScan.FOLDER.finditer(self.data):
+			at = match.start()
+			start = at - ((self.data[at + 32] - 1) * 256 + self.data[at + 33]) * REC_SECTOR
+			if start <= -REC_NEAR or any(hit["type"] == REC_NAT and hit["start"] == start for hit in hits) or self.data[at + 32 : at + 34] == b"\x01\x01":
+				continue
+			volume = RecoveryVolume(REC_NAT, 255 * 65536, lambda offset, start=start: self.scan.read(start + offset))
+			first = volume.read(self.data[at], self.data[at + 1])
+			if first and (volume._is_directory(first) or volume.is_empty_directory(first)):
+				self._add_native(found, hits, start, at, 0)
+		# The size is not known any more: they go on until the next partition begins
+		starts = sorted([hit["start"] for hit in hits if self.scan.judge(hit) > 0] + list(found) + list(others) + [hit["start"] for hit in cpm])
+		for start, hit in found.items():
+			following = min([other for other in starts if other > start] + [min(self.scan.length, self.limit)])
+			hit["size"] = min((following - start) // 65536, 255) * 65536
+		return [hit for hit in found.values() if hit["size"]] + list(others.values()) + cpm
+
+	def _add_native(self, found, hits, start, at, files):
+		if start in found:
+			return
+		volume = RecoveryVolume(REC_NAT, 255 * 65536, lambda offset: self.scan.read(start + offset))
+		if not files or sum(entry["ok"] for entry in volume.walk().files) >= files:
+			found[start] = {"type": REC_NAT, "start": start, "name": "RECOVERED", "size": 65536, "found_by": "folder", "stored": False}
+
+	def _add_unlisted(self):
+		"""Partitions that are in the image but not in the table. They are added if nothing else is there."""
+		starts = {hit["start"] for hit in self.scan.hits}
+		for hit in self.scan.hits:
+			if hit["type"] == REC_P71 and hit["start"] + 683 * REC_BLOCK in starts:
+				hit["size"] = 683 * REC_BLOCK
+		for hit in self.scan.hits:
+			if any(part["source"] == hit["start"] and rec_same_partition(hit, part["type"], part["size"]) for part in self.parts) or hit["size"] == 1 or hit["stored"]:
+				continue
+			before = [part for part in self.parts if part["source"] is not None and part["source"] <= hit["start"]]
+			shift = before[-1]["source"] - before[-1]["target"] if before else 0
+			target = hit["start"] - shift
+			free = target >= 0 and target % REC_BLOCK == 0 and target + hit["size"] <= self.limit and all(
+				target >= part["target"] + part["size"] or target + hit["size"] <= part["target"] for part in self.parts)
+			hd = self.mode == "DHD" and any(target < at + 0x12000 and at < target + hit["size"] for kind, at in self.scan.systems if kind == "DHD")
+			if self.table and self.table["entries"] and free and not hd and hit["found_by"] == "header":
+				self.parts.append({"number": 0, "type": self._type_of(hit), "name": hit["name"], "raw_name": hit["name"].encode("ascii", "replace"),
+					"target": target, "size": hit["size"], "from": "scan", "source": hit["start"]})
+				self.parts.sort(key=lambda part: part["target"])
+				self.notes.append(f"'{hit['name']}' ({REC_TYPE_NAMES[hit['type']]}) is not in the partition table. It was deleted, or its entry was lost.")
+			else:
+				self.unused.append(hit)
+
+	def _number(self):
+		used = {part["number"] for part in self.parts if part["number"]}
+		highest = REC_TABLE_PAGES[self.mode] * 8 - 1
+		for part in self.parts:
+			if not part["number"]:
+				free = [n for n in range(1, highest + 1) if n not in used]
+				if not free:
+					self.notes.append("The partition table is full. Some partitions were left out.")
+					self.parts = [p for p in self.parts if p["number"]]
+					return
+				part["number"] = free[0]
+				used.add(free[0])
+		for part in self.parts:
+			if not part["name"].strip(" ?"):
+				part["name"] = f"PARTITION {part['number']}"
+				part["raw_name"] = part["name"].encode()
+		if any(part["number"] > highest for part in self.parts):
+			raise RecoveryError("The partition table has numbers that this disk type can't have.")
+
+	# --- WHERE BYTES WERE LOST OR ADDED ----------------------------------------------------------
+	def _find_regions(self):
+		"""Returns [(target start, target end, source offset - target offset)]: where every part of the new image comes from."""
+		anchors = []
+		for part in self.parts:
+			if part["source"] is not None:
+				anchors.append((part["target"] + REC_HEADER_SECTOR[part["type"]] * REC_SECTOR, part["source"] - part["target"]))
+		system = self._system_anchor()
+		if system:
+			place, shift = system
+			anchors.append((place + 0x600 if self.mode in REC_FD_LAYOUT or any(at == place + shift for _, at in self.scan.systems) else place, shift))
+			if self.mode == "DHD" and abs(self.table["at"] - self.table["system_start"] - 0x10000 - shift) < REC_NEAR // 2:
+				anchors.append((self.table["system_start"] + 0x10000, self.table["at"] - self.table["system_start"] - 0x10000))
+		anchors += self._folder_anchors(anchors)
+		anchors.sort()
+		shift = 0
+		if anchors:
+			shift = anchors[0][1]
+			if shift and 0 < anchors[0][0]:
+				at = self._find_break(0, 0, *anchors[0], prefer_start=True)
+				regions = [[0, at, 0]] if at > 0 else []
+			else:
+				regions = []
+		else:
+			regions = []
+		start = regions[-1][1] if regions else 0
+		for (at_a, shift_a), (at_b, shift_b) in zip(anchors, anchors[1:]):
+			if shift_a == shift_b:
+				continue
+			at = self._find_break(at_a, shift_a, at_b, shift_b)
+			regions.append([start, at, shift_a])
+			start, shift = at, shift_b
+		# Hard drive images may end where the data ends, before the end of the last partition
+		length = self.scan.length - shift
+		if self.mode in REC_FD_LAYOUT:
+			length = REC_FD_LAYOUT[self.mode][0]
+		self.target_length = length
+		regions.append([start, length, shift])
+		self._set_regions(regions)
+		return regions
+
+	def _set_regions(self, regions):
+		self.regions = regions
+		self.regions_hole = {after[0]: max(0, before[2] - after[2]) for before, after in zip(regions, regions[1:])}
+
+	def _folder_anchors(self, anchors):
+		"""Headers of native folders hold their own position, so they show the offset in the middle of a partition."""
+		out = []
+		for match in RecoveryScan.FOLDER.finditer(self.data):
+			at = match.start()
+			place = ((self.data[at + 32] - 1) * 256 + self.data[at + 33]) * REC_SECTOR
+			inside = ((self.data[at] - 1) * 256 + self.data[at + 1]) * REC_SECTOR
+			for part in self.parts:
+				if part["type"] != REC_NAT or part["source"] is None or not 34 * REC_SECTOR < place < part["size"] or inside >= part["size"]:
+					continue
+				shift = at - part["target"] - place
+				before = [s for a, s in anchors if a <= part["target"] + place]
+				after = [s for a, s in anchors if a > part["target"] + place]
+				near = before[-1:] + after[:1] if before else after[:1]
+				volume = RecoveryVolume(REC_NAT, part["size"], lambda offset, base=part["target"] + shift: self.scan.read(base + offset))
+				first = volume.read(self.data[at], self.data[at + 1]) if near else None
+				if first and min(near) - 8192 <= shift <= max(near) + 8192 and (volume._is_directory(first) or volume.is_empty_directory(first)):
+					out.append((part["target"] + place, shift))
+		return out
+
+	def _system_anchor(self):
+		if self.mode in REC_FD_LAYOUT:
+			places = [(REC_FD_LAYOUT[self.mode][1], at - REC_FD_LAYOUT[self.mode][1]) for kind, at in self.scan.systems if kind == "FD"]
+			if self.table and not places:
+				places = [(REC_FD_LAYOUT[self.mode][1] + 0x800, self.table["at"] - REC_FD_LAYOUT[self.mode][1] - 0x800)]
+			places = [place for place in places if abs(place[1]) < REC_NEAR]
+		else:
+			start = self.table["system_start"] if self.table else None
+			places = [(start, at - start) for kind, at in self.scan.systems if start is not None and abs(at - start) < REC_NEAR]
+			if start is not None and (not places or self.table["at"] == start + 0x10000):
+				places = [(start + 0x10000, self.table["at"] - start - 0x10000)]
+		return min(places, key=lambda place: abs(place[1])) if places else None
+
+	def _note_break(self, at, before, after):
+		change = after - before
+		where = next((f"in partition {part['number']} '{part['name']}'" for part in self.parts if part["target"] < at < part["target"] + part["size"]), "between two partitions")
+		what = f"{-change} bytes are missing" if change < 0 else f"{change} extra bytes were removed"
+		self.notes.append(f"{what[0].upper()}{what[1:]} near offset ${at:X}, {where}.")
+		self.repairs.append(f"{abs(change)} {'missing' if change < 0 else 'extra'} bytes near offset ${at:X}, {where}: everything behind them is in its right place again.")
+
+	@staticmethod
+	def _system_files(header):
+		"""The two entries of the system header: (name, version, offset, size, checksum)."""
+		out = []
+		for at, name in ((0, "HDOS"), (0x40, "GEOS driver")):
+			entry = header[at : at + 0x40]
+			size, offset = entry[1] * REC_SECTOR, entry[2] | entry[3] << 8
+			if size and 0x600 <= offset and offset + size <= 0x10000 and offset % REC_SECTOR == 0:
+				out.append((name, rec_petscii_text(entry[0x10:0x18]).strip() or "?", offset, size, entry[4] << 8 | entry[5]))
+		return out
+
+	def _check_system_area(self):
+		"""Checks HDOS with its checksum. Damaged sectors are written again if this program has the same version."""
+		reference = rec_system_reference()
+		if not self.table or self.table["system_start"] is None:
+			if not reference or not self._place_system_area(reference):
+				return
+		start = self.table["system_start"]
+		if self.parts and self.parts[0]["target"] < start + 0x12000 and self.parts[0]["target"] + self.parts[0]["size"] > start:
+			return
+		intact = lambda item: sum(self.read(start + item[2], item[3])) & 0xFFFF == item[4]
+		files = self._system_files(self.read(start + 0x400))
+		names = [item[0] for item in files]
+		if len(files) == 2 and all(intact(item) for item in files):
+			self.system_notes.append(f"HDOS {files[0][1]} of the system partition was checked: it is in order.")
+		elif not reference:
+			self.system_notes.append("HDOS in the system partition is damaged. The drive may not start with it.")
+			self.system_damaged = True
+		else:
+			known = self._system_files(reference[0x400])
+			wrong = [offset + at for offset, data in reference.items() if offset != 0x500 for at in range(0, len(data), REC_SECTOR)
+				if self.read(start + offset + at)[: len(data) - at] != data[at : at + REC_SECTOR]]
+			total = sum(-(-len(data) // REC_SECTOR) for offset, data in reference.items() if offset != 0x500)
+			version = files[0][1] if "HDOS" in names else "?"
+			for offset, data in reference.items():
+				if offset != 0x500:
+					for at in range(0, len(data), REC_SECTOR):
+						self.patches[start + offset + at] = data[at : at + REC_SECTOR].ljust(REC_SECTOR, b"\x00")
+			if len(wrong) <= total // 2 or version == known[0][1]:
+				self.repairs.append(f"HDOS {known[0][1]} in the system partition was damaged: {len(wrong)} of {total} sectors were written again.")
+			elif version == "?":
+				self.repairs.append(f"HDOS in the system partition was destroyed. Version {known[0][1]} was written.")
+			else:
+				self.repairs.append(f"HDOS {version} in the system partition was damaged. It was replaced by version {known[0][1]}, as only this one is available.")
+		block = self.read(start + 0x500)
+		if block[0xF0:] != b"CMD HD  " + REC_HD_CODE:
+			if block[:8] != b"\x00" + b"\xFF" * 7 and reference:
+				total = max(self.scan.length, self.target_length) // REC_BLOCK
+				block = bytearray(reference[0x500])
+				for at in (0x39, 0x71, 0xA9):
+					if block[at - 1] == 0 or at == 0x39:
+						block[at - 1 : at + 2] = total.to_bytes(3, "big")
+				self.repairs.append("The device settings of the hard drive were destroyed. The standard settings were written: check the device number and the default partition.")
+			else:
+				block = bytearray(block)
+				self.repairs.append("The signature of the hard drive's system area was written again.")
+			block[0xF0:] = b"CMD HD  " + REC_HD_CODE
+			self.patches[start + 0x500] = bytes(block)
+
+	def _place_system_area(self, reference):
+		"""The whole system area is lost: finds its place in front of the first partition. Returns False if there is none."""
+		if not self.parts:
+			return False
+		start = (self.parts[0]["target"] // REC_BLOCK - 144) // 128 * 128
+		found = [at for kind, at in self.scan.systems if kind == "DHD" and at % 65536 == 0]
+		if found:
+			start = found[0] // REC_BLOCK
+		if start < 0:
+			return False
+		self.table = {"at": start * REC_BLOCK + 0x10000, "entries": {}, "system_start": start * REC_BLOCK, "damaged": True}
+		self.patches[start * REC_BLOCK + 0x10000] = (b"\x01\x01\xFF\x00\x00" + b"SYSTEM".ljust(16, b"\xA0") + (start).to_bytes(3, "big") + bytes(5) + b"\x00\x00\x90").ljust(REC_SECTOR, b"\x00")
+		if not found:
+			self.repairs.append("The system partition of the hard drive was destroyed and written again.")
+		return True
+
+	def _rebuild_headers(self):
+		"""Writes a new header and block map for partitions that lost them. The drive can't use them otherwise."""
+		for part in self.parts:
+			kind = part["type"]
+			if kind not in REC_EXTENSIONS:
+				continue
+			volume = self.volume(part)
+			is_cpm = isinstance(volume, RecoveryCPMVolume)
+			kind = REC_P81 if kind == REC_CPM else kind
+			header_at = {REC_NAT: (1, 1), REC_P81: (40, 0)}.get(kind, (18, 0))
+			bam_at = {REC_NAT: [(1, 2)], REC_P81: [(40, 1), (40, 2)]}.get(kind, [])
+			letter = {REC_NAT: 0x48, REC_P81: 0x44}.get(kind, 0x41)
+			header, first = volume.read(*header_at), volume.read(*volume.directory_start())
+			header_ok = bool(header) and header[2] == letter
+			bam_ok = all((volume.read(*place) or bytes(3))[2] == letter for place in bam_at) if bam_at else header_ok
+			if header_ok and bam_ok:
+				continue
+			if is_cpm:
+				self._rebuild_cpm_track(part, volume)
+				continue
+			if not first or not (volume._is_directory(first) or volume.is_empty_directory(first)):
+				part["lost_header"] = True
+				continue
+			volume.walk()
+			name = part["raw_name"].rstrip(b"\xA0\x00 ")[:16].ljust(18, b"\xA0")
+			if not header_ok:
+				version = {REC_NAT: b"1H", REC_P81: b"3D"}.get(kind, b"2A")
+				label = name + b"RC\xA0" + version + b"\xA0\xA0"
+				if kind == REC_NAT:
+					header = (b"\x01\x22H\x00" + label + bytes(3) + b"\x01\x01").ljust(REC_SECTOR, b"\x00")
+				elif kind == REC_P81:
+					header = (b"\x28\x03D\x00" + label).ljust(REC_SECTOR, b"\x00")
+				else:
+					counts = b"".join(self._free_track(rec_sectors_41(track)) for track in range(1, 36))
+					header = (b"\x12\x01A" + (b"\x80" if kind == REC_P71 else b"\x00") + counts + label + b"\xA0\xA0").ljust(REC_SECTOR, b"\x00")
+					if kind == REC_P71:  # the second side: counters in the header, bits in track 53, which is all in use
+						second = [b"\x00" * 4 if track == 18 else self._free_track(rec_sectors_41(track)) for track in range(1, 36)]
+						header = header[:0xDD] + bytes(entry[0] for entry in second)
+						volume._write(volume.index(53, 0) * REC_SECTOR, b"".join(entry[1:] for entry in second).ljust(REC_SECTOR, b"\x00"))
+				volume._write(volume.index(*header_at) * REC_SECTOR, header)
+			if kind == REC_NAT:
+				disk_id = header[22:24]
+				bam = (b"\x00\x00H\xB7" + disk_id + b"\xC0\x00" + bytes((volume.tracks,))).ljust(32, b"\x00") + b"\xFF" * (32 * volume.tracks)
+				bam = bam.ljust(32 * REC_SECTOR, b"\x00")
+				for number in range(32):
+					volume._write((2 + number) * REC_SECTOR, bam[number * REC_SECTOR : (number + 1) * REC_SECTOR])
+			elif kind == REC_P81:
+				for number, link in enumerate((b"\x28\x02", b"\x00\xFF")):
+					bam = (link + b"D\xBB" + header[22:24] + b"\xC0").ljust(16, b"\x00") + (b"\x28" + b"\xFF" * 5) * 40
+					volume._write((1561 + number) * REC_SECTOR, bam)
+			volume.allocate([volume.position(number) for number in sorted(volume.used) if 0 <= number < volume.count])
+			what = "header and block map were" if not header_ok else "block map was"
+			self.repairs.append(f"Partition {part['number']} '{part['name']}': the {what} destroyed and built again.")
+
+	def _rebuild_cpm_track(self, part, volume):
+		"""Track 40 of a CP/M disk, as the C128 formats it: a block map without free blocks and one file. The 1581 starts
+		this file by itself, and then the C128 can boot from the disk. It is only listed if it is there."""
+		name = part["raw_name"].rstrip(b"\xA0\x00 ")[:16].ljust(18, b"\xA0")
+		entry = b"\x00\xFF\x83\x28\x04COPYRIGHT CBM 86".ljust(30, b"\x00") + b"\x01"
+		if not any(volume.read(40, 4)[2:]):
+			entry = b"\x00\xFF"
+		for sector, data in enumerate((b"\x28\x03D\x00" + name + b"80\xA03D\xA0\xA0", b"\x28\x02D\xBB80\x40\x80", b"\x00\xFFD\xBB80\x40\x80", entry)):
+			volume._write((1560 + sector) * REC_SECTOR, data.ljust(REC_SECTOR, b"\x00"))
+		self.repairs.append(f"Partition {part['number']} '{part['name']}': the 1581 header and block map of this CP/M disk were destroyed and built again.")
+
+	@staticmethod
+	def _free_track(sectors):
+		return bytes((sectors,)) + ((1 << sectors) - 1).to_bytes(3, "little")
+
+	def table_changes(self):
+		"""What is different between the partition table in the image and the new one."""
+		try:
+			place = self._table_place()
+		except RecoveryError:
+			return []
+		old = RecoveryScan.parse_entries(self.read(place, REC_TABLE_PAGES[self.mode] * REC_SECTOR))
+		new = RecoveryScan.parse_entries(self.build_table(self.old_table()))
+		if not old:
+			return [f"The partition table was lost. It was built again with {len(new)} partitions."] if new else []
+		out = []
+		for number, entry in new.items():
+			if number not in old:
+				out.append(f"Partition {number} '{entry['name']}' was put back into the partition table.")
+			elif (old[number]["type"], old[number]["start"], old[number]["blocks"]) != (entry["type"], entry["start"], entry["blocks"]):
+				out.append(f"The table entry of partition {number} '{entry['name']}' was corrected.")
+		out += [f"The wrong table entry {number} '{entry['name']}' was removed." for number, entry in old.items() if number not in new]
+		return out
+
+	def summary(self):
+		"""What a repaired copy corrects, and what is probably missing: two lists of sentences."""
+		repaired, missing = list(self.repairs) + self.table_changes(), []
+		if self.mode in REC_FD_LAYOUT:
+			if self.read(REC_FD_LAYOUT[self.mode][1] + 0x5F0)[:13] != b"CMD FD SERIES":
+				repaired.append("The system area of the disk was destroyed and built again.")
+			if self.scan.length != self.target_length:
+				repaired.append(f"The image has its right size again ({self.target_length:,} bytes, it had {self.scan.length:,}).")
+		ranges = [self.doubtful.get(after[0], (after[0], after[0] + REC_SECTOR)) for after in self.regions[1:]]
+		hit = set()
+		for part in self.parts:
+			if part["type"] not in REC_EXTENSIONS:
+				continue
+			label = f"Partition {part['number']} '{part['name']}'"
+			if part.get("lost_header"):
+				missing.append(f"{label}: its header and main directory are destroyed. Look for its files with 'Find lost files and folders'.")
+			touched = [(low, high) for low, high in ranges if low < part["target"] + part["size"] and high > part["target"]]
+			volume = self.volume(part).walk()
+			maybe = []
+			for entry in volume.files:
+				places = [part["target"] + volume.index(*place) * REC_SECTOR for place in entry["sectors"]] if touched else []
+				if entry["ok"] and any(at < high and at + REC_SECTOR > low for at in places for low, high in touched):
+					maybe.append(entry["path"] + entry["name"])
+			for text, names in (("damaged, a part of the data is missing", part["damaged_files"]), ("readable, but may contain some wrong bytes", maybe)):
+				if names:
+					hit.add(part["number"])
+					missing.append(f"{label}, {text}: " + ", ".join(names))
+			if touched or part["damaged_files"] or part.get("lost_header"):
+				lost = [item for item in volume.find_lost() if item["what"] != "scratched"]
+				if lost:
+					missing.append(f"{label}: {len(lost)} files or folders were found that no directory lists. Get them back with 'Find lost files and folders'.")
+					hit.add(part["number"])
+		for before, after in zip(self.regions, self.regions[1:]):
+			if after[2] < before[2]:
+				low, high = self.doubtful.get(after[0], (after[0], after[0] + REC_SECTOR))
+				near = [part["number"] for part in self.parts if low < part["target"] + part["size"] and high > part["target"]]
+				if not hit & set(near):
+					missing.append(f"The {before[2] - after[2]} missing bytes themselves can't be brought back. No file seems to need them.")
+		if getattr(self, "system_damaged", False):
+			missing.append("HDOS in the system partition is damaged. The drive may not start with this image.")
+		if any(part["type"] in (6, 7) for part in self.parts):
+			missing.append("Print buffer and foreign partitions can't be checked.")
+		return repaired, missing + self.gaps()
+
+	def gaps(self):
+		"""Large areas without a partition, if the partitions had to be found by scanning."""
+		out, end = [], 0
+		if any(part["from"] == "scan" for part in self.parts):
+			for part in self.parts + [{"target": min(self.limit, self.target_length), "size": 0}]:
+				if part["target"] - end >= 64 * 1024 and not (self.mode == "DHD" and end == 0):
+					out.append(f"Blocks {end // REC_BLOCK} to {part['target'] // REC_BLOCK - 1} have no partition that can be recognized. "
+						"Print buffer and foreign partitions can only be found through a partition table.")
+				end = part["target"] + part["size"]
+		return out
+
+	def undo_put_back(self):
+		"""Forgets the lost files that were put back, but keeps headers that were built again."""
+		self.patches = dict(self.first_patches)
+
+	def check_copy(self, path):
+		"""Opens a repaired copy again. Returns True if every partition is in it as planned."""
+		data = rec_load_image(path)
+		try:
+			copy = RecoveryPlan(data, self.mode)
+			place = lambda plan: sorted((part["number"], part["type"], part["target"], part["size"], part["good"]) for part in plan.parts)
+			self_parts = [dict(part) for part in self.parts]
+			for part in self.parts:
+				self._check(part)
+			same = place(copy) == place(self) and len(copy.regions) == 1
+			self.parts = self_parts
+			return same
+		finally:
+			rec_close_image(data)
+
+	def _find_break(self, at_a, shift_a, at_b, shift_b, prefer_start=False):
+		"""Finds the place between two headers where the offset changes. File chains show it: they only make sense
+		if every sector is read with the right offset."""
+		votes, broken = [], []
+		for part in self.parts:
+			if part["type"] not in REC_EXTENSIONS or part["target"] + part["size"] <= at_a or part["target"] >= at_b:
+				continue
+			votes += self._chain_votes(part, at_a, shift_a, at_b, shift_b)
+			votes += self._directory_votes(part, at_a, shift_a, at_b, shift_b, broken)
+		boundaries = [part["target"] for part in self.parts if at_a < part["target"] <= at_b]
+		if prefer_start:
+			boundaries.insert(0, 0)
+		def remember(at, exact=False):
+			"""Keeps the range in which the change can be. Files with sectors in it may have wrong data."""
+			fitting = [(low, high) for low, high, _ in votes if low <= at <= high]
+			low, high = max([at_a] + [low for low, _ in fitting]), min([at_b] + [high for _, high in fitting])
+			self.doubtful[at] = (at, at + max(0, shift_a - shift_b)) if exact else (low, max(low, high))
+			return at
+
+		if not votes:
+			return remember(boundaries[0] if boundaries else at_a + REC_SECTOR)
+		points = sorted({at_a} | {low for low, _, _ in votes})
+		value = lambda point: sum(weight for low, high, weight in votes if low <= point <= high)
+		best = max(points, key=value)
+		top = value(best)
+		good = [point for point in boundaries if value(point) == top]
+		for sector_at, volume in broken:
+			exact = self._exact_break(sector_at, volume, shift_a, shift_b)
+			if exact and value(sector_at) + value(sector_at + REC_SECTOR) >= top:
+				self.exact.add(exact)
+				return remember(exact, True)
+		return remember(good[0] if good else best)
+
+	def _exact_break(self, sector_at, volume, shift_a, shift_b):
+		"""The exact byte, if the change is in the middle of a directory sector. This saves the entries around it."""
+		best = (4, None)
+		old, new = self.scan.read(sector_at + shift_a), self.scan.read(sector_at + shift_b)
+		lost = max(0, shift_a - shift_b)
+		for cut in range(REC_SECTOR + 1):
+			sector = (old[:cut] + bytes(lost) + new[cut + lost :])[:REC_SECTOR]
+			if len(sector) < REC_SECTOR:
+				continue
+			slots = [sector[i : i + 30] for i in range(2, 256, 32)]
+			links = sector[0] == 0 or volume.index(sector[0], sector[1]) >= 0
+			score = sum(1 for slot in slots if slot[0] & 0x80 and volume.good_slot(slot)) + (0.5 if links else 0)
+			if score > best[0]:
+				best = (score, sector_at + cut)
+		return best[1]
+
+	def _directory_votes(self, part, at_a, shift_a, at_b, shift_b, broken):
+		"""Directory sectors and folder headers are easy to recognize. Each one shows which offset is right for it."""
+		volumes = [RecoveryVolume(part["type"], part["size"], lambda offset, shift=shift: self.scan.read(part["target"] + offset + shift)) for shift in (shift_a, shift_b)]
+		others = {shift for _, _, shift in getattr(self, "regions", [])} - {shift_a, shift_b}
+		volumes += [RecoveryVolume(part["type"], part["size"], lambda offset, shift=shift: self.scan.read(part["target"] + offset + shift)) for shift in others]
+		votes, seen = [], set()
+		if part["type"] in (REC_P81, REC_CPM):  # the directory of a CP/M disk shows it too
+			counts = []
+			for shift in (shift_a, shift_b):
+				raw = RecoveryCPMVolume.raw_directory(lambda offset, shift=shift: self.scan.read(part["target"] + offset + shift))
+				first = raw[0] == 0xE5 or raw[0] in (0x20, 0x21) or RecoveryCPMVolume.good_entry(raw[:32])
+				counts.append(first + sum(raw[at] <= 15 and RecoveryCPMVolume.good_entry(raw[at : at + 32]) for at in range(0, len(raw) - 31, 32)) if RecoveryCPMVolume.is_directory(raw) else 0)
+			if counts[0] > counts[1]:
+				votes.append((part["target"] + 4096, max(at_b, part["target"] + 4096), 30))
+			elif counts[1] > counts[0]:
+				votes.append((min(at_a, part["target"]), part["target"], 30))
+		todo = [(volume.directory_start(), False) for volume in volumes]
+		while todo:
+			place, is_header = todo.pop()
+			index = volumes[0].index(*place)
+			if index < 0 or (place, is_header) in seen:
+				continue
+			seen.add((place, is_header))
+			at = part["target"] + index * REC_SECTOR
+			valid = []
+			for volume in volumes:
+				data = volume.read(*place)
+				valid.append(bool(data) and (volume.is_folder_header(*place) if is_header else volume._is_directory(data)))
+				if valid[-1]:
+					if data[0]:
+						todo.append(((data[0], data[1]), False))
+					if not is_header and part["type"] == REC_NAT:
+						todo += [((data[i + 1], data[i + 2]), True) for i in range(2, 256, 32) if data[i] & 0x0F == 6]
+			others_fit, valid = any(valid[2:]), valid[:2]
+			if valid == [True, False]:
+				votes.append((at + REC_SECTOR, max(at_b, at + REC_SECTOR), 30))
+			elif valid == [False, True]:
+				votes.append((min(at_a, at), at, 30))
+			elif valid == [False, False] and not others_fit and not is_header and at_a < at < at_b:
+				broken.append((at, volumes[0]))
+		return votes
+
+	def _entries_of(self, part, residue):
+		"""All directory entries inside of a partition, wherever they are, for sectors that begin at this offset."""
+		key = (part["target"], residue)
+		if key not in self.entry_cache:
+			volume, out = RecoveryVolume(part["type"], part["size"], None), []
+			begin = max(0, part["target"] - 32 * REC_SECTOR)
+			begin += (part["target"] + residue - begin) % REC_SECTOR
+			end = min(self.scan.length, part["target"] + part["size"] + 32 * REC_SECTOR) - REC_SECTOR
+			for at in range(begin, end + 1, REC_SECTOR):
+				if (self.data[at + 2] & 0x70) == 0 and (self.data[at + 34] & 0x70) == 0 and (self.data[at + 66] & 0x70) == 0:
+					sector = self.scan.read(at)
+					if volume._is_directory(sector):
+						out += [bytes(sector[i : i + 30]) for i in range(2, 256, 32) if sector[i]]
+			self.entry_cache[key] = out
+		return self.entry_cache[key]
+
+	def _chain_votes(self, part, at_a, shift_a, at_b, shift_b):
+		"""For every file: the ranges in which the change must be for the file to be complete."""
+		read = self.scan.read
+		base = part["target"]
+		volumes = [RecoveryVolume(part["type"], part["size"], lambda offset, shift=shift: read(base + offset + shift)) for shift in (shift_a, shift_b)]
+		slots = {}
+		for residue in {shift_a % REC_SECTOR, shift_b % REC_SECTOR} | {shift % REC_SECTOR for _, _, shift in getattr(self, "regions", [])}:
+			for slot in self._entries_of(part, residue):
+				if slot[0] & 0x0F in (1, 2, 3, 4) and (slot[0] & 0x0F == 4 or not slot[19]) and slot[28] + slot[29] * 256:
+					slots[slot] = slot
+		votes = []
+		for slot in slots.values():
+			blocks, budget = slot[28] + slot[29] * 256, 20000
+			# The size of a REL file also counts its side sectors
+			sizes = {blocks} if slot[0] & 0x0F != 4 else {n for n in range(max(1, blocks - 550), blocks) if blocks - n - (n + 119) // 120 in (0, 1)}
+			todo = [(slot[1], slot[2], 0, at_a, at_b)]
+			while todo and budget > 0:
+				track, sector, count, low, high = todo.pop()
+				while True:
+					budget -= 1
+					index = volumes[0].index(track, sector)
+					if index < 0 or count >= blocks or budget <= 0:
+						break
+					at = base + index * REC_SECTOR
+					choices = []
+					if at < high:
+						choices.append((shift_a, max(low, at + REC_SECTOR), high))
+					if at + REC_SECTOR > low:
+						choices.append((shift_b, low, min(high, at)))
+					if at + REC_SECTOR <= low:
+						choices = [(self._shift_at(at, shift_a) if at < at_a else shift_a, low, high)]
+					elif at >= high:
+						choices = [(self._shift_at(at, shift_b) if at >= at_b else shift_b, low, high)]
+					choices = [choice for choice in choices if choice[1] <= choice[2]]
+					if not choices:
+						break
+					count += 1
+					following = []
+					for shift, new_low, new_high in choices:
+						link = read(at + shift, 2)
+						if len(link) < 2:
+							continue
+						if link[0] == 0:
+							if count in sizes and link[1]:
+								votes.append((new_low, new_high, blocks))
+						else:
+							following.append((link[0], link[1], count, new_low, new_high))
+					if not following:
+						break
+					todo += following[1:]
+					track, sector, count, low, high = following[0]
+		return votes
+
+	# --- READING THROUGH THE PLAN ----------------------------------------------------------------
+	def read(self, offset, size=REC_SECTOR):
+		"""Bytes of the repaired image."""
+		if size == REC_SECTOR and offset in self.patches:
+			return self.patches[offset]
+		out = bytearray(size)
+		for start, end, shift in self.regions:
+			if start in self.exact:
+				start += self.regions_hole[start]  # the missing bytes themselves stay empty
+			low, high = max(start, offset), min(end, offset + size)
+			if low < high:
+				source = max(0, low + shift)
+				chunk = bytes(self.data[source : high + shift]) if high + shift > 0 else b""
+				out[source - shift - offset : source - shift - offset + len(chunk)] = chunk
+		for at, data in self.patches.items():
+			low, high = max(at, offset), min(at + REC_SECTOR, offset + size)
+			if low < high:
+				out[low - offset : high - offset] = data[low - at : high - at]
+		return bytes(out)
+
+	def volume(self, part):
+		base = part["target"]
+		return rec_open_volume(part["type"], part["size"], lambda offset: self.read(base + offset), lambda offset, data: self.patches.__setitem__(base + offset, data))
+
+	def _check(self, part):
+		part["good"] = part["bad"] = part["folders"] = 0
+		part["damaged_files"] = []
+		if part["type"] in REC_EXTENSIONS:
+			volume = self.volume(part).walk()
+			part["damaged_files"] = [entry["path"] + entry["name"] for entry in volume.files if not entry["ok"]]
+			part["bad"], part["folders"] = len(part["damaged_files"]), len(volume.folders)
+			part["good"] = len(volume.files) - part["bad"]
+
+	# --- RESULTS ---------------------------------------------------------------------------------
+	def build_table(self, old=None):
+		"""The partition table for the repaired image. Bytes that are right already are kept."""
+		pages = REC_TABLE_PAGES[self.mode]
+		table = bytearray(pages * REC_SECTOR)
+		for page in range(pages):
+			table[page * REC_SECTOR : page * REC_SECTOR + 2] = bytes((1, page + 1)) if page + 1 < pages else b"\x00\xFF"
+		table[2:21] = b"\xFF\x00\x00" + b"SYSTEM".ljust(16, b"\xA0")
+		if old:
+			table[21:32] = old[21:32]
+		for part in self.parts:
+			at = part["number"] * 32
+			table[at + 2] = part["type"]
+			table[at + 5 : at + 21] = part["raw_name"].rstrip(b"\xA0\x00 ")[:16].ljust(16, b"\xA0")
+			table[at + 21 : at + 24] = (part["target"] // REC_BLOCK).to_bytes(3, "big")
+			table[at + 29 : at + 32] = (part["size"] // REC_BLOCK).to_bytes(3, "big")
+		return bytes(table)
+
+	def old_table(self):
+		"""The table sector that is in the image now, or None."""
+		old = self.read(self._table_place())
+		return old if old[2] == 0xFF else None
+
+	def use_table(self, raw):
+		"""Takes the partitions from a saved table instead."""
+		self.parts = [{"number": entry["number"], "type": entry["type"], "name": entry["name"], "raw_name": entry["raw_name"], "target": entry["start"],
+			"size": entry["blocks"] * REC_BLOCK, "from": "table", "source": None} for entry in sorted(RecoveryScan.parse_entries(raw).values(), key=lambda item: item["start"])]
+		for part in self.parts:
+			self._check(part)
+
+	def _table_place(self):
+		if self.mode in REC_FD_LAYOUT:
+			return REC_FD_LAYOUT[self.mode][1] + 0x800
+		if not self.table or self.table["system_start"] is None:
+			raise RecoveryError("The system area of this hard drive image is lost. Extract the partitions instead.")
+		return self.table["system_start"] + self._hd_table_offset()
+
+	def write_image(self, path):
+		"""Writes the repaired image to a new file."""
+		if not self.parts:
+			raise RecoveryError("No partitions were found, so there is nothing to repair.")
+		table_at = self._table_place()
+		with open(path, "wb") as f_out:
+			position = 0
+			while position < self.target_length:
+				size = min(1 << 20, self.target_length - position)
+				f_out.write(self.read(position, size))
+				position += size
+			if self.mode in REC_FD_LAYOUT:
+				f_out.seek(REC_FD_LAYOUT[self.mode][1] + 0x500)
+				block = self.read(REC_FD_LAYOUT[self.mode][1] + 0x500)
+				f_out.write(block if block[0xF0:0xFD] == b"CMD FD SERIES" else self._fd_device_block())
+			f_out.seek(table_at)
+			f_out.write(self.build_table(self.old_table()))
+
+	def _hd_table_offset(self):
+		"""Where the table is, counted from the start of the system area of a hard drive."""
+		start = self.table["system_start"]
+		config = self.read(start + 0x400, 512)
+		return int.from_bytes(config[0x1E6:0x1E8], "big") * REC_SECTOR or 0x10000
+
+	def _fd_device_block(self):
+		blocks = REC_FD_LAYOUT[self.mode][2]
+		out = bytearray((b"\x00" + b"\xFF" * 55) * 4 + bytes(32))
+		out[0x39], out[0x71], out[0xA9] = blocks >> 16, blocks >> 8 & 0xFF, blocks & 0xFF
+		out[0x38] = out[0x70] = out[0xA8] = 0
+		out[0xE2:0xE4] = b"\x01\x01"
+		out[0xF0:0x100] = b"CMD FD SERIES   "
+		return bytes(out)
+
+	def partition_bytes(self, part):
+		return self.read(part["target"], REC_IMAGE_BYTES.get(part["type"], part["size"]))
+
+	def extract(self, folder):
+		"""Writes every partition as a disk image of its own. Returns the file names."""
+		os.makedirs(folder, exist_ok=True)
+		out = []
+		for part in self.parts:
+			path = rec_free_path(os.path.join(folder, f"{part['number']:03d} {rec_safe_filename(part['name'])}{REC_EXTENSIONS.get(part['type'], '.bin')}"))
+			with open(path, "wb") as f_out:
+				f_out.write(self.partition_bytes(part))
+			out.append(path)
+		return out
+
+	def report(self):
+		lines = [f"Image type: {self.mode}, {self.scan.length:,} bytes"]
+		for part in self.parts:
+			state = f"{part['good']} files" if part["type"] in REC_EXTENSIONS else "not checked"
+			state += f" in {part['folders'] + 1} folders" if part["folders"] else ""
+			state += f", {part['bad']} DAMAGED" if part["bad"] else ""
+			lines.append(f"  {part['number']:3}  {REC_TYPE_NAMES[part['type']]:<12} {part['name']:<16}  start {part['target'] // REC_BLOCK:>8}  blocks {part['size'] // REC_BLOCK:>7}  {state}"
+				+ ("" if part["from"] == "table" else "  (found by scanning)"))
+			lines += [f"         damaged: {name}" for name in part["damaged_files"][:20]]
+		if not self.parts:
+			lines.append("  No partitions were found.")
+		lines += [f"* {note}" for note in self.notes]
+		if self.unused:
+			lines.append(f"* {len(self.unused)} old header(s) of earlier partitions are still in the image. They were not used.")
+		lines += [f"* {line}" for line in self.system_notes + [text for text in self.repairs if "missing bytes near" not in text and "extra bytes near" not in text] + self.gaps()]
+		stored = sum(hit["stored"] for hit in self.scan.hits)
+		if stored:
+			lines.append(f"* {stored} disk image(s) stored as files were recognized. They are not partitions.")
+		return "\n".join(lines)
+
+def rec_free_path(path):
+	"""Never overwrite a file: add a number to the name if it exists."""
+	base, ext = os.path.splitext(path)
+	number = 2
+	while os.path.exists(path):
+		path = f"{base} ({number}){ext}"
+		number += 1
+	return path
+
+def rec_read_table_file(path, mode):
+	"""Checks a saved partition table and returns its bytes."""
+	with open(path, "rb") as f_in:
+		raw = f_in.read()
+	pages = REC_TABLE_PAGES[mode]
+	if len(raw) != pages * REC_SECTOR:
+		raise RecoveryError(f"A partition table for {mode} has {pages * REC_SECTOR} bytes. This file has {len(raw)}.")
+	if raw[2] != 0xFF or not RecoveryScan.parse_entries(raw):
+		raise RecoveryError("This file is not a partition table.")
+	end = 0
+	for entry in sorted(RecoveryScan.parse_entries(raw).values(), key=lambda item: item["start"]):
+		if entry["start"] < end:
+			raise RecoveryError(f"In this table, partition {entry['number']} '{entry['name']}' overlaps another one.")
+		end = entry["start"] + entry["blocks"] * REC_BLOCK
+	if mode in REC_FD_LAYOUT and end > REC_FD_LAYOUT[mode][1]:
+		raise RecoveryError("The partitions of this table do not fit on this disk type.")
+	return raw
+
+def rec_geos_file(volume, slot):
+	"""A GEOS file as a .cvt file, or None if it is none."""
+	info = volume.read(slot[19], slot[20]) if slot[19] else None
+	if not info or info[2:5] != b"\x03\x15\xBF":
+		return None
+	out = bytearray((bytes(slot[:30]) + b"PRG formatted GEOS file V1.0").ljust(254, b"\x00") + info[2:])
+	if slot[21] != 1:
+		return bytes(out + volume.data_of(volume.chain(slot[1], slot[2])[0]))
+	index, records = bytearray(volume.read(slot[1], slot[2])[2:]), []
+	for at in range(0, 254, 2):
+		if index[at]:
+			chain = volume.chain(index[at], index[at + 1])[0]
+			if chain:
+				index[at : at + 2] = bytes((len(chain) & 0xFF, volume.read(*chain[-1])[1]))
+				records.append(volume.data_of(chain))
+	for number, record in enumerate(records):
+		out_size = -(-len(record) // 254) * 254 if number + 1 < len(records) else len(record)
+		records[number] = record.ljust(out_size, b"\x00")
+	return bytes(out + index + b"".join(records))
+
+def rec_save_lost(volume, items, folder):
+	"""Writes lost files to a folder on the PC. Returns how many were written."""
+	count = 0
+	for item in items:
+		target = os.path.join(folder, rec_safe_filename(item["name"])) if item["what"] == "folder" else folder
+		for entry in item["files"] if item["what"] == "folder" else [item]:
+			where = os.path.join(target, *[rec_safe_filename(name) for name in entry["path"].split("/") if name and item["what"] == "folder"])
+			os.makedirs(where, exist_ok=True)
+			data, extension = volume.file_data(entry)
+			with open(rec_free_path(os.path.join(where, rec_safe_filename(entry["name"]) + extension)), "wb") as f_out:
+				f_out.write(data)
+			count += 1
+	return count
+
+# ----------------------------------------------------------------------------
+# MODULE: src/07_app_runtime/15_recovery_dialog.py
+# ----------------------------------------------------------------------------
+
+class RecoveryDialog:
+	"""The pop-up that repairs a .d2m, .d4m or .dhd image. It knows what to show and what a key does.
+	Text mode and Pygame only draw it, so both offer the same. The image itself is never changed."""
+	FORMATS = (".d2m", ".d4m", ".dhd")
+	WIDTH, HEIGHT = 60, 14 # Characters and lines of the list
+	KINDS = {"folder": "folder", "scratched": "deleted file", "chain": "without name"}
+
+	@classmethod
+	def can_recover(cls, panel):
+		"""True if the highlighted file is an image that can be repaired."""
+		disk = ViceEngine.highlighted_disk(panel) if panel else None
+		return bool(disk and disk["ext"] in cls.FORMATS)
+
+	def __init__(self, app_state, side):
+		self.app_state, self.side = app_state, side
+		self.disk = ViceEngine.highlighted_disk(app_state[side])
+		self.source = self.disk.get("path", "")
+		self.stem, self.ext = os.path.splitext(self.disk["name"])
+		self.folder = os.path.dirname(self.source) if self.source else app_state[side].get("backed_host_path", "")
+		if not (os.path.isdir(self.folder) and os.access(self.folder, os.W_OK)): # Such as a read-only folder
+			other = app_state["right" if side == "left" else "left"]
+			self.folder = other.get("backed_host_path" if other.get("is_in_container") else "current_path", "")
+		self.data = self.plan = self.found = self.field = None
+		self.result = "Recover CMD Image closed. Nothing was written."
+		self.closed = self.wrote = False
+		self.worker = None
+		self._page("", [])
+		self._work("Reading the image. It is not changed.", self._read, self._show_menu)
+
+	# ------------------------------------------------------------------ pages
+
+	def _page(self, title, lines, footer="[UP/DN] Move | [ENTER] Choose | [ESC] Back", message="", keys=None, field=None, on_enter=None):
+		"""Shows a page. lines: (text, kind, what a choice does or None). kind: text, head, good, bad or item."""
+		self.title, self.lines, self.footer, self.message = title, lines, footer, message
+		self.keys, self.field, self.on_enter = dict(keys or {}), field, on_enter
+		for text, _, action in lines: # The number in front of a choice works as a key
+			number = re.match(r" (\d)\. ", text)
+			if number and action:
+				self.keys[number.group(1)] = action
+		self.top = 0
+		self.at = next((idx for idx, line in enumerate(lines) if line[2]), None)
+		self._scroll_to_cursor()
+
+	def _scroll_to_cursor(self):
+		if self.at is not None:
+			self.top = max(min(self.top, self.at), self.at - self.HEIGHT + 1)
+		self.top = max(0, min(self.top, len(self.lines) - self.HEIGHT))
+
+	def visible(self):
+		"""The lines on the screen: (text, kind, True if the cursor is on it)."""
+		return [(line[0][:self.WIDTH], line[1], self.top + idx == self.at) for idx, line in enumerate(self.lines[self.top : self.top + self.HEIGHT])]
+
+	def subtitle(self):
+		if self.worker:
+			return self.disk["name"][:self.WIDTH]
+		more = f"   (lines {self.top + 1}-{min(len(self.lines), self.top + self.HEIGHT)} of {len(self.lines)})" if len(self.lines) > self.HEIGHT else ""
+		return self.disk["name"][:self.WIDTH - len(more)] + more
+
+	def _wrapped(self, text, kind="text", mark="- "):
+		import textwrap
+		return [((mark if idx == 0 else " " * len(mark)) + line, kind, None) for idx, line in enumerate(textwrap.wrap(text, self.WIDTH - len(mark)) or [""])]
+
+	# ------------------------------------------------------------------ slow work in the background
+
+	def _work(self, text, function, then):
+		"""Runs a function that may take a while, then shows the next page with its result."""
+		import threading
+		self.busy_text, self.busy_since, self.outcome = text, time.time(), None
+		self.message = ""
+
+		def run():
+			try:
+				self.outcome = (True, function())
+			except (RecoveryError, OSError, ValueError, MemoryError) as error:
+				self.outcome = (False, str(error) or type(error).__name__)
+			except Exception as error: # An image can be damaged in any way: tell it instead of waiting forever
+				self.outcome = (False, f"{type(error).__name__}: {error}")
+
+		self.then = then
+		self.worker = threading.Thread(target=run, daemon=True)
+		self.worker.start()
+
+	def tick(self):
+		"""Call this before drawing. It goes on when the work in the background is done."""
+		if not self.worker or self.worker.is_alive():
+			return
+		self.worker = None
+		done, result = self.outcome
+		if done:
+			self.then(result)
+		elif self.plan is None:
+			self._page("RECOVER CMD IMAGE", self._wrapped(result, "bad", ""), "[ESC] Close")
+		else:
+			self._show_menu(None, "ERROR: " + result)
+
+	def busy(self):
+		"""The lines to show while there is work in the background, or None."""
+		if not self.worker:
+			return None
+		return [self.busy_text, "", f"Please wait... {int(time.time() - self.busy_since)} s"]
+
+	# ------------------------------------------------------------------ reading the image
+
+	def _read(self):
+		if self.source:
+			self.data = rec_load_image(self.source)
+		else:
+			handler, meta = self.disk["item"]
+			self.data = bytes(handler.extract_file_bytes(meta))
+		plan = RecoveryPlan(self.data, None, self.disk["name"])
+		if not plan.parts:
+			raise RecoveryError("No partitions were found in this image, not even by searching for them. There is nothing that can be repaired.")
+		self.repaired, self.missing = plan.summary()
+		self.plan = plan
+		return None
+
+	def _show_menu(self, _=None, message=""):
+		plan = self.plan
+		files, bad = sum(part["good"] for part in plan.parts), sum(part["bad"] for part in plan.parts)
+		lines = [(f"{plan.mode}, {len(plan.parts)} partitions, {files} files in order, {bad} damaged", "head", None)]
+		missing = [text for text in self.missing if not text.startswith("Print buffer")]
+		if self.repaired:
+			lines.append((f"{len(self.repaired)} thing(s) can be repaired:", "bad", None))
+			for text in self.repaired:
+				lines += self._wrapped(text)
+		else:
+			lines.append(("Nothing has to be repaired.", "good", None))
+		if missing:
+			lines.append((f"{len(missing)} warning(s) about missing data.", "bad", None))
+		if len(lines) > 6:
+			lines = lines[:5] + [("  ... Choose 2 to read all of it.", "text", None)]
+		lines += [("", "text", None)] * (8 - len(lines) - (1 if self._table_files() else 0))
+		choices = [
+			("Save a repaired copy", self._ask_repaired), ("Show the whole report", self._show_report),
+			("Save every partition as a disk image", self._ask_partitions), ("Find lost files and folders", self._find_lost),
+			("Save the partition table to a file", self._ask_table),
+		]
+		if self._table_files():
+			choices.append(("Use a saved partition table for a copy", self._pick_table))
+		lines += [(f" {idx + 1}. {text}", "item", action) for idx, (text, action) in enumerate(choices)]
+		self._page("RECOVER CMD IMAGE", lines, "[UP/DN] Move | [ENTER] Choose | [ESC] Close", message)
+
+	def _show_report(self):
+		lines = []
+		for number, part in enumerate(self.plan.parts):
+			kind = REC_TYPE_NAMES[part["type"]]
+			state = f"{part['good']} files" if part["type"] in REC_EXTENSIONS else "not checked"
+			lines.append((f"{part['number']:3} {kind:<12} {part['name']:<16} {part['size'] // REC_BLOCK:>7} blocks  {state}", "text" if not part["bad"] else "bad", None))
+			for name in part["damaged_files"]:
+				lines += self._wrapped(f"damaged: {name}", "bad", "      ")
+		for note in self.plan.report().split("\n"):
+			if note.startswith("* "):
+				lines += self._wrapped(note[2:])
+		lines += self._summary_lines(self.repaired, self.missing, "WILL BE REPAIRED IN A COPY:")
+		self._page("REPORT", lines, "[UP/DN] Scroll | [ESC] Back")
+
+	def _summary_lines(self, repaired, missing, title="REPAIRED:"):
+		lines = [("", "text", None), (title, "head", None)]
+		for text in repaired:
+			lines += self._wrapped(text, "good")
+		lines += [] if repaired else [("  Nothing had to be repaired.", "text", None)]
+		lines += [("", "text", None), ("PROBABLY MISSING OR DAMAGED:", "head", None)]
+		for text in missing:
+			lines += self._wrapped(text, "bad")
+		return lines + ([] if missing else [("  Nothing.", "text", None)])
+
+	# ------------------------------------------------------------------ asking for a name
+
+	def _ask_name(self, title, default, extension, action, message=""):
+		"""Asks for the name of a file or, without an extension, of a folder."""
+		field = TextField(default, 200, allowed=ArchiveCreateEngine.is_name_char, wide=True)
+
+		def chosen():
+			name = field.text.strip()
+			if extension and name.lower().endswith(extension.lower()):
+				name = name[:-len(extension)].rstrip()
+			if not name.strip(" ."):
+				self.message = "Type a name first."
+				return
+			target = os.path.join(self.folder, name + extension)
+			if extension and self.source and os.path.exists(target) and os.path.samefile(target, self.source):
+				self.message = "This is the image itself. It is never changed: choose another name."
+			elif os.path.isdir(target) and extension:
+				self.message = "There is a folder with this name."
+			elif os.path.exists(target) and extension:
+				self._page(title, self._wrapped(f"{name + extension} exists already.", "bad", "") + [
+					("", "text", None), (" 1. Choose another name", "item", lambda: self._ask_name(title, name, extension, action)),
+					(" 2. Replace the file", "item", lambda: action(target)),
+				])
+			else:
+				action(target)
+
+		lines = self._wrapped("It goes to this folder:", "text", "") + self._wrapped(self.folder, "head", "")
+		self._page(title, lines, "[ENTER] Save | [ESC] Back", message, field=field, on_enter=chosen)
+
+	def _free_name(self, name, extension=""):
+		return os.path.basename(rec_free_path(os.path.join(self.folder, name + extension)))[:-len(extension) or None]
+
+	def _write(self, target, writer):
+		"""Writes a file under another name first, so that a full disk can't leave half a file behind."""
+		part = target + ".part"
+		try:
+			writer(part)
+			os.replace(part, target)
+		finally:
+			if os.path.exists(part):
+				os.remove(part)
+
+	def _need_space(self, size):
+		if shutil.disk_usage(self.folder).free < size + (1 << 20):
+			raise RecoveryError(f"There is not enough free space for this. {size // 1024:,} KB are needed.")
+
+	# ------------------------------------------------------------------ what can be done
+
+	def _save_copy(self, target, plan, extra=(), after=None):
+		ViceEngine._close_panels(self.app_state, target) if os.path.exists(target) else None
+
+		def write():
+			self._need_space(plan.target_length)
+			self._write(target, plan.write_image)
+			repaired, missing = plan.summary()
+			return list(extra) + repaired, missing, plan.check_copy(target)
+
+		def show(result):
+			repaired, missing, right = result
+			self.wrote = True
+			name = os.path.basename(target)
+			real = [text for text in missing if not text.startswith("Print buffer")]
+			self.result = f"Saved {name}. {len(repaired)} repair(s), {len(real)} warning(s)."
+			lines = self._wrapped(f"Saved as {name}", "head", "")
+			lines += self._wrapped("The copy was opened again: all partitions are in it.", "good", "") if right else self._wrapped(
+				"WARNING: the copy is not as expected. Recover the copy again to see what is wrong with it.", "bad", "")
+			lines += self._summary_lines(repaired, missing)
+			if after:
+				after()
+			self._page("SUMMARY OF THE RECOVERY", lines, "[UP/DN] Scroll | [ESC] Back")
+
+		self._work(f"Writing {os.path.basename(target)}", write, show)
+
+	def _ask_repaired(self):
+		self._ask_name("SAVE A REPAIRED COPY", self._free_name(self.stem + " repaired", self.ext), self.ext, lambda target: self._save_copy(target, self.plan))
+
+	def _ask_partitions(self):
+		def write(target):
+			def run():
+				self._need_space(sum(part["size"] for part in self.plan.parts))
+				return self.plan.extract(target)
+			self._work("Writing the partitions", run, lambda files: self._saved_files(files, target, "partition(s)"))
+		self._ask_name("SAVE EVERY PARTITION AS A DISK IMAGE", self._free_name(self.stem + " partitions"), "", write)
+
+	def _saved_files(self, files, folder, what):
+		self.wrote = True
+		self.result = f"{len(files)} {what} saved in {os.path.basename(folder)}."
+		lines = self._wrapped(f"{len(files)} {what} saved in the folder {os.path.basename(folder)}", "head", "")
+		for path in files:
+			lines += self._wrapped(os.path.relpath(path, folder))
+		damaged = [text for text in self.missing if not text.startswith("Print buffer")]
+		self._page("SUMMARY OF THE RECOVERY", lines + self._summary_lines(self.repaired, damaged)[3 if not self.repaired else 0:], "[UP/DN] Scroll | [ESC] Back")
+
+	def _ask_table(self):
+		extension = REC_TABLE_EXTENSIONS[self.plan.mode].lower()
+
+		def save(target):
+			def write(path):
+				with open(path, "wb") as f_out:
+					f_out.write(self.plan.build_table(self.plan.old_table()))
+			self._write(target, write)
+			self.wrote = True
+			self.result = f"Partition table saved as {os.path.basename(target)}."
+			self._show_menu(None, self.result)
+		self._ask_name("SAVE THE PARTITION TABLE", self._free_name(self.stem, extension), extension, save)
+
+	def _table_files(self):
+		extension = REC_TABLE_EXTENSIONS[self.plan.mode].lower()
+		try:
+			return sorted(name for name in os.listdir(self.folder) if name.lower().endswith(extension))
+		except OSError:
+			return []
+
+	def _pick_table(self):
+		lines = [("Which table is the right one for this image?", "head", None), ("", "text", None)]
+		self._page("USE A SAVED PARTITION TABLE", lines + [(f" {name}", "item", lambda name=name: self._use_table(name)) for name in self._table_files()])
+
+	def _use_table(self, name):
+		raw = rec_read_table_file(os.path.join(self.folder, name), self.plan.mode)
+		plan = RecoveryPlan(self.data, self.plan.mode, self.disk["name"])
+		plan.use_table(raw)
+		self._ask_name("SAVE A COPY WITH THIS TABLE", self._free_name(self.stem + " new table", self.ext), self.ext, lambda target: self._save_copy(target, plan, [f"The partition table {name} was used."]))
+
+	# ------------------------------------------------------------------ lost files
+
+	def _find_lost(self):
+		def search():
+			out = []
+			for part in self.plan.parts:
+				if part["type"] in REC_EXTENSIONS:
+					volume = self.plan.volume(part)
+					out += [{"part": part, "volume": volume, "item": item, "picked": False} for item in volume.find_lost()]
+			return out
+
+		def show(found):
+			self.found = found
+			if found:
+				self._show_lost()
+			else:
+				self._show_menu(None, "No lost files or folders were found.")
+		self._work("Looking for lost files and folders", search, show)
+
+	def _lost_line(self, entry):
+		item = entry["item"]
+		size = f"{len(item['files'])} files" if item["what"] == "folder" else f"{len(item['sectors'])} blk"
+		return f"[{'x' if entry['picked'] else ' '}] {entry['part']['name'][:15]:<15} {self.KINDS[item['what']]:<12} {item['name']:<16} {size}{'' if item['ok'] else ' cut'}"
+
+	def _show_lost(self, at=None, message=""):
+		lines = [(self._lost_line(entry), "item", lambda entry=entry: self._toggle(entry)) for entry in self.found]
+		self._page(f"{len(self.found)} LOST FILES AND FOLDERS (CUT: END IS MISSING)", lines, "[ENTER] Pick | [A] All | [S] Save picked | [ESC] Back", message,
+			{"A": self._toggle_all, "S": self._save_lost, " ": lambda: self._toggle(self.found[self.at])})
+		if at is not None:
+			self.at = at
+			self._scroll_to_cursor()
+
+	def _toggle(self, entry):
+		entry["picked"] = not entry["picked"]
+		self.lines[self.at] = (self._lost_line(entry),) + self.lines[self.at][1:]
+
+	def _toggle_all(self):
+		value = not all(entry["picked"] for entry in self.found)
+		for entry in self.found:
+			entry["picked"] = value
+		self._show_lost(self.at)
+
+	def _save_lost(self):
+		picked = [entry for entry in self.found if entry["picked"]]
+		if not picked:
+			self.message = "Pick at least one with [ENTER], or all with [A]."
+			return
+
+		def to_folder(target):
+			def run():
+				for entry in picked:
+					rec_save_lost(entry["volume"], [entry["item"]], os.path.join(target, rec_safe_filename(entry["part"]["name"])))
+				return [os.path.join(where, name) for where, _, names in os.walk(target) for name in names]
+			self._work("Saving the files", run, lambda files: self._saved_files(files, target, "file(s)"))
+
+		def into_copy(target):
+			extra, failed = [], []
+			for entry in picked:
+				label = f"'{entry['item']['name']}' in partition {entry['part']['number']} '{entry['part']['name']}'"
+				try:
+					entry["volume"].put_back(entry["item"])
+					extra.append(f"{label} was put back.")
+				except RecoveryError as error:
+					failed.append(f"{label} could not be put back: {error}")
+			if not extra:
+				self.plan.undo_put_back()
+				self._show_menu(None, failed[0])
+				return
+			self._save_copy(target, self.plan, extra + failed, self.plan.undo_put_back)
+
+		self._page("SAVE LOST FILES", [
+			(f"{len(picked)} of {len(self.found)} were picked. Where should they go?", "head", None), ("", "text", None),
+			(" 1. To a folder on the computer", "item", lambda: self._ask_name("SAVE LOST FILES", self._free_name(self.stem + " lost files"), "", to_folder)),
+			(" 2. Back into a repaired copy of the image", "item", lambda: self._ask_name("PUT LOST FILES BACK", self._free_name(self.stem + " recovered", self.ext), self.ext, into_copy)),
+		])
+
+	# ------------------------------------------------------------------ keys
+
+	def press(self, key):
+		"""key: UP, DOWN, PGUP, PGDN, HOME, END, ENTER, ESC or a character."""
+		if self.worker:
+			if key == "ESC" and self.plan is None: # Reading can be left. The thread ends by itself
+				self._close()
+			return
+		self.message = ""
+		try:
+			if key == "ESC":
+				self._close() if self.plan is None or self.title == "RECOVER CMD IMAGE" else self._show_menu()
+			elif key == "ENTER":
+				if self.on_enter:
+					self.on_enter()
+				elif self.at is not None:
+					self.lines[self.at][2]()
+			elif key in self.keys:
+				self.keys[key]()
+			elif key in ("UP", "DOWN", "PGUP", "PGDN", "HOME", "END"):
+				self.move({"UP": -1, "DOWN": 1, "PGUP": -self.HEIGHT, "PGDN": self.HEIGHT, "HOME": -len(self.lines), "END": len(self.lines)}[key])
+		except (RecoveryError, OSError) as error:
+			self._show_menu(None, f"ERROR: {error}")
+
+	def move(self, step):
+		if self.worker:
+			return
+		if self.at is None:
+			self.top += step
+		else:
+			places = [idx for idx, line in enumerate(self.lines) if line[2]]
+			self.at = places[max(0, min(len(places) - 1, places.index(self.at) + step))]
+		self._scroll_to_cursor()
+
+	def click(self, row):
+		"""A click on a line of the list."""
+		if not self.worker and 0 <= row < self.HEIGHT and self.top + row < len(self.lines) and self.lines[self.top + row][2]:
+			self.at = self.top + row
+			self.press("ENTER")
+
+	def _close(self):
+		self.closed = True
+		if not self.worker: # Else the thread still reads from it
+			rec_close_image(self.data)
+		if self.wrote:
+			for side in ("left", "right"):
+				panel = self.app_state[side]
+				if not panel.get("is_in_container"):
+					FileCopyEngine.refresh_after_host_change(self.app_state, side)
+					break
+		self.app_state["command_buffer"] = self.result
+
+def tui_recovery_dialog(stdscr, app_state, side):
+	"""Repairs the highlighted .d2m, .d4m or .dhd image, in text mode."""
+	dialog, form = RecoveryDialog(app_state, side), FieldForm()
+	box_w, box_h = 68, 22
+	max_y, max_x = stdscr.getmaxyx()
+	sx, sy = max(0, (max_x - box_w) // 2), max(0, (max_y - box_h) // 2)
+	names = {27: "ESC", 10: "ENTER", 13: "ENTER", 459: "ENTER", curses.KEY_ENTER: "ENTER", curses.KEY_UP: "UP", curses.KEY_DOWN: "DOWN",
+		curses.KEY_PPAGE: "PGUP", curses.KEY_NPAGE: "PGDN", curses.KEY_HOME: "HOME", curses.KEY_END: "END"}
+	stdscr.timeout(100)
+
+	def put(row, text, attr):
+		# Letters that this terminal can't show must not stop the list
+		stdscr.addstr(sy + row, sx + 3, text.encode(sys.stdout.encoding or "utf-8", "replace").decode(sys.stdout.encoding or "utf-8", "replace"), attr)
+
+	while not dialog.closed:
+		dialog.tick()
+		plain, bold = curses.color_pair(4), curses.color_pair(4) | curses.A_BOLD
+		looks = {"text": plain, "item": plain, "head": bold, "good": bold, "bad": curses.color_pair(2) | curses.A_BOLD}
+		form.start(sx + 1, sx + box_w - 1)
+		stdscr.addstr(sy, sx, "┌" + "─" * (box_w - 2) + "┐", plain)
+		for r in range(1, box_h - 1):
+			stdscr.addstr(sy + r, sx, "│" + " " * (box_w - 2) + "│", plain)
+		stdscr.addstr(sy + box_h - 1, sx, "└" + "─" * (box_w - 2) + "┘", plain)
+		stdscr.addstr(sy + 3, sx + 2, "─" * (box_w - 4), plain)
+		put(1, dialog.title or "RECOVER CMD IMAGE", bold)
+		put(2, dialog.subtitle(), plain)
+		busy = dialog.busy()
+		if busy:
+			for idx, text in enumerate(busy):
+				put(6 + idx, text[:62], bold)
+			footer = " [ESC] Cancel " if dialog.plan is None else ""
+		else:
+			for idx, (text, kind, chosen) in enumerate(dialog.visible()):
+				put(4 + idx, f" {text:<60} ", curses.color_pair(3) if chosen else looks[kind])
+			if dialog.field:
+				form.put_text(stdscr, -1, sx + 3, sy + 12, f" Name : [ {dialog.field.show(47)}] ", curses.color_pair(3), dialog.field, True)
+			put(18, dialog.message[:62], looks["bad"])
+			footer = f" {dialog.footer} "
+		if footer:
+			stdscr.addstr(sy + 20, sx + (box_w - len(footer)) // 2, footer, curses.A_REVERSE)
+			form.footer(sx + (box_w - len(footer)) // 2, sy + 20, footer)
+		stdscr.refresh()
+
+		k = EditorMouse.text_getch(stdscr)
+		if k == getattr(curses, "KEY_MOUSE", 409):
+			try:
+				_, x, y, _, bstate = curses.getmouse()
+			except Exception:
+				continue
+			kinds = EditorMouse.text_kinds(bstate)
+			if "wheel_up" in kinds or "wheel_down" in kinds:
+				dialog.move(-3 if "wheel_up" in kinds else 3)
+			elif "press" in kinds:
+				_, label = form.click(x, y)
+				if label:
+					dialog.press(label)
+				elif not dialog.field and sx < x < sx + box_w - 1:
+					dialog.click(y - sy - 4)
+			continue
+		if k < 0 or k > 0x1FF:
+			continue
+		if dialog.field and not busy and k not in (10, 13, 459, 27, curses.KEY_ENTER):
+			dialog.message = ""
+			dialog.field.text_key(k)
+		elif k in names or 32 <= k < 127:
+			dialog.press(names.get(k) or chr(k).upper())
+	stdscr.erase()
+
+# ----------------------------------------------------------------------------
 # MODULE: src/07_app_runtime/99_main_entry.py
 # ----------------------------------------------------------------------------
 
@@ -16719,6 +26002,9 @@ VFSDriverRegistry.register_format(".d4m", D4MFileSystemPlugin)
 VFSDriverRegistry.register_format(".lnx", LNXFileSystemPlugin)
 
 
+VFSDriverRegistry.register_format(".sdl", LNXFileSystemPlugin)
+
+
 VFSDriverRegistry.register_format(".arc", ARCFileSystemPlugin)
 
 
@@ -16738,6 +26024,21 @@ VFSDriverRegistry.register_format(".wra", WRAFileSystemPlugin)
 
 
 VFSDriverRegistry.register_format(".wr3", WRAFileSystemPlugin)
+
+
+VFSDriverRegistry.register_format(".cvt", CVTFileSystemPlugin)
+
+
+VFSDriverRegistry.register_format(".g98", CVTFileSystemPlugin)
+
+
+VFSDriverRegistry.register_format(".lbr", LBRFileSystemPlugin)
+
+
+VFSDriverRegistry.register_format(".ark", ARKFileSystemPlugin)
+
+
+VFSDriverRegistry.register_format(".zip", ZIPFileSystemPlugin)
 
 
 VFSDriverRegistry.register_format(".d81", D81FileSystemPlugin)

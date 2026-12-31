@@ -16,8 +16,12 @@ import subprocess
 os.environ['PYGAME_HIDE_SUPPORT_PROMPT'] = "1"
 
 
-MANDATORY_LIBS = {
-	"curses": "windows-curses" if sys.platform.startswith("win") else None,
+# The program stops if one of these is missing. Curses is not among them: on Windows there is a built-in replacement.
+MANDATORY_LIBS = {}
+
+
+# The program offers to install these, but also runs without them
+OPTIONAL_LIBS = {
 	"pygame": "pygame-ce"
 }
 
@@ -501,7 +505,10 @@ import curses
 import warnings
 warnings.filterwarnings("ignore", category=RuntimeWarning, message=".*avx2.*")
 
-import pygame
+try:
+	import pygame
+except ImportError:
+	pygame = None # Text mode still works; see verify_and_bootstrap_dependencies
 
 
 from datetime import datetime

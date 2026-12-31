@@ -49,7 +49,7 @@ class BaseCMDFloppyPlugin(BaseVFSHandler):
 			return False
 
 		# Extract the Device Identification settings safely
-		self.disk_label_msg = '0 "cmd fd		  " fd 1h'
+		self.disk_label_msg = '0 "cmd fd          " fd 1h'
 
 		# --- PHASE 3: SWEEP THE 32 CONTIGUOUS MASTER PARTITION SECTORS ---
 		p_count = 0 
@@ -105,6 +105,7 @@ class BaseCMDFloppyPlugin(BaseVFSHandler):
 				# Scale parameters precisely to 512-byte hardware blocks to match verified signatures
 				part_node = {
 					"index": p_count,
+					"number": (sec_step * 8) + slot_idx,
 					"name": p_name,
 					"type_flag": p_type,
 					"type_string": type_str,
@@ -135,6 +136,7 @@ class BaseCMDFloppyPlugin(BaseVFSHandler):
 
 		total_fd_blocks = 3200 if self.format_type == "D2M" else 6400
 		self.free_sectors_count = max(0, total_fd_blocks - total_allocated_blocks) * 2
+		CMDPartitionManager.mark_default_partition(self, dev_block_ptr)
 		return True
 
 	def navigate_forward(self, track, sector, name):

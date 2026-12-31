@@ -73,6 +73,10 @@ class RenameEngine:
 			return False, "ERROR: Container is read-only."
 
 		fmt = getattr(h, "format_type", "")
+		if fmt == "CPM":
+			result = h.rename_file(item.get("vfs_meta") or {}, new_clean)
+			FileCopyEngine._refresh_panel_view(panel)
+			return result
 		pet16 = cls._encode_petscii_16(new_clean)
 		disp_new = new_clean.upper()[:16]
 
@@ -149,6 +153,14 @@ class RenameEngine:
 		FileCopyEngine._refresh_panel_view(panel)
 		return True, f"SUCCESS: Renamed '{old_name}' -> '{disp_new}'."
 
+	@staticmethod
+	def _clear_id_mismatch_marks(handler):
+		"""Clears error 29 (disk ID mismatch) from a .d64's error table and keeps all other errors.
+		The marks were made against the old ID, and emulators would go on failing every marked sector."""
+		start = {175531: 174848, 197376: 196608}.get(len(handler.payload))
+		if start is not None:
+			handler.payload[start:] = bytes(handler.payload[start:]).replace(b"\x0B", b"\x01")
+
 	@classmethod
 	def rename_disk_header(cls, panel, new_label, new_id):
 		"""Updates the 16-char disk/partition label and 2-char ID on the active mounted CBM volume."""
@@ -157,6 +169,8 @@ class RenameEngine:
 
 		h = panel["vfs_handler"]
 		fmt = getattr(h, "format_type", "")
+		if DiskValidatorEngine.is_cut_short(h):
+			return False, f"ERROR: This {fmt} image is cut short. Nothing was changed."
 		pet_lbl = cls._encode_petscii_16(new_label)
 		pet_id = cls._encode_petscii_2(new_id, "81" if fmt == "D81" else "2A")
 
@@ -164,6 +178,8 @@ class RenameEngine:
 			hdr = bytearray(h.read_virtual_sector(18, 0))
 			if len(hdr) < 165:
 				return False, "ERROR: Track 18 Sector 0 unreadable."
+			if fmt == "D64" and hdr[162:164] != pet_id:
+				cls._clear_id_mismatch_marks(h)
 			hdr[144:160] = pet_lbl
 			hdr[162:164] = pet_id
 			h.write_virtual_sector(18, 0, bytes(hdr))

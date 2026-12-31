@@ -13,7 +13,17 @@ class DNPFileSystemPlugin(BaseVFSHandler):
 		computed_blocks_count = len(self.payload) // 256
 
 		# Pass the dynamically calculated block length straight down to your lower driver mechanics
+		previous = getattr(self, "dnp_h", None)
 		self.dnp_h = DNPNativeHandler(mem_stream, computed_blocks_count)
+
+		# Refreshing an open image must not leave the folder being viewed, as long as it still exists
+		if previous and (previous.current_track, previous.current_sector) != (1, 1):
+			folder_hdr = self.dnp_h.get_raw_block(previous.current_track, previous.current_sector)
+			if folder_hdr and folder_hdr[2] == 0x48:
+				self.dnp_h.current_track = previous.current_track
+				self.dnp_h.current_sector = previous.current_sector
+				self.dnp_h.current_path = previous.current_path
+				self.dnp_h.history_stack = previous.history_stack
 		
 		# FIXED: Trigger our fresh binary BAM evaluation scanner block
 		bam_info = self.dnp_h.get_dnp_bam_matrix()
@@ -31,9 +41,14 @@ class DNPFileSystemPlugin(BaseVFSHandler):
 
 
 
-		# Clean Initial Entry Point: Hand over the true hardware starting block (Track 1, Sector 1)
-		self.file_list = TUIController.mine_dnp_entries(self.dnp_h, 1, 1)
-		
+		# A fresh image starts at the true hardware root (Track 1, Sector 1)
+		cur_t, cur_s = self.dnp_h.current_track, self.dnp_h.current_sector
+		self.file_list = TUIController.mine_dnp_entries(self.dnp_h, cur_t, cur_s)
+		if (cur_t, cur_s) != (1, 1):
+			folder_view = {}
+			SharedVFSController._sync_dnp_header_label(folder_view, {}, self.dnp_h)
+			self.disk_label_msg = folder_view.get("disk_label_msg", self.disk_label_msg)
+
 	def toggle_sector_allocation_status(self, track, sector):
 		"""Natively flips the allocation bit mask for a CMD Native .dnp partition 
 		by targeting Track 1, Sectors 2-32 using 32-byte track allocation blocks [1.1].
@@ -158,6 +173,7 @@ class DNPFileSystemPlugin(BaseVFSHandler):
 		bam_mgr = BAMManager(self)
 		cur_t = int(vfs_meta_node.get("track", 0))
 		cur_s = int(vfs_meta_node.get("sector", 0))
+		GEOSEngine.free_linked_chains(self, bam_mgr, vfs_meta_node.get("raw_slot"))
 		visited = set()
 
 		while cur_t > 0 and (cur_t, cur_s) not in visited:
@@ -183,6 +199,15 @@ class DNPFileSystemPlugin(BaseVFSHandler):
 
 		self.list_directory()
 		return True
+
+	def is_geos_formatted(self):
+		return GEOSEngine.is_disk_formatted(self)
+
+	def write_geos_file(self, filename, cvt_bytes, convert_disk=False):
+		"""Writes a .CVT stream as a native GEOS GSEQ/VLIR file, optionally GEOS-formatting the disk first."""
+		result = GEOSEngine.write_file(self, filename, cvt_bytes, convert_disk)
+		self.list_directory()
+		return result
 
 	def write_file(self, filename, raw_bytes, file_type="PRG"):
 		"""Writes a flat CBM file (PRG/SEQ/USR) into a CMD Native (.dnp) partition (root or subdirectory)."""
@@ -520,7 +545,9 @@ class DNPNativeHandler(BaseContainerHandler):
 		header_track = track
 		header_sector = sector
 		
-		while lt != 0:
+		followed = set()  # A damaged or protected disk can have a chain that never ends
+		while lt != 0 and (lt, ls) not in followed:
+			followed.add((lt, ls))
 			try:
 				sec_data = self.read_virtual_sector(lt, ls)
 			except IndexError:
@@ -564,6 +591,7 @@ class DNPNativeHandler(BaseContainerHandler):
 					s_lbl = "SUB-DIR"
 				else:
 					t_lbl = "PRG" if act_t == 0x02 else "SEQ" if act_t == 0x01 else "USR" if act_t == 0x03 else "REL" if act_t == 0x04 else "???"
+					t_lbl = GEOSEngine.file_label(self, slot) or t_lbl
 					s_lbl = f"{b_cnt}B"
 					
 				entries.append({

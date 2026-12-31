@@ -169,7 +169,11 @@ class FileInfoEngine:
 					byte_size = cbm_blocks * 254
 
 		# Assumed 16-bit little-endian load address & Start..End memory range
-		if not is_dir and len(raw_bytes) >= 2:
+		if fmt.startswith(("CPM", "CP/M")):
+			is_program = name.upper().endswith(".COM")
+			load_str = "$0100 (256)" if is_program else "N/A (CP/M file)"
+			range_str = f"$0100 - ${byte_size + 255:04X} ({byte_size} B)" if is_program and 0 < byte_size < 65280 else "N/A"
+		elif not is_dir and len(raw_bytes) >= 2:
 			load_addr = raw_bytes[0] | (raw_bytes[1] << 8)
 			payload_len = max(0, len(raw_bytes) - 2)
 			end_addr = load_addr + max(0, payload_len - 1)

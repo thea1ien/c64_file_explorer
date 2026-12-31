@@ -5,7 +5,7 @@ class ARCFileSystemPlugin(BaseVFSHandler):
 	"""Read-only VFS adapter for Commodore 64/128 .ARC, .SDA, .SFX, and .LHA/.LZH archives.
 	Supports full decompression for:
 	  - ARC / SDA modes: 0 (Stored), 1 (Packed RLE), 2 (Squeezed Huffman),
-		3 (Crunched LZW), 4 (Squeezed + Packed), 5 (Crunched 1-pass)
+		3 (Crunched LZW), 4 (Squeezed + Packed), 5 (Crunched 1-pass), versions 1 and 2
 	  - SFX / LHA methods: -lh0- (Stored), -lh1- (4KB LZSS + Dynamic Adaptive Huffman)
 	"""
 
@@ -19,169 +19,204 @@ class ARCFileSystemPlugin(BaseVFSHandler):
 	def get_sfx_stub_bytes(cls):
 		return zlib.decompress(base64.b64decode(cls.SFX_STUB_ZLIB_B64))
 
+	_CRC16_TABLE = []
+	for _value in range(256):
+		for _ in range(8):
+			_value = (_value >> 1) ^ 0xA001 if _value & 1 else _value >> 1
+		_CRC16_TABLE.append(_value)
+	del _value, _
+
 	@staticmethod
-	def detect_archive(buf):
-		for sig in (b"-lh0-", b"-lh1-", b"-lh5-"):
-			idx = buf.find(sig)
-			if 2 <= idx < 8192:
+	def _read_arc_header(buf, pos):
+		"""Reads the entry header at pos. Returns None where no valid entry starts, which is how an archive ends."""
+		if pos < 0 or pos + 11 > len(buf):
+			return None
+		version, mode, name_len = buf[pos], buf[pos + 1], buf[pos + 10]
+		type_letter = chr(buf[pos + 9])
+		if version not in (1, 2) or mode > (5 if version == 2 else 2) or type_letter not in "PSUR" or not 1 <= name_len <= 16:
+			return None
+		end = pos + 11 + name_len
+		record_len = dos_date = 0
+		if version == 2:
+			if end + 3 > len(buf):
+				return None
+			record_len, dos_date = buf[end], buf[end + 1] | (buf[end + 2] << 8)
+			end += 3
+		escape = 0xFE
+		if mode == 1:
+			if end >= len(buf):
+				return None
+			escape = buf[end]
+			end += 1
+		return {
+			"version": version, "mode": mode, "type": type_letter, "raw_name": bytes(buf[pos + 11 : pos + 11 + name_len]),
+			"csum": buf[pos + 2] | (buf[pos + 3] << 8), "size": int.from_bytes(buf[pos + 4 : pos + 7], "little"),
+			"blocks": buf[pos + 7] | (buf[pos + 8] << 8), "record_len": record_len, "date": dos_date,
+			"escape": escape, "data_start": end,
+		}
+
+	@staticmethod
+	def _read_lha_header(buf, pos):
+		"""Reads a level 0 LHA header, the only kind the Commodore programs use. Returns None if there is none here."""
+		if pos < 0 or pos + 24 > len(buf) or buf[pos] < 22:
+			return None
+		header_len, name_len = buf[pos], buf[pos + 21]
+		data_start = pos + 2 + header_len
+		if buf[pos + 2 : pos + 5] != b"-lh" or buf[pos + 6 : pos + 7] != b"-" or buf[pos + 20] != 0:
+			return None
+		if data_start > len(buf) or 22 + name_len > header_len or sum(buf[pos + 2 : data_start]) & 0xFF != buf[pos + 1]:
+			return None
+		crc_at = pos + 22 + name_len
+		return {
+			"method": buf[pos + 2 : pos + 7].decode("ascii", errors="replace"), "raw_name": bytes(buf[pos + 22 : crc_at]),
+			"packed": int.from_bytes(buf[pos + 7 : pos + 11], "little"), "size": int.from_bytes(buf[pos + 11 : pos + 15], "little"),
+			"crc": buf[crc_at] | (buf[crc_at + 1] << 8), "data_start": data_start,
+		}
+
+	@classmethod
+	def detect_archive(cls, buf):
+		"""Finds where the first entry starts. Returns (offset, kind), or (-1, "UNKNOWN")."""
+		# LHA: at the start of the file, or behind the loader of a self-extracting one
+		idx = buf.find(b"-lh", 2, 8192)
+		while idx != -1:
+			if cls._read_lha_header(buf, idx - 2):
 				return idx - 2, "SFX_LHA"
-		if len(buf) >= 12 and buf[0] in (1, 2) and buf[1] in (0, 1, 2, 3, 4, 5) and 1 <= buf[10] <= 16:
+			idx = buf.find(b"-lh", idx + 1, 8192)
+		# SDA: a BASIC line "SYS nnnn", whose line number tells how many blocks the loader takes
+		if len(buf) > 32 and buf[0] == 1 and buf[6] == 0x9E:
+			line = buf[4] | (buf[5] << 8)
+			for skip in (line - 6, line - 7):
+				if skip > 0 and cls._read_arc_header(buf, skip * 254):
+					return skip * 254, "SDA_ARC"
+			for skip in range(1, 33):
+				if cls._read_arc_header(buf, skip * 254):
+					return skip * 254, "SDA_ARC"
+		if cls._read_arc_header(buf, 0):
 			return 0, "RAW_ARC"
-		if len(buf) > 32 and buf[0] == 0x01 and buf[1] in (0x08, 0x1C):
-			basic_end = buf.find(b"\x00\x00", 4, 512)
-			if basic_end != -1:
-				for off in range(basic_end + 2, min(len(buf) - 12, 8192)):
-					ver, mode, nlen = buf[off], buf[off + 1], buf[off + 10]
-					ftype = buf[off + 9]
-					c_blks = buf[off + 7] | (buf[off + 8] << 8)
-					if ver in (1, 2) and mode in (0, 1, 2, 3, 4, 5) and 1 <= nlen <= 16 and ftype in (0x50, 0x53, 0x55, 0x52) and 1 <= c_blks <= 4096:
-						return off, "SDA_ARC"
 		return -1, "UNKNOWN"
 
 	@staticmethod
-	def _arc_unpack_rle(data, rle_esc=0xFE):
+	def _arc_unpack_rle(data, rle_esc=0xFE, version=2):
+		"""Runs are stored as: escape byte, count, value. A count of 0 means 256 copies (255 in version 1)."""
 		out = bytearray()
 		i, n = 0, len(data)
 		while i < n:
-			b = data[i]
-			i += 1
-			if b == rle_esc:
-				if i >= n:
-					break
-				cnt = data[i]
-				i += 1
-				if cnt == 0:
-					out.append(rle_esc)
-				else:
-					if i >= n:
-						break
-					val = data[i]
-					i += 1
-					out.extend([val] * cnt)
-			else:
-				out.append(b)
+			nxt = data.find(bytes([rle_esc]), i)
+			if nxt < 0:
+				nxt = n
+			out += data[i:nxt]
+			if nxt + 2 >= n:
+				break
+			out += bytes([data[nxt + 2]]) * (data[nxt + 1] or (255 if version == 1 else 256))
+			i = nxt + 3
 		return bytes(out)
 
 	@staticmethod
-	def _arc_unsqueeze_huffman(data, orig_limit=None):
-		if not data:
-			return b""
-		pos, bmask = 0, 0
-		def rbit():
-			nonlocal pos, bmask
-			if bmask == 0:
-				bmask = 1
-			if pos >= len(data):
-				return 0
-			bit = 1 if (data[pos] & bmask) else 0
-			bmask = (bmask << 1) & 0xFF
-			if bmask == 0:
-				pos += 1
+	def _arc_bit_reader(data):
+		"""Returns a function that reads the next bit, lowest bit of each byte first, or -1 at the end."""
+		pos, limit = 0, len(data) * 8
+		def read_bit():
+			nonlocal pos
+			if pos >= limit:
+				return -1
+			bit = (data[pos >> 3] >> (pos & 7)) & 1
+			pos += 1
 			return bit
+		return read_bit
 
+	@staticmethod
+	def _arc_unsqueeze_huffman(data, size=None):
+		"""Huffman: for each of the 256 byte values a 5-bit code length and the code, then the coded data."""
+		read_bit = ARCFileSystemPlugin._arc_bit_reader(data)
 		root = {}
 		for sym in range(256):
 			blen = 0
 			for b in range(5):
-				blen |= rbit() << b
-			if blen >= 25:
-				return b""
-			if blen > 0:
-				node = root
-				for _ in range(blen - 1):
-					bit = rbit()
-					if bit not in node:
-						node[bit] = {}
-					node = node[bit]
-				node[rbit()] = sym
-
+				blen |= max(0, read_bit()) << b
+			if blen > 24:
+				raise ValueError("The archive is damaged.")
+			node = root
+			for left in range(blen, 0, -1):
+				bit = read_bit()
+				if left == 1:
+					node[bit] = sym
+				else:
+					node = node.setdefault(bit, {})
+					if not isinstance(node, dict):
+						raise ValueError("The archive is damaged.")
 		out = bytearray()
-		while (orig_limit is None or len(out) < orig_limit) and pos < len(data):
+		while size is None or len(out) < size:
 			node = root
 			while isinstance(node, dict):
-				bit = rbit()
-				if bit not in node:
+				node = node.get(read_bit())
+				if node is None:
 					return bytes(out)
-				node = node[bit]
 			out.append(node)
 		return bytes(out)
 
 	@staticmethod
-	def _arc_uncrunch_lzw(data, one_pass=False, orig_limit=None):
-		if not data:
-			return b""
-		pos, bmask = 0, 0
-		def rbit():
-			nonlocal pos, bmask
-			if bmask == 0:
-				bmask = 1
-			if pos >= len(data):
-				return -1
-			bit = 1 if (data[pos] & bmask) else 0
-			bmask = (bmask << 1) & 0xFF
-			if bmask == 0:
-				pos += 1
-			return bit
-
-		def rcode(nbits):
+	def _arc_uncrunch_lzw(data):
+		"""LZW with 9 to 12 bit codes; 256 ends the data.
+		Returns (data, trailer): one-pass crunching puts the checksum and size behind the end code, as they were not known sooner."""
+		read_bit = ARCFileSystemPlugin._arc_bit_reader(data)
+		used = 0
+		def read_code(nbits):
+			nonlocal used
 			val = 0
 			for _ in range(nbits):
-				b = rbit()
+				b = read_bit()
 				if b < 0:
 					return -1
 				val = (val << 1) | b
+			used += nbits
 			return val
 
-		MAX_BITS = 12
-		CLEAR_CODE = 256
-		EOF_CODE = 257
-		FIRST_CODE = 258
+		table = [bytes([i]) for i in range(256)] + [None, None]
 		code_size = 9
-		next_code = FIRST_CODE
-		table = {i: bytes([i]) for i in range(256)}
-		raw = bytearray()
-		prev_seq = None
-
+		out = bytearray()
+		prev = None
 		while True:
-			code = rcode(code_size)
-			if code < 0 or code == EOF_CODE:
-				break
-			if code == CLEAR_CODE:
-				code_size = 9
-				next_code = FIRST_CODE
-				table = {i: bytes([i]) for i in range(256)}
-				prev_seq = None
-				continue
-			if code in table:
+			code = read_code(code_size)
+			if code == 256:
+				csum, size, _ = read_code(16), read_code(24), read_code(16)
+				return bytes(out), {"csum": csum, "size": size, "packed": (used + 7) // 8}
+			if code < 0 or code == 257:
+				return bytes(out), None
+			if code < len(table):
 				seq = table[code]
-			elif code == next_code and prev_seq is not None:
-				seq = prev_seq + prev_seq[:1]
+			elif code == len(table) and prev is not None and code < 4096:
+				seq = prev + prev[:1]
 			else:
-				break
-			raw.extend(seq)
-			if prev_seq is not None and next_code < (1 << MAX_BITS):
-				table[next_code] = prev_seq + seq[:1]
-				next_code += 1
-				if next_code >= (1 << code_size) - 1 and code_size < MAX_BITS:
+				raise ValueError("The archive is damaged.")
+			out += seq
+			if prev is not None and len(table) < 4096:
+				table.append(prev + seq[:1])
+				if len(table) >= (1 << code_size) - 1 and code_size < 12:
 					code_size += 1
-			prev_seq = seq
-
-		raw_bytes = bytes(raw)
-		if one_pass:
-			return raw_bytes[:orig_limit] if orig_limit else raw_bytes
-		unpacked = ARCFileSystemPlugin._arc_unpack_rle(raw_bytes, rle_esc=0xFE)
-		return unpacked[:orig_limit] if orig_limit else unpacked
-
+			prev = seq
 
 	@staticmethod
-	def _lha_decompress_lh1(comp_data, orig_size):
-		"""Standard LHA -lh1- (4KB sliding window LZSS + Dynamic Adaptive Huffman)."""
-		if orig_size <= 0:
-			return b""
-		N = 4096
+	def arc_checksum(data, version=2):
+		"""Checksum of the unpacked file. Version 2 mixes in the position, so that swapped bytes are found too."""
+		if version == 1:
+			return sum(data) & 0xFFFF
+		return sum(b ^ ((i + 1) & 0xFF) for i, b in enumerate(data)) & 0xFFFF
+
+	@staticmethod
+	def lha_crc(data):
+		crc = 0
+		table = ARCFileSystemPlugin._CRC16_TABLE
+		for b in data:
+			crc = (crc >> 8) ^ table[(crc ^ b) & 0xFF]
+		return crc
+
+	@staticmethod
+	def _lh1_codec(char_count=None):
+		"""The parts -lh1- packing and unpacking share: the adaptive Huffman tree and the table for match distances.
+		Returns (son, prnt, update, T_SIZE, d_code, d_len)."""
 		F = 60
 		THRESHOLD = 2
-		N_CHAR = 256 - THRESHOLD + F
+		N_CHAR = char_count or 256 - THRESHOLD + F
 		T_SIZE = N_CHAR * 2 - 1
 		R_ROOT = T_SIZE - 1
 		MAX_FREQ = 0x8000
@@ -268,8 +303,17 @@ class ARCFileSystemPlugin(BaseVFSHandler):
 			rep = 1 << (8 - plen_v)
 			d_code.extend([idx_p] * rep)
 			d_len.extend([plen_v] * rep)
+		return son, prnt, update, T_SIZE, d_code, d_len
 
-
+	@staticmethod
+	def _lha_decompress_lh1(comp_data, orig_size):
+		"""Standard LHA -lh1- (4KB sliding window LZSS + Dynamic Adaptive Huffman)."""
+		if orig_size <= 0:
+			return b""
+		N = 4096
+		F = 60
+		son, _, update, T_SIZE, d_code, d_len = ARCFileSystemPlugin._lh1_codec()
+		R_ROOT = T_SIZE - 1
 		pos, bit_buf, bit_cnt = 0, 0, 0
 		def get_bits(n_bits):
 			nonlocal pos, bit_buf, bit_cnt
@@ -312,6 +356,32 @@ class ARCFileSystemPlugin(BaseVFSHandler):
 					ring[r_pos] = b_m
 					r_pos = (r_pos + 1) & (N - 1)
 		return bytes(out[:orig_size])
+
+	def _build_virtual_sectors(self, buf, start):
+		"""Presents the archive as linked 254-byte blocks for the sector viewer."""
+		self.virtual_disk_sectors = []
+		for idx in range(start, len(buf), 254):
+			sb = bytearray(256)
+			sb[0], sb[1] = 1, (len(self.virtual_disk_sectors) + 1) & 0xFF
+			chunk = buf[idx : idx + 254]
+			sb[2 : 2 + len(chunk)] = chunk
+			self.virtual_disk_sectors.append(sb)
+		if self.virtual_disk_sectors:
+			self.virtual_disk_sectors[-1][0:2] = b"\x00\xff"
+
+	def _add_entry(self, raw_name, type_letter, size, modified, meta):
+		blocks = max(1, (size + 253) // 254)
+		meta.update({"raw_name": raw_name, "blocks": blocks, "bytes": size})
+		self.file_list.append({
+			"name": PETSCIIDecoder.decode_name(raw_name).replace("_", " ").strip() or "NONAME",
+			"is_directory": False,
+			"is_virtual_container": False,
+			"type_display": self.FTYPE_MAP.get(type_letter, "PRG"),
+			"size_display": str(blocks),
+			"modify_time_str": modified,
+			"vfs_meta": meta,
+		})
+
 	def mount(self):
 		self.default_dir_track = 1
 		self.default_dir_sector = 0
@@ -320,126 +390,58 @@ class ARCFileSystemPlugin(BaseVFSHandler):
 		self.read_only = True
 		self.file_list = [{
 			"name": "..", "is_directory": True, "is_virtual_container": False,
-			"type_display": "UP-DIR", "size_display": ".", "modify_time_str": "	 -- -- --  "
+			"type_display": "UP-DIR", "size_display": ".", "modify_time_str": "  -- -- --  "
 		}]
 
 		buf = bytes(self.payload)
 		pos, kind = self.detect_archive(buf)
-		self.archive_kind = kind
-		label_map = {"RAW_ARC": "C64 ARC ARCHIVE", "SDA_ARC": "C64 SDA ARCHIVE", "SFX_LHA": "C64/128 SFX ARCHIVE"}
-		self.disk_label_msg = f'0 "{label_map.get(kind, "C64 ARCHIVE"):<16}" AR 2A'
 		if pos < 0:
+			raise ValueError("No ARC or LHA archive was found in this file.")
+		self.archive_kind = kind
+		label_map = {"RAW_ARC": "C64 ARC ARCHIVE", "SDA_ARC": "C64 SDA ARCHIVE", "SFX_LHA": "C64/128 SFX ARCHIVE" if pos else "LHA ARCHIVE"}
+		self.disk_label_msg = f'0 "{label_map[kind]:<16}" AR 2A'
+		self._build_virtual_sectors(buf, pos)
+
+		if kind == "SFX_LHA":
+			while True:
+				hdr = self._read_lha_header(buf, pos)
+				if not hdr:
+					break
+				raw_name, _, type_part = hdr["raw_name"].partition(b"\x00")
+				# Names are ASCII in LHA: turn the letters into their PETSCII codes
+				raw_name = bytes(b - 32 if 97 <= b <= 122 else b + 128 if 65 <= b <= 90 else b for b in raw_name)
+				self._add_entry(raw_name, type_part[:1].decode("latin-1").upper(), hdr["size"], "  -- -- --  ", {
+					"kind": "LHA", "method": hdr["method"], "crc": hdr["crc"], "orig_bytes": hdr["size"],
+					"data_start": hdr["data_start"], "data_end": hdr["data_start"] + hdr["packed"],
+				})
+				pos = hdr["data_start"] + hdr["packed"]
 			return
 
-		self.virtual_disk_sectors = []
-		idx = pos
-		while idx < len(buf):
-			chunk = buf[idx : idx + 254]
-			if not chunk:
+		while True:
+			hdr = self._read_arc_header(buf, pos)
+			if not hdr:
 				break
-			if len(chunk) < 254:
-				chunk = chunk + (b"\x00" * (254 - len(chunk)))
-			sb = bytearray(256)
-			nxt_s = len(self.virtual_disk_sectors) + 1
-			sb[0] = 1
-			sb[1] = nxt_s & 0xFF
-			sb[2:256] = chunk
-			self.virtual_disk_sectors.append(sb)
-			idx += 254
-		if self.virtual_disk_sectors:
-			self.virtual_disk_sectors[-1][0] = 0x00
-			self.virtual_disk_sectors[-1][1] = 0xFF
-
-		if kind in ("RAW_ARC", "SDA_ARC"):
-			while pos + 11 <= len(buf):
-				ver = buf[pos]
-				if ver in (0x00, 0x1A) or ver not in (1, 2):
+			if hdr["mode"] == 5:
+				# Only the end of the data tells the size and checksum
+				try:
+					_, trailer = self._arc_uncrunch_lzw(buf[hdr["data_start"]:])
+				except ValueError:
+					trailer = None
+				if not trailer or trailer["size"] < 0:
 					break
-				mode = buf[pos + 1]
-				csum = buf[pos + 2] | (buf[pos + 3] << 8)
-				orig_sz = buf[pos + 4] | (buf[pos + 5] << 8) | (buf[pos + 6] << 16)
-				comp_blks = buf[pos + 7] | (buf[pos + 8] << 8)
-				ft_ch = chr(buf[pos + 9]).upper() if 32 <= buf[pos + 9] <= 126 else "P"
-				ftype = self.FTYPE_MAP.get(ft_ch, "PRG")
-				nlen = buf[pos + 10]
-				if nlen == 0 or nlen > 16 or pos + 11 + nlen > len(buf) or comp_blks == 0:
-					break
-				clean_name = PETSCIIDecoder.decode_name(buf[pos + 11 : pos + 11 + nlen]).replace("_", " ").strip()
-				hdr_end = pos + 11 + nlen
-				dos_date = 0
-				if ver == 2:
-					if hdr_end + 3 > len(buf):
-						break
-					dos_date = buf[hdr_end + 1] | (buf[hdr_end + 2] << 8)
-					hdr_end += 3
-
-				entry_end = min(len(buf), pos + (comp_blks * 254))
-				orig_blks = (orig_sz + 253) // 254 if orig_sz > 0 else comp_blks
-				mod_str = "	 -- -- --  "
-				if dos_date:
-					mod_str = f"{((dos_date >> 9) & 0x7F) + 1980:04d}-{(dos_date >> 5) & 0x0F:02d}-{dos_date & 0x1F:02d}"
-
-				self.file_list.append({
-					"name": clean_name or "NONAME",
-					"is_directory": False,
-					"is_virtual_container": False,
-					"type_display": ftype,
-					"size_display": str(orig_blks),
-					"modify_time_str": mod_str,
-					"vfs_meta": {
-						"kind": "ARC",
-						"mode": mode,
-						"data_start": hdr_end,
-						"data_end": entry_end,
-						"orig_bytes": orig_sz,
-						"csum": csum,
-						"blocks": orig_blks,
-						"bytes": orig_sz,
-					},
-				})
-				pos = entry_end
-
-		elif kind == "SFX_LHA":
-			while pos + 22 <= len(buf):
-				hdr_len = buf[pos]
-				if hdr_len in (0x00, 0x1A):
-					break
-				method = buf[pos + 2 : pos + 7].decode("ascii", errors="replace")
-				if not method.startswith("-lh"):
-					break
-				comp_sz = int.from_bytes(buf[pos + 7 : pos + 11], "little")
-				orig_sz = int.from_bytes(buf[pos + 11 : pos + 15], "little")
-				nlen = buf[pos + 21]
-				raw_nm = buf[pos + 22 : pos + 22 + nlen]
-				if b"\x00" in raw_nm:
-					nm_b, ext_b = raw_nm.split(b"\x00", 1)
-					clean_name = nm_b.decode("ascii", errors="replace").strip()
-					ftype = self.FTYPE_MAP.get(chr(ext_b[0]).upper(), "PRG") if ext_b else "PRG"
-				else:
-					clean_name = raw_nm.decode("ascii", errors="replace").strip()
-					ftype = "PRG"
-
-				data_start = pos + 2 + hdr_len
-				data_end = min(len(buf), data_start + comp_sz)
-				orig_blks = (orig_sz + 253) // 254 if orig_sz > 0 else 1
-				self.file_list.append({
-					"name": clean_name or "NONAME",
-					"is_directory": False,
-					"is_virtual_container": False,
-					"type_display": ftype,
-					"size_display": str(orig_blks),
-					"modify_time_str": "  -- -- --	",
-					"vfs_meta": {
-						"kind": "LHA",
-						"method": method,
-						"data_start": data_start,
-						"data_end": data_end,
-						"orig_bytes": orig_sz,
-						"blocks": orig_blks,
-						"bytes": orig_sz,
-					},
-				})
-				pos = data_end
+				hdr.update(csum=trailer["csum"], size=trailer["size"])
+				hdr["blocks"] = (hdr["data_start"] + trailer["packed"] - pos + 253) // 254
+			if hdr["blocks"] == 0:
+				break
+			modified, date = "  -- -- --  ", hdr["date"]
+			if date:
+				modified = f"{((date >> 9) & 0x7F) + 1980:04d}-{(date >> 5) & 0x0F:02d}-{date & 0x1F:02d}"
+			end = pos + hdr["blocks"] * 254
+			self._add_entry(hdr["raw_name"], hdr["type"], hdr["size"], modified, {
+				"kind": "ARC", "mode": hdr["mode"], "version": hdr["version"], "escape": hdr["escape"], "csum": hdr["csum"],
+				"record_len": hdr["record_len"], "orig_bytes": hdr["size"], "data_start": hdr["data_start"], "data_end": end,
+			})
+			pos = end
 
 	def read_virtual_sector(self, track, sector):
 		if 0 <= sector < len(self.virtual_disk_sectors):
@@ -447,37 +449,30 @@ class ARCFileSystemPlugin(BaseVFSHandler):
 		return bytearray(256)
 
 	def extract_file_bytes(self, vfs_meta_node):
-		buf = bytes(self.payload)
-		kind = vfs_meta_node.get("kind", "ARC")
-		d_start = int(vfs_meta_node.get("data_start", 0))
-		d_end = int(vfs_meta_node.get("data_end", len(buf)))
-		orig_sz = int(vfs_meta_node.get("orig_bytes", 0))
-		comp_slice = buf[d_start:d_end]
+		"""Unpacks one file and checks it, so that a damaged archive never gives a wrong file without notice."""
+		meta = vfs_meta_node
+		size = meta["orig_bytes"]
+		packed = bytes(self.payload[meta["data_start"] : meta["data_end"]])
 
-		if kind == "LHA":
-			method = vfs_meta_node.get("method", "-lh0-")
-			if method == "-lh0-":
-				return comp_slice[:orig_sz] if orig_sz > 0 else comp_slice
-			return self._lha_decompress_lh1(comp_slice, orig_sz)
-
-		mode = int(vfs_meta_node.get("mode", 0))
-		if mode == 0: # Stored
-			return comp_slice[:orig_sz] if orig_sz > 0 else comp_slice
-		elif mode == 1: # Packed (RLE 0xFE)
-			raw = self._arc_unpack_rle(comp_slice, rle_esc=0xFE)
-			return raw[:orig_sz] if orig_sz > 0 else raw
-		elif mode == 2: # Squeezed (256 x 5-bit Huffman tree)
-			raw = self._arc_unsqueeze_huffman(comp_slice, orig_limit=(orig_sz if orig_sz > 0 else None))
-			return raw[:orig_sz] if orig_sz > 0 else raw
-		elif mode == 3: # Crunched (Early-change 9..12-bit LZW + RLE 0xFE)
-			raw = self._arc_uncrunch_lzw(comp_slice, one_pass=False, orig_limit=(orig_sz if orig_sz > 0 else None))
-			return raw[:orig_sz] if orig_sz > 0 else raw
-		elif mode == 4: # Squeezed + Packed (Huffman + RLE 0xFE)
-			sqz = self._arc_unsqueeze_huffman(comp_slice)
-			raw = self._arc_unpack_rle(sqz, rle_esc=0xFE)
-			return raw[:orig_sz] if orig_sz > 0 else raw
-		elif mode == 5: # Crunched 1-pass (Early-change 9..12-bit LZW without RLE)
-			raw = self._arc_uncrunch_lzw(comp_slice, one_pass=True, orig_limit=(orig_sz if orig_sz > 0 else None))
-			return raw[:orig_sz] if orig_sz > 0 else raw
-		return comp_slice
-
+		if meta["kind"] == "LHA":
+			if meta["method"] not in ("-lh0-", "-lh1-"):
+				raise ValueError(f"LHA method {meta['method']} is not supported. Commodore archives use -lh0- and -lh1-.")
+			if len(packed) < meta["data_end"] - meta["data_start"]:
+				raise ValueError("The archive is cut short: this file is not complete.")
+			data = packed if meta["method"] == "-lh0-" else self._lha_decompress_lh1(packed, size)
+			good = self.lha_crc(data) == meta["crc"]
+		else:
+			mode, version = meta["mode"], meta["version"]
+			if mode in (2, 4):
+				data = self._arc_unsqueeze_huffman(packed, size if mode == 2 else None)
+			elif mode in (3, 5):
+				data, _ = self._arc_uncrunch_lzw(packed)
+			else:
+				data = packed
+			if mode not in (0, 2):
+				data = self._arc_unpack_rle(data, meta["escape"], version)
+			data = data[:size]
+			good = self.arc_checksum(data, version) == meta["csum"]
+		if len(data) != size or not good:
+			raise ValueError("The checksum is wrong: this file is damaged in the archive.")
+		return data

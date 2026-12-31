@@ -68,7 +68,7 @@ class G64FileSystemPlugin(BaseVFSHandler):
 		self.format_type = "G64"
 		self.file_list = []
 		self.free_sectors_count = 0
-		self.disk_label_msg = "0 \"G64 IMAGE		\" ID 2A"
+		self.disk_label_msg = "0 \"G64 IMAGE       \" ID 2A"
 		# On-demand virtual sector cache pool dictionary (track, sector -> 256 bytes)
 		self.virtual_sector_cache_pool = {}
 		
@@ -428,7 +428,9 @@ class G64FileSystemPlugin(BaseVFSHandler):
 		curr_t, curr_s = 18, 1
 		free_count = 0
 		
-		while curr_t != 0:
+		followed = set()  # A damaged or protected disk can have a chain that never ends
+		while curr_t != 0 and (curr_t, curr_s) not in followed:
+			followed.add((curr_t, curr_s))
 			sec_data = self.read_virtual_sector(curr_t, curr_s)
 			if not sec_data or len(sec_data) < 2:
 				break
@@ -444,6 +446,7 @@ class G64FileSystemPlugin(BaseVFSHandler):
 				type_flags = ft_raw & 0x0F
 				t_lbl = "PRG" if type_flags == 2 else "SEQ" if type_flags == 1 else "USR" if type_flags == 3 else "REL" if type_flags == 4 else "DEL"
 				
+				t_lbl = GEOSEngine.file_label(self, slot) or t_lbl
 				if ft_raw & 0x40: t_lbl = f"<{t_lbl}"
 				if not (ft_raw & 0x80): t_lbl = f"*{t_lbl}"
 					
@@ -535,6 +538,7 @@ class G64FileSystemPlugin(BaseVFSHandler):
 		bam_mgr = BAMManager(self)
 		cur_t = int(vfs_meta_node.get("track", 0))
 		cur_s = int(vfs_meta_node.get("sector", 0))
+		GEOSEngine.free_linked_chains(self, bam_mgr, vfs_meta_node.get("raw_slot"))
 		visited = set()
 
 		while cur_t > 0 and (cur_t, cur_s) not in visited:
@@ -562,6 +566,15 @@ class G64FileSystemPlugin(BaseVFSHandler):
 
 		self.list_directory()
 		return True
+
+	def is_geos_formatted(self):
+		return GEOSEngine.is_disk_formatted(self)
+
+	def write_geos_file(self, filename, cvt_bytes, convert_disk=False):
+		"""Writes a .CVT stream as a native GEOS GSEQ/VLIR file, optionally GEOS-formatting the disk first."""
+		result = GEOSEngine.write_file(self, filename, cvt_bytes, convert_disk)
+		self.list_directory()
+		return result
 
 	def write_file(self, filename, raw_bytes, file_type="PRG"):
 		"""Writes a flat CBM file (PRG/SEQ/USR) into a formatted G64 image via GCR sector re-encoding."""

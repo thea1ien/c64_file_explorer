@@ -16,6 +16,9 @@ class CMDPartitionManager:
 		{"code": 0x07, "short": "FOR", "label": "Foreign Partition", "fixed_cbm": None},
 	]
 
+	# Partition types the drive can start in (not SYSTEM, printer buffer or foreign)
+	DEFAULT_CAPABLE_TYPES = (0x01, 0x02, 0x03, 0x04, 0x05)
+
 	@staticmethod
 	def is_cmd_pt_view(panel):
 		if not panel or not panel.get("is_in_container"):
@@ -55,6 +58,71 @@ class CMDPartitionManager:
 				max_lba += int(p.get("blocks_count", 0))
 		max_lba = max(max_lba, len(raw) // 512)
 		return pt_base, 32, sys_end, max_lba
+
+	@staticmethod
+	def mark_default_partition(handler, device_block):
+		"""Called on mount: finds the partition the drive starts in and flags its row in the listing.
+		The device block stores that partition's number twice, at $E2 and $E3."""
+		handler.device_block_offset = device_block
+		stored = handler.payload[device_block + 0xE2]
+		handler.default_partition_id = None
+		for part_id, part in handler.partitions_registry.items():
+			if part["number"] == stored and part["type_flag"] in CMDPartitionManager.DEFAULT_CAPABLE_TYPES:
+				handler.default_partition_id = part_id
+		for item in handler.file_list:
+			item["is_default_partition"] = (
+				handler.default_partition_id is not None and bool(item.get("is_virtual_container"))
+				and item.get("sector") == handler.default_partition_id
+			)
+
+	@staticmethod
+	def _store_default_number(handler, number):
+		if isinstance(handler.payload, bytes):
+			handler.payload = bytearray(handler.payload)
+		dev = handler.device_block_offset
+		handler.payload[dev + 0xE2] = number
+		handler.payload[dev + 0xE3] = number
+
+	@staticmethod
+	def get_default_label(handler):
+		"""Short text for the bottom of a partition table panel; empty for any other view."""
+		if getattr(handler, "format_type", "") not in ("D2M", "D4M", "DHD") or not hasattr(handler, "default_partition_id"):
+			return ""
+		part = handler.partitions_registry.get(handler.default_partition_id)
+		return f">DEFAULT: {part['number']}" if part else ">DEFAULT: NONE"
+
+	@staticmethod
+	def get_default_choices(handler, exclude_id=None):
+		"""Lists (part_id, text) for every partition the drive can start in, in table order."""
+		choices = []
+		for part_id, part in getattr(handler, "partitions_registry", {}).items():
+			if part["type_flag"] not in CMDPartitionManager.DEFAULT_CAPABLE_TYPES or part_id == exclude_id:
+				continue
+			mark = ">" if part_id == getattr(handler, "default_partition_id", None) else " "
+			choices.append((part_id, f"{mark}{part['number']:>3}  {part['name']:<16}  {part['type_string']:<4} {part['blocks_count'] * 2:>8} blocks"))
+		return choices
+
+	@staticmethod
+	def set_default_partition(handler, part_id):
+		"""Makes an existing partition the one the drive starts in, and flushes to disk."""
+		part = getattr(handler, "partitions_registry", {}).get(part_id)
+		if not part or part["type_flag"] not in CMDPartitionManager.DEFAULT_CAPABLE_TYPES:
+			return False, "ERROR: That partition cannot be the default."
+		CMDPartitionManager._store_default_number(handler, part["number"])
+		handler.is_dirty = True
+		saved = handler.flush_dhd_to_disk()
+		handler.mount()
+		if not saved:
+			return False, "ERROR: Could not save the new default partition."
+		return True, f"SUCCESS: Default partition is now {part['number']} '{part['name']}'."
+
+	@staticmethod
+	def needs_new_default(handler, part_id):
+		"""True if deleting this partition removes the default while others could take its place."""
+		return (
+			part_id == getattr(handler, "default_partition_id", None)
+			and bool(CMDPartitionManager.get_default_choices(handler, exclude_id=part_id))
+		)
 
 	@staticmethod
 	def get_free_space_summary(handler):
@@ -177,6 +245,10 @@ class CMDPartitionManager:
 		type_map = {t["short"]: t["code"] for t in CMDPartitionManager.HD_TYPES}
 		p_code = type_map.get(type_short, 0x01)
 
+		# The first usable partition in the table becomes the default
+		if p_code in CMDPartitionManager.DEFAULT_CAPABLE_TYPES and not CMDPartitionManager.get_default_choices(handler):
+			CMDPartitionManager._store_default_number(handler, (target_off - pt_base) // 32)
+
 		# Extend dynamic DHD payload if new partition extends past current physical EOF
 		end_byte = (start_lba + blocks) * 512
 		if end_byte > len(handler.payload):
@@ -202,13 +274,22 @@ class CMDPartitionManager:
 		return True, f"SUCCESS: Created {type_short} partition '{clean_name}' ({blocks * 2} CBM blocks)."
 
 	@staticmethod
-	def delete_partition(handler, part_id):
-		"""Marks partition slot p_type = 0x00 (CMD scratch) and flushes to disk."""
+	def delete_partition(handler, part_id, new_default_id=None):
+		"""Marks partition slot p_type = 0x00 (CMD scratch) and flushes to disk.
+		Deleting the default partition needs new_default_id, unless no other partition can be the default."""
 		part_info = getattr(handler, "partitions_registry", {}).get(int(part_id))
 		if not part_info:
 			return False, "ERROR: Invalid partition selection."
 		if part_info.get("type_flag") == 0xFF or part_info.get("name") == "SYSTEM":
 			return False, "LOCKOUT: Cannot delete the SYSTEM partition."
+
+		was_default = int(part_id) == getattr(handler, "default_partition_id", None)
+		new_default = None
+		if CMDPartitionManager.needs_new_default(handler, int(part_id)):
+			valid_ids = [c[0] for c in CMDPartitionManager.get_default_choices(handler, exclude_id=int(part_id))]
+			if new_default_id not in valid_ids:
+				return False, "ALERT: Choose a new default partition before deleting this one."
+			new_default = handler.partitions_registry[new_default_id]
 
 		pt_base, max_secs, _, _ = CMDPartitionManager._get_table_geometry(handler)
 		if isinstance(handler.payload, bytes):
@@ -236,14 +317,43 @@ class CMDPartitionManager:
 			return False, f"ERROR: Could not locate '{target_name}' in partition table."
 
 		handler.payload[found_off + 2] = 0x00
+		if was_default:
+			# With nothing left to start in, go back to 1, as on a newly made image
+			CMDPartitionManager._store_default_number(handler, new_default["number"] if new_default else 1)
 		handler.is_dirty = True
 		handler.flush_dhd_to_disk()
 		handler.mount()
+		if new_default:
+			return True, f"Deleted partition '{target_name}'. Default is now {new_default['number']} '{new_default['name']}'."
 		return True, f"Deleted partition '{target_name}'."
 
 	@staticmethod
+	def _remap_default_partition(handler, new_numbers):
+		"""Keeps the drive starting in the same partition after a renumber. The device block stores that
+		number twice, at $E2 and $E3. If the partition no longer exists, the drive starts in partition 1."""
+		if not new_numbers:
+			return
+		dev_block = handler.device_block_offset
+		for off in (dev_block + 0xE2, dev_block + 0xE3):
+			if handler.payload[off] != 0:
+				handler.payload[off] = new_numbers.get(handler.payload[off], 1)
+
+	@staticmethod
+	def _repair_fd_signature(handler, pt_base):
+		"""Older versions of this program wrote a TAB in the "CMD FD SERIES" signature of new D2M/D4M images,
+		which makes a real FD drive answer 74 DRIVE NOT READY. Only that exact mistake is corrected."""
+		if getattr(handler, "format_type", "") not in ("D2M", "D4M"):
+			return False
+		sig = pt_base - 0x300 + 0xF0
+		if bytes(handler.payload[sig : sig + 16]) != b"CMD FD SERIES\x09  ":
+			return False
+		handler.payload[sig : sig + 16] = b"CMD FD SERIES   "
+		return True
+
+	@staticmethod
 	def cleanup_partitions(handler):
-		"""Compacts active user partitions into contiguous LBA space and rewrites the partition table."""
+		"""Compacts active user partitions into contiguous LBA space and rewrites the partition table.
+		They are renumbered in disk order, as if they had just been created one after the other."""
 		pt_base, max_secs, lba_min, _ = CMDPartitionManager._get_table_geometry(handler)
 		if isinstance(handler.payload, bytes):
 			handler.payload = bytearray(handler.payload)
@@ -263,7 +373,7 @@ class CMDPartitionManager:
 				s_lba = (raw_entry[21] << 16) | (raw_entry[22] << 8) | raw_entry[23]
 				blks = (raw_entry[29] << 16) | (raw_entry[30] << 8) | raw_entry[31]
 				if blks > 0:
-					active_parts.append((s_lba, blks, raw_entry))
+					active_parts.append((s_lba, blks, raw_entry, sec_i * 8 + slot_i))
 
 		active_parts.sort(key=lambda x: x[0])
 
@@ -271,7 +381,8 @@ class CMDPartitionManager:
 		cursor_lba = lba_min
 		moved_count = 0
 		compacted_entries = []
-		for old_lba, blks, raw_entry in active_parts:
+		new_numbers = {} # Old partition number -> new one
+		for old_lba, blks, raw_entry, old_number in active_parts:
 			byte_len = blks * 512
 			if old_lba != cursor_lba:
 				src_b = old_lba * 512
@@ -283,6 +394,7 @@ class CMDPartitionManager:
 			raw_entry[22] = (cursor_lba >> 8) & 0xFF
 			raw_entry[23] = cursor_lba & 0xFF
 			compacted_entries.append(raw_entry)
+			new_numbers[old_number] = len(compacted_entries)
 			cursor_lba += blks
 
 		# Rewrite partition table slots cleanly while preserving sector T/S links (bytes +0..+1)
@@ -299,8 +411,10 @@ class CMDPartitionManager:
 					entry_idx += 1
 				else:
 					handler.payload[off + 2 : off + 32] = b"\x00" * 30
+		CMDPartitionManager._remap_default_partition(handler, new_numbers)
+		sig_note = " FD drive signature repaired." if CMDPartitionManager._repair_fd_signature(handler, pt_base) else ""
 
 		handler.is_dirty = True
 		handler.flush_dhd_to_disk()
 		handler.mount()
-		return True, f"Partition Cleanup complete ({moved_count} partition(s) compacted)."
+		return True, f"Partition Cleanup complete ({moved_count} partition(s) compacted).{sig_note}"

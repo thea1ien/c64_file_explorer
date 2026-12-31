@@ -9,6 +9,7 @@ class D64FileSystemPlugin(BaseVFSHandler):
 		mem_stream = PreloadedBufferBlockStream(self.payload)
 		# ... (rest of your existing mount logic continues below safely)
 		sub_h = D64FileSystemHandler(mem_stream, self.archive_name)
+		self.low_level_handler = sub_h  # Listing GEOS files reads sectors too
 		b_info = sub_h.get_bam_state()
 		
 		self.file_list = [{
@@ -17,7 +18,7 @@ class D64FileSystemPlugin(BaseVFSHandler):
 		}]
 		if b_info:
 			# Isolate and clean the raw 4-character ID tracking string from your b_info model
-			raw_id_block = str(b_info.get("disk_id", "	  ")).strip().upper()
+			raw_id_block = str(b_info.get("disk_id", "    ")).strip().upper()
 			
 			# Slice the 4 characters cleanly: first 2 are the ID, last 2 are the DOS version code!
 			# For example, if raw_id_block is "412A", this yields id_part="41" and dos_part="2A"
@@ -32,8 +33,11 @@ class D64FileSystemPlugin(BaseVFSHandler):
 			self.free_sectors_count = b_info.get("blocks_free", 0)
 			
 			lt, ls = b_info["next_track"], b_info["next_sector"]
-			while lt != 0:
-				sec_data = sub_h.read_virtual_sector(lt, ls)
+			followed = set()  # A damaged or protected disk can have a chain that never ends
+			while lt != 0 and (lt, ls) not in followed:
+				followed.add((lt, ls))
+				# The directory of a CP/M disk can hold anything: a link to a place that doesn't exist ends it
+				sec_data = sub_h.get_raw_block(lt, ls) if ls < ImageGeometryRegistry.get_sectors_in_track("D64", lt) else None
 				if not sec_data:
 					break
 				nt, ns = int(sec_data[0]), int(sec_data[1])
@@ -48,7 +52,7 @@ class D64FileSystemPlugin(BaseVFSHandler):
 					tgt_t, tgt_s = int(slot[1]), int(slot[2])
 					c_nm = PETSCIIDecoder.decode_name(slot[3:19])
 					b_cnt = struct.unpack("<H", slot[28:30])[0]
-					t_lbl = "PRG" if act_t == 0x02 else "SEQ" if act_t == 0x01 else "DEL" if act_t == 0x00 else "???"
+					t_lbl = GEOSEngine.file_label(self, slot) or ("PRG" if act_t == 0x02 else "SEQ" if act_t == 0x01 else "USR" if act_t == 0x03 else "REL" if act_t == 0x04 else "DEL" if act_t == 0x00 else "???")
 					self.file_list.append({
 							"name": c_nm, "is_directory": False, "is_virtual_container": False,
 							"type_display": t_lbl, "size_display": f"{b_cnt}B",
@@ -61,7 +65,6 @@ class D64FileSystemPlugin(BaseVFSHandler):
 				if nt == 0 or (nt == 0x00 and ns == 0xFF):
 					break
 				lt, ls = nt, ns
-		self.low_level_handler = sub_h
 	
 	def check_sector_free_status(self, track, sector):
 		"""Natively checks the raw 1541 allocation bitmask inside Track 18, Sector 0 
@@ -109,7 +112,10 @@ class D64FileSystemPlugin(BaseVFSHandler):
 		
 	def read_virtual_sector(self, track, sector):
 		"""Passes the sector read request straight down to the 1541 DOS engine."""
-		return self.low_level_handler.read_virtual_sector(track, sector)
+		try:
+			return self.low_level_handler.read_virtual_sector(track, sector)
+		except IndexError: # The image is cut short: a missing sector reads as empty, as on the other disk types
+			return bytearray(256)
 		
 	def write_virtual_sector(self, track, sector, raw_bytes):
 		"""Production-grade sector modifier with integrated Data Change Guard.
@@ -228,6 +234,7 @@ class D64FileSystemPlugin(BaseVFSHandler):
 			bam_mgr = BAMManager(self)
 			cur_t = int(vfs_meta_node.get("track", 0))
 			cur_s = int(vfs_meta_node.get("sector", 0))
+			GEOSEngine.free_linked_chains(self, bam_mgr, vfs_meta_node.get("raw_slot"))
 			visited = set()
 
 			while cur_t != 0 and (cur_t, cur_s) not in visited:
@@ -399,6 +406,15 @@ class D64FileSystemPlugin(BaseVFSHandler):
 
 		self.mount()
 		return (True, f"SUCCESS: Copied '{clean_cbm}' ({blocks_needed} blocks) to D64.")
+
+	def is_geos_formatted(self):
+		return GEOSEngine.is_disk_formatted(self)
+
+	def write_geos_file(self, filename, cvt_bytes, convert_disk=False):
+		"""Writes a .CVT stream as a native GEOS GSEQ/VLIR file, optionally GEOS-formatting the disk first."""
+		result = GEOSEngine.write_file(self, filename, cvt_bytes, convert_disk)
+		self.mount()
+		return result
 
 class D64FileSystemHandler(BaseContainerHandler):
 	"""Virtual 1541 DOS driver overlay."""

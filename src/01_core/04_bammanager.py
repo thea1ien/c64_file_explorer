@@ -124,7 +124,10 @@ class BAMManager:
 			
 		self.sector_buffers = []
 		for (t, s) in self.params["source_sectors"]:
-			raw_data = self.driver.read_virtual_sector(t, s)
+			try:
+				raw_data = self.driver.read_virtual_sector(t, s)
+			except IndexError: # The image is cut short
+				raw_data = None
 			if raw_data:
 				self.sector_buffers.append(bytearray(raw_data))
 			else:
@@ -217,7 +220,7 @@ class BAMManager:
 
 		if fmt == "D71" and "side1_summary_offset" in self.params:
 			summary_start = self.params["side1_summary_offset"]
-			buf_s0 = self.sector_buffers
+			buf_s0 = self.sector_buffers[0]
 			for t_side1 in range(36, 71):
 				s1_track_free = sum(1 for s in range(self.params["sector_map"][t_side1]) if self.grid[t_side1][s])
 				cache_byte_idx = summary_start + (t_side1 - 36)
@@ -277,7 +280,8 @@ class BAMManager:
 				continue
 			if fmt == "D71" and t in (18, 53):
 				continue
-			if fmt == "D81" and t == 40:
+			# CBM partitions keep their own directory on their first track instead.
+			if fmt == "D81" and t in (40, getattr(self, "bam_track", 40)):
 				continue
 				
 			max_s = self.params["sector_map"].get(t, 0)

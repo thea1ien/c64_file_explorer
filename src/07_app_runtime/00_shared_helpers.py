@@ -1,28 +1,73 @@
+def install_library(module_name, pip_package_name):
+	"""Installs a library with pip and loads it. Raises an exception if that does not work."""
+	global pygame
+	import importlib
+	subprocess.check_call([sys.executable, "-m", "pip", "install", pip_package_name])
+	importlib.invalidate_caches()
+	module = __import__(module_name)
+	if module_name == "pygame":
+		pygame = module
+
+def tui_offer_pygame_install(stdscr, app_state):
+	"""Asks to install pygame when the graphical mode is chosen without it. Returns True if it can be used now."""
+	if getattr(sys, "frozen", False): # The standalone program has no pip
+		app_state["command_buffer"] = "ALERT: The graphical mode is not available in this copy."
+		return False
+	if not tui_confirm_delete(stdscr, "Pygame is not installed. Install it now?", "INSTALL PYGAME"):
+		app_state["command_buffer"] = "Pygame was not installed. Staying in text mode."
+		return False
+
+	# Leave the text screen while pip runs, so that its messages can be read
+	curses.def_prog_mode()
+	curses.endwin()
+	try:
+		print("\n Installing pygame...\n", flush=True)
+		install_library("pygame", OPTIONAL_LIBS["pygame"])
+		app_state["command_buffer"] = "Pygame was installed."
+		return True
+	except Exception as err:
+		print(f"\n The installation did not work: {str(err)}")
+		input(" Press ENTER to go back to text mode: ")
+		app_state["command_buffer"] = "ALERT: Pygame could not be installed. Staying in text mode."
+		return False
+	finally:
+		curses.reset_prog_mode()
+		curses.curs_set(0)
+		stdscr.clear()
+		stdscr.refresh()
+
 def verify_and_bootstrap_dependencies():
-	"""Natively inspects the workstation environment for mandatory external drivers."""
+	"""Offers to install missing libraries. Only a missing mandatory one stops the program.
+	Pygame is only asked about if the graphical mode is the saved mode; Settings asks when it is switched on."""
 	if getattr(sys, "frozen", False):
 		return
-	for module_name, pip_package_name in MANDATORY_LIBS.items():
-		if pip_package_name is None:
-			continue
+	wanted = dict(MANDATORY_LIBS)
+	if ConfigurationManager.load_application_settings().get("visual_mode") == "PETSCII":
+		wanted.update(OPTIONAL_LIBS)
+	for module_name, pip_package_name in wanted.items():
 		try:
 			__import__(module_name)
+			continue
 		except ImportError:
+			required = module_name in MANDATORY_LIBS
+		if required:
 			print(f"\n SYSTEM CONFIGURATION WARNING: The '{module_name}' library is required.")
-			is_interactive = hasattr(sys.stdin, "isatty") and sys.stdin.isatty() and hasattr(sys.stdout, "isatty") and sys.stdout.isatty()
-			if not is_interactive:
-				print(" Automatic installation is unavailable because this session is not running in an interactive terminal.")
-				sys.exit(1)
-			user_choice = input(f" Install '{pip_package_name}' via pip right now? (y/n): ").strip().lower()
-			if user_choice == 'y':
-				try:
-					subprocess.check_call([sys.executable, "-m", "pip", "install", pip_package_name])
-					__import__(module_name)
-				except Exception as err:
-					print(f"\n AUTOMATED INSTALLATION ROUTINE FAILED: {str(err)}")
-					sys.exit(1)
-			else:
-				sys.exit(1)
+		else:
+			print(f"\n The '{module_name}' library is not installed. It is only needed for the graphical mode.")
+		is_interactive = hasattr(sys.stdin, "isatty") and sys.stdin.isatty() and hasattr(sys.stdout, "isatty") and sys.stdout.isatty()
+		installed = False
+		if not is_interactive:
+			print(" Automatic installation is unavailable because this session is not running in an interactive terminal.")
+		elif input(f" Install '{pip_package_name}' via pip right now? (y/n): ").strip().lower() == "y":
+			try:
+				install_library(module_name, pip_package_name)
+				installed = True
+			except Exception as err:
+				print(f"\n AUTOMATED INSTALLATION ROUTINE FAILED: {str(err)}")
+				if not required:
+					input(" Press ENTER to continue in text mode: ")
+		if required and not installed:
+			sys.exit(1)
 
 def tui_prompt_overwrite(stdscr, filename):
 	max_y, max_x = stdscr.getmaxyx()
@@ -36,7 +81,7 @@ def tui_prompt_overwrite(stdscr, filename):
 	stdscr.addstr(sy + box_h - 1, sx, "└" + "─" * (box_w - 2) + "┘")
 	stdscr.addstr(sy + 1, sx + 2, f"DUPLICATE FILE: '{filename[:32]}'", curses.A_BOLD)
 	stdscr.addstr(sy + 3, sx + 2, "File already exists in destination panel.")
-	stdscr.addstr(sy + 5, sx + 2, " [R] Replace	  [S] Skip	 [ESC/C] Cancel ", curses.A_REVERSE)
+	stdscr.addstr(sy + 5, sx + 2, " [R] Replace   [S] Skip   [ESC/C] Cancel ", curses.A_REVERSE)
 	stdscr.attroff(curses.color_pair(4))
 	stdscr.refresh()
 	while True:
@@ -61,7 +106,7 @@ def tui_show_copy_progress(stdscr, cur_num, total_num, filename):
 	stdscr.attroff(curses.color_pair(4))
 	stdscr.refresh()
 
-def tui_confirm_delete(stdscr, prompt_text):
+def tui_confirm_delete(stdscr, prompt_text, title=None):
 	import textwrap
 	max_y, max_x = stdscr.getmaxyx()
 	wrap_w = min(max_x - 8, 68)
@@ -70,7 +115,7 @@ def tui_confirm_delete(stdscr, prompt_text):
 	box_h = 6 + len(lines)
 	sx = max(0, (max_x - box_w) // 2)
 	sy = max(0, (max_y - box_h) // 2)
-	title = "WARNING / CONFIRM" if str(prompt_text).lower().startswith("warning") else "CONFIRM DELETE"
+	title = title or "WARNING / CONFIRM" if title or str(prompt_text).lower().startswith("warning") else "CONFIRM DELETE"
 	stdscr.attron(curses.color_pair(4))
 	for r in range(box_h):
 		stdscr.addstr(sy + r, sx, "│" + " " * (box_w - 2) + "│")
@@ -79,7 +124,7 @@ def tui_confirm_delete(stdscr, prompt_text):
 	stdscr.addstr(sy + 1, sx + 2, title, curses.A_BOLD)
 	for idx_l, l_txt in enumerate(lines):
 		stdscr.addstr(sy + 3 + idx_l, sx + 2, l_txt[:box_w - 4])
-	stdscr.addstr(sy + 4 + len(lines), sx + 2, " [Y] Yes	  [N / ESC] No ", curses.A_REVERSE)
+	stdscr.addstr(sy + 4 + len(lines), sx + 2, " [Y] Yes      [N / ESC] No ", curses.A_REVERSE)
 	stdscr.attroff(curses.color_pair(4))
 	stdscr.refresh()
 	while True:
@@ -93,13 +138,14 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 
 	fmt_idx = next((i for i, s in enumerate(all_specs) if s["can_fit"]), 0)
 	active_field = 0
-	fname_buf = []
-	label_buf = list("NEW DISK")
-	id_buf = list("2A")
+	form = FieldForm()
+	name_field = TextField("", 24, allowed=lambda char: char not in '\\/:*?"<>|')
+	label_field = TextField("NEW DISK", 16, str.upper)
+	id_field = TextField("2A", 2, str.upper)
 	max_dnp_init = min(255, max(2, free_b // 65536))
 	dnp_tracks = max_dnp_init
-	dhd_mb_buf = list("20MB")
-	dhd_res_buf = list("384")
+	size_field = TextField("20MB", 8, str.upper, lambda char: char.isdigit() or char in "KMGB")
+	res_field = TextField("384", 5, allowed=str.isdigit)
 	dhd_dynamic = True
 	err_msg = ""
 
@@ -115,28 +161,29 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 		ext_suffix = "." + ext.lower()
 
 		rows = [
-			(0, f" Format	  : < {spec['label']} > "),
-			(1, f" File Name  : [ {''.join(fname_buf):<16} ]{ext_suffix} "),
+			(0, f" Format     : < {spec['label']} > ", None),
+			(1, f" File Name  : [ {name_field.show(24)}]{ext_suffix} ", name_field),
 		]
-		if ext not in ("D2M", "D4M", "DHD"):
-			rows.append((2, f" Disk Label : [ {''.join(label_buf)} ] "))
-			rows.append((3, f" Disk ID	  : [ {''.join(id_buf)} ] "))
+		if ext not in ("D2M", "D4M", "DHD") and not spec.get("cpm"):
+			rows.append((2, f" Disk Label : [ {label_field.show(16)}] ", label_field))
+			rows.append((3, f" Disk ID    : [ {id_field.show(2)}] ", id_field))
 		if ext == "DNP":
 			max_t = min(255, max(2, free_b // 65536))
 			dnp_tracks = max(2, min(max_t, dnp_tracks))
 			file_cbm_blks = (dnp_tracks * 65536 + 253) // 254
 			inner_free_blks = max(0, (dnp_tracks * 256) - 64)
-			rows.append((4, f" Tracks	  : < {dnp_tracks:>3} > (2-{max_t} | {file_cbm_blks}B file, {inner_free_blks} free) "))
+			rows.append((4, f" Tracks     : < {dnp_tracks:>3} > (2-{max_t} | {file_cbm_blks}B file, {inner_free_blks} free) ", None))
 		elif ext == "DHD":
-			rows.append((4, f" Drive Size : [ {''.join(dhd_mb_buf)} ] (75KB - 8G) "))
-			rows.append((5, f" Sys Start  : [ {''.join(dhd_res_buf)} ] (128-blk step, 384=def) "))
+			rows.append((4, f" Drive Size : [ {size_field.show(8)}] (75KB - 8G) ", size_field))
+			rows.append((5, f" Sys Start  : [ {res_field.show(5)}] (128-blk step, 384=def) ", res_field))
 			mode_lbl = "Dynamic (Expanding)" if dhd_dynamic else "Full Size (Pre-allocated)"
-			rows.append((6, f" Image Mode : < {mode_lbl} > "))
+			rows.append((6, f" Image Mode : < {mode_lbl} > ", None))
 
 		valid_fields = [0] if not can_fit else [r[0] for r in rows]
 		if active_field not in valid_fields:
 			active_field = 0
 
+		form.start(sx, sx + box_w)
 		stdscr.attron(curses.color_pair(4))
 		for r in range(box_h):
 			if r == 0:
@@ -149,28 +196,38 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 		stdscr.addstr(sy + 1, sx + 3, f"CREATE DISK IMAGE ({target_side.upper()} PANEL)", curses.A_BOLD)
 		stdscr.addstr(sy + 2, sx + 2, "─" * (box_w - 4))
 
-		for idx, (f_id, txt) in enumerate(rows):
+		for idx, (f_id, txt, field) in enumerate(rows):
 			if not can_fit and f_id != 0:
 				attr = curses.color_pair(4) | curses.A_DIM
 			elif active_field == f_id:
 				attr = curses.color_pair(3)
 			else:
 				attr = curses.color_pair(4)
-			stdscr.addstr(sy + 4 + idx, sx + 3, f"{txt:<{box_w - 6}}"[:box_w - 6], attr)
+			form.put_text(
+				stdscr, f_id if can_fit or f_id == 0 else None, sx + 3, sy + 4 + idx,
+				f"{txt:<{box_w - 6}}"[:box_w - 6], attr, field, active_field == f_id,
+			)
 
 		if not can_fit:
 			stdscr.addstr(sy + 12, sx + 3, f"{spec['req_text']:<{box_w - 6}}"[:box_w - 6], curses.color_pair(2) | curses.A_BOLD)
-		elif ext == "DHD" and int("".join(dhd_res_buf) or "0") < 384:
+		elif spec.get("cpm"):
+			stdscr.addstr(sy + 12, sx + 3, ImageCreatorEngine.CPM_HINT)
+		elif ext == "DHD" and int(res_field.text or "0") < 384:
 			stdscr.addstr(sy + 12, sx + 3, "Warning: < 384 reserved blocks may fail in VICE.", curses.color_pair(4) | curses.A_BOLD)
 		if err_msg:
 			stdscr.addstr(sy + 13, sx + 3, f"{err_msg:<{box_w - 6}}"[:box_w - 6], curses.color_pair(2) | curses.A_BOLD)
 
 		footer = " [UP/DN] Field | [L/R] Opt | [ENTER] Create | [ESC] Cancel "
 		stdscr.addstr(sy + 15, sx + max(2, (box_w - len(footer)) // 2), footer[:box_w - 4], curses.A_REVERSE)
+		form.footer(sx + max(2, (box_w - len(footer)) // 2), sy + 15, footer)
 		stdscr.attroff(curses.color_pair(4))
 		stdscr.refresh()
 
-		k = stdscr.getch()
+		k, clicked = form.read_text(stdscr)
+		if clicked is not None:
+			active_field = clicked
+		if k < 0:
+			continue
 		err_msg = ""
 		if k == 27:
 			app_state["command_buffer"] = "Create Image cancelled."
@@ -196,31 +253,13 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 			else:
 				dnp_tracks = 2 if dnp_tracks >= max_t else (dnp_tracks + 1)
 		elif active_field == 5 and ext == "DHD" and k in (curses.KEY_LEFT, curses.KEY_RIGHT):
-			cur_s = (int("".join(dhd_res_buf) or "384") // 128) * 128
+			cur_s = (int(res_field.text or "384") // 128) * 128
 			cur_s = max(0, cur_s + (-128 if k == curses.KEY_LEFT else 128))
-			dhd_res_buf[:] = list(str(cur_s))
+			res_field.text = str(cur_s)
 		elif active_field == 6 and ext == "DHD" and k in (curses.KEY_LEFT, curses.KEY_RIGHT, 32):
 			dhd_dynamic = not dhd_dynamic
-		elif k in (8, 127, 263, curses.KEY_BACKSPACE):
-			buf_map = {1: fname_buf, 2: label_buf, 3: id_buf, 5: dhd_res_buf}
-			if ext == "DHD":
-				buf_map[4] = dhd_mb_buf
-			if active_field in buf_map and buf_map[active_field]:
-				buf_map[active_field].pop()
-		elif 32 <= k <= 126:
-			ch = chr(k)
-			if active_field == 1 and len(fname_buf) < 24 and ch not in '\\/:*?"<>|':
-				fname_buf.append(ch)
-			elif active_field == 2 and len(label_buf) < 16:
-				label_buf.append(ch.upper())
-			elif active_field == 3 and len(id_buf) < 2:
-				id_buf.append(ch.upper())
-			elif active_field == 4 and ext == "DHD" and (ch.isdigit() or ch.upper() in ("K", "M", "G", "B")) and len(dhd_mb_buf) < 8:
-				dhd_mb_buf.append(ch.upper())
-			elif active_field == 5 and ext == "DHD" and ch.isdigit() and len(dhd_res_buf) < 5:
-				dhd_res_buf.append(ch)
 		elif k in (10, 13):
-			raw_fn = "".join(fname_buf).strip()
+			raw_fn = name_field.text.strip()
 			if not raw_fn:
 				err_msg = "ERROR: Please enter a file name first."
 				continue
@@ -231,10 +270,12 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 				err_msg = "ERROR: Please enter a file name first."
 				continue
 
-			lbl = "".join(label_buf).strip() or "NEW DISK"
-			did = ("".join(id_buf).strip() or spec["dos_ver"])[:2]
+			lbl = label_field.text.strip() or "NEW DISK"
+			did = (id_field.text.strip() or spec["dos_ver"])[:2]
 
-			if ext == "D64":
+			if spec.get("cpm"):
+				img_bytes = CPMFileSystem.build_image(spec["cpm"])
+			elif ext == "D64":
 				img_bytes = ImageCreatorEngine.build_d64_bytes(lbl, did)
 			elif ext == "G64":
 				img_bytes = ImageCreatorEngine.build_g64_bytes(lbl, did)
@@ -248,11 +289,11 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 				img_bytes = ImageCreatorEngine.build_cmd_container_bytes(ext, lbl)
 			else:
 				avail_limit = free_b if panel.get("is_in_container") else ((16777213 * 512) if dhd_dynamic else free_b)
-				ok_sz, blocks_val, sz_err = ImageCreatorEngine.validate_dhd_size("".join(dhd_mb_buf), avail_limit, (int("".join(dhd_res_buf) or "384") // 128) * 128)
+				ok_sz, blocks_val, sz_err = ImageCreatorEngine.validate_dhd_size(size_field.text, avail_limit, (int(res_field.text or "384") // 128) * 128)
 				if not ok_sz:
 					err_msg = sz_err
 					continue
-				res_val = (int("".join(dhd_res_buf) or "384") // 128) * 128
+				res_val = (int(res_field.text or "384") // 128) * 128
 				img_bytes = None
 
 			raw_fn += ext_dot
@@ -281,6 +322,97 @@ def tui_create_image_wizard(stdscr, app_state, target_side):
 
 			FileCopyEngine._refresh_panel_view(panel)
 			return True
+		else:
+			field = next((row[2] for row in rows if row[0] == active_field), None)
+			if field:
+				field.text_key(k)
+
+DISK_ID_CHOICE_TITLE = "THIS ZIPCODE HAS TWO DIFFERENT DISK IDS"
+DISK_ID_CHOICE_TEXT = (
+	"A .D64 can only hold one ID. The one you choose is written to",
+	"track 18 sector 0 and is also used as the sector header ID.",
+	"Software that checks the disk ID usually needs the first one.",
+)
+
+def tui_choose_default_partition(stdscr, handler, title, start_id=None, exclude_id=None):
+	"""Lets the user pick the partition the drive starts in. Returns its id, or None if cancelled."""
+	choices = CMDPartitionManager.get_default_choices(handler, exclude_id)
+	if not choices:
+		return None
+	ids = [c[0] for c in choices]
+	current = getattr(handler, "default_partition_id", None)
+	sel = ids.index(start_id) if start_id in ids else ids.index(current) if current in ids else 0
+	vis, top = 10, 0
+	max_y, max_x = stdscr.getmaxyx()
+	box_w, box_h = 66, 18
+	sx = max(0, (max_x - box_w) // 2)
+	sy = max(0, (max_y - box_h) // 2)
+	while True:
+		top = max(0, min(top, sel), sel - vis + 1)
+		stdscr.attron(curses.color_pair(4))
+		for r in range(1, box_h - 1):
+			stdscr.addstr(sy + r, sx, "│" + " " * (box_w - 2) + "│")
+		stdscr.addstr(sy, sx, "┌" + "─" * (box_w - 2) + "┐")
+		stdscr.addstr(sy + box_h - 1, sx, "└" + "─" * (box_w - 2) + "┘")
+		stdscr.addstr(sy + 1, sx + 3, title[:box_w - 6], curses.color_pair(4) | curses.A_BOLD)
+		stdscr.addstr(sy + 2, sx + 2, "─" * (box_w - 4))
+		for row, (_, txt) in enumerate(choices[top : top + vis]):
+			attr = curses.color_pair(3) if top + row == sel else curses.color_pair(4)
+			stdscr.addstr(sy + 4 + row, sx + 3, f" {txt:<{box_w - 7}}"[:box_w - 6], attr)
+		stdscr.addstr(sy + 14, sx + 3, f" {sel + 1} of {len(choices)}" + ("   (> = current default)" if current in ids else ""))
+		footer = " [UP/DN] Select | [ENTER] Set as Default | [ESC] Cancel "
+		stdscr.addstr(sy + 16, sx + (box_w - len(footer)) // 2, footer, curses.A_REVERSE)
+		stdscr.attroff(curses.color_pair(4))
+		stdscr.refresh()
+
+		k = stdscr.getch()
+		if k == 27:
+			return None
+		if k in (10, 13):
+			return ids[sel]
+		if k == curses.KEY_UP:
+			sel = max(0, sel - 1)
+		elif k == curses.KEY_DOWN:
+			sel = min(len(ids) - 1, sel + 1)
+		elif k == curses.KEY_PPAGE:
+			sel = max(0, sel - vis)
+		elif k == curses.KEY_NPAGE:
+			sel = min(len(ids) - 1, sel + vis)
+
+def tui_choose_disk_id(stdscr, choices):
+	"""Asks which of a 4-pack's two disk IDs the .D64 gets. Returns the ID bytes, or None if cancelled."""
+	sel = 0
+	max_y, max_x = stdscr.getmaxyx()
+	box_w, box_h = 66, 14
+	sx = max(0, (max_x - box_w) // 2)
+	sy = max(0, (max_y - box_h) // 2)
+	while True:
+		stdscr.attron(curses.color_pair(4))
+		for r in range(1, box_h - 1):
+			stdscr.addstr(sy + r, sx, "│" + " " * (box_w - 2) + "│")
+		stdscr.addstr(sy, sx, "┌" + "─" * (box_w - 2) + "┐")
+		stdscr.addstr(sy + box_h - 1, sx, "└" + "─" * (box_w - 2) + "┘")
+		stdscr.addstr(sy + 1, sx + 3, DISK_ID_CHOICE_TITLE, curses.color_pair(4) | curses.A_BOLD)
+		stdscr.addstr(sy + 2, sx + 2, "─" * (box_w - 4))
+		for row, txt in enumerate(DISK_ID_CHOICE_TEXT):
+			stdscr.addstr(sy + 3 + row, sx + 3, txt)
+		for row, (_, txt) in enumerate(choices):
+			attr = curses.color_pair(3) if row == sel else curses.color_pair(4)
+			stdscr.addstr(sy + 8 + row, sx + 3, f" {txt:<{box_w - 7}}"[:box_w - 6], attr)
+		footer = " [UP/DN] Select | [ENTER] Copy with this ID | [ESC] Cancel "
+		stdscr.addstr(sy + 12, sx + (box_w - len(footer)) // 2, footer, curses.A_REVERSE)
+		stdscr.attroff(curses.color_pair(4))
+		stdscr.refresh()
+
+		k = stdscr.getch()
+		if k == 27:
+			return None
+		if k in (10, 13):
+			return choices[sel][0]
+		if k == curses.KEY_UP:
+			sel = max(0, sel - 1)
+		elif k == curses.KEY_DOWN:
+			sel = min(len(choices) - 1, sel + 1)
 
 def tui_cmd_partition_wizard(stdscr, app_state, target_side):
 	panel = app_state[target_side]
@@ -296,8 +428,9 @@ def tui_cmd_partition_wizard(stdscr, app_state, target_side):
 
 	max_nat_cbm = min(65280, (max_gap // 256) * 256)
 	t_idx, active_field = 0, 0
-	name_buf = []
-	size_buf = list(str(max(512, max_nat_cbm)))
+	form = FieldForm()
+	name_field = TextField("", 16, str.upper)
+	size_field = TextField(str(max(512, max_nat_cbm)), 8, allowed=str.isdigit)
 	err_msg = ""
 
 	max_y, max_x = stdscr.getmaxyx()
@@ -312,6 +445,7 @@ def tui_cmd_partition_wizard(stdscr, app_state, target_side):
 		max_field = 1 if fixed_b is not None else 2
 		active_field = min(active_field, max_field)
 
+		form.start(sx, sx + box_w)
 		stdscr.attron(curses.color_pair(4))
 		for r in range(box_h):
 			if r == 0:
@@ -328,29 +462,34 @@ def tui_cmd_partition_wizard(stdscr, app_state, target_side):
 		if fixed_b is not None:
 			size_disp = f"{fixed_b} CBM blocks (Fixed)"
 		elif is_nat:
-			size_disp = f"< {''.join(size_buf)} > CBM blks (512-{max_nat_cbm}, 256/trk)"
+			size_disp = f"< {size_field.text} > CBM blks (512-{max_nat_cbm}, 256/trk)"
 		else:
-			size_disp = f"[ {''.join(size_buf)} ] CBM blocks (2-{max_gap})"
+			size_disp = f"[ {size_field.show(8)}] CBM blocks (2-{max_gap})"
 
 		rows = [
-			(0, f" Type : < {spec['label']} > "),
-			(1, f" Name : [ {''.join(name_buf):<16} ] "),
-			(2, f" Size : {size_disp} "),
+			(0, f" Type : < {spec['label']} > ", None),
+			(1, f" Name : [ {name_field.show(16)}] ", name_field),
+			(2, f" Size : {size_disp} ", size_field if fixed_b is None and not is_nat else None),
 		]
 
-		for idx, (f_id, txt) in enumerate(rows):
+		for idx, (f_id, txt, field) in enumerate(rows):
 			attr = curses.color_pair(3) if active_field == f_id else curses.color_pair(4)
-			stdscr.addstr(sy + 5 + idx, sx + 3, f"{txt:<{box_w - 6}}"[:box_w - 6], attr)
+			form.put_text(stdscr, f_id if f_id <= max_field else None, sx + 3, sy + 5 + idx, f"{txt:<{box_w - 6}}"[:box_w - 6], attr, field, active_field == f_id)
 
 		if err_msg:
 			stdscr.addstr(sy + 10, sx + 3, f"{err_msg:<{box_w - 6}}"[:box_w - 6], curses.color_pair(2) | curses.A_BOLD)
 
 		footer = " [UP/DN] Field | [L/R] Adjust | [ENTER] Create | [ESC] Cancel "
 		stdscr.addstr(sy + 13, sx + max(2, (box_w - len(footer)) // 2), footer[:box_w - 4], curses.A_REVERSE)
+		form.footer(sx + max(2, (box_w - len(footer)) // 2), sy + 13, footer)
 		stdscr.attroff(curses.color_pair(4))
 		stdscr.refresh()
 
-		k = stdscr.getch()
+		k, clicked = form.read_text(stdscr)
+		if clicked is not None:
+			active_field = clicked
+		if k < 0:
+			continue
 		err_msg = ""
 		if k == 27:
 			app_state["command_buffer"] = "Create Partition cancelled."
@@ -363,37 +502,26 @@ def tui_cmd_partition_wizard(stdscr, app_state, target_side):
 			t_idx = (t_idx + (-1 if k == curses.KEY_LEFT else 1)) % len(allowed)
 			new_short = allowed[t_idx]["short"]
 			if new_short == "NAT":
-				size_buf = list(str(max(512, max_nat_cbm)))
+				size_field.text = str(max(512, max_nat_cbm))
 			elif allowed[t_idx]["fixed_cbm"] is None:
-				size_buf = list(str(min(256, max_gap)))
+				size_field.text = str(min(256, max_gap))
 		elif active_field == 2 and is_nat and k in (curses.KEY_LEFT, curses.KEY_RIGHT, 32):
 			if max_nat_cbm >= 512:
-				cur_cbm = max(512, min(max_nat_cbm, (int("".join(size_buf) or str(max_nat_cbm)) // 256) * 256))
+				cur_cbm = max(512, min(max_nat_cbm, (int(size_field.text or str(max_nat_cbm)) // 256) * 256))
 				if k == curses.KEY_LEFT:
 					cur_cbm = max_nat_cbm if cur_cbm <= 512 else (cur_cbm - 256)
 				else:
 					cur_cbm = 512 if cur_cbm >= max_nat_cbm else (cur_cbm + 256)
-				size_buf = list(str(cur_cbm))
-		elif k in (8, 127, 263, curses.KEY_BACKSPACE):
-			if active_field == 1 and name_buf:
-				name_buf.pop()
-			elif active_field == 2 and fixed_b is None and not is_nat and size_buf:
-				size_buf.pop()
-		elif 32 <= k <= 126:
-			ch = chr(k)
-			if active_field == 1 and len(name_buf) < 16:
-				name_buf.append(ch.upper())
-			elif active_field == 2 and fixed_b is None and not is_nat and ch.isdigit() and len(size_buf) < 8:
-				size_buf.append(ch)
+				size_field.text = str(cur_cbm)
 		elif k in (10, 13):
-			p_name = "".join(name_buf).strip()
+			p_name = name_field.text.strip()
 			if not p_name:
 				err_msg = "ERROR: Please enter a partition name first."
 				continue
 			if is_nat and max_nat_cbm < 512:
 				err_msg = "ERROR: Needs >= 512 CBM blocks (2 tracks) for Native."
 				continue
-			req_blks = fixed_b if fixed_b is not None else int("".join(size_buf) or "0")
+			req_blks = fixed_b if fixed_b is not None else int(size_field.text or "0")
 			if req_blks > max_gap:
 				err_msg = f"ERROR: Needs {req_blks} CBM blks (max gap is {max_gap})."
 				continue
@@ -404,6 +532,8 @@ def tui_cmd_partition_wizard(stdscr, app_state, target_side):
 			FileCopyEngine._refresh_panel_view(panel)
 			app_state["command_buffer"] = msg
 			return True
+		elif rows[active_field][2]:
+			rows[active_field][2].text_key(k)
 
 def tui_make_subdir_wizard(stdscr, app_state, target_side):
 	panel = app_state[target_side]
@@ -421,7 +551,8 @@ def tui_make_subdir_wizard(stdscr, app_state, target_side):
 
 	max_len = 16 if mode == "DNP" else 48
 	title_lbl = "CREATE NATIVE SUBDIRECTORY (DNP)" if mode == "DNP" else "CREATE HOST OS FOLDER"
-	name_buf = []
+	form = FieldForm()
+	name_field = TextField("", max_len, str.upper if mode == "DNP" else None, lambda char: char not in '\\/:*?"<>|', wide=mode != "DNP")
 	err_msg = ""
 
 	max_y, max_x = stdscr.getmaxyx()
@@ -430,6 +561,7 @@ def tui_make_subdir_wizard(stdscr, app_state, target_side):
 	sy = max(0, (max_y - box_h) // 2)
 
 	while True:
+		form.start(sx, sx + box_w)
 		stdscr.attron(curses.color_pair(4))
 		for r in range(box_h):
 			if r == 0:
@@ -441,30 +573,25 @@ def tui_make_subdir_wizard(stdscr, app_state, target_side):
 
 		stdscr.addstr(sy + 1, sx + 3, title_lbl, curses.A_BOLD)
 		stdscr.addstr(sy + 2, sx + 2, "─" * (box_w - 4))
-		disp_nm = "".join(name_buf)[-36:]
-		stdscr.addstr(sy + 4, sx + 3, f" Folder Name : [ {disp_nm:<36} ] ", curses.color_pair(3))
+		form.put_text(stdscr, 0, sx + 3, sy + 4, f" Folder Name : [ {name_field.show(36)}] ", curses.color_pair(3), name_field, True)
 		if err_msg:
 			stdscr.addstr(sy + 6, sx + 3, f"{err_msg:<{box_w - 6}}"[:box_w - 6], curses.color_pair(2) | curses.A_BOLD)
 
 		footer = " [ENTER] Create | [ESC] Cancel "
 		stdscr.addstr(sy + 8, sx + max(2, (box_w - len(footer)) // 2), footer, curses.A_REVERSE)
+		form.footer(sx + max(2, (box_w - len(footer)) // 2), sy + 8, footer)
 		stdscr.attroff(curses.color_pair(4))
 		stdscr.refresh()
 
-		k = stdscr.getch()
+		k, _ = form.read_text(stdscr)
+		if k < 0:
+			continue
 		err_msg = ""
 		if k == 27:
 			app_state["command_buffer"] = "Make Subdir cancelled."
 			return False
-		elif k in (8, 127, 263, curses.KEY_BACKSPACE):
-			if name_buf:
-				name_buf.pop()
-		elif 32 <= k <= 126:
-			ch = chr(k)
-			if len(name_buf) < max_len and ch not in '\\/:*?"<>|':
-				name_buf.append(ch.upper() if mode == "DNP" else ch)
 		elif k in (10, 13):
-			raw_nm = "".join(name_buf).strip()
+			raw_nm = name_field.text.strip()
 			if mode == "DNP":
 				ok, msg = SubdirCreatorEngine.create_dnp_subdir(panel.get("vfs_handler"), raw_nm)
 			else:
@@ -472,11 +599,271 @@ def tui_make_subdir_wizard(stdscr, app_state, target_side):
 			if not ok:
 				err_msg = msg
 				continue
-			FileCopyEngine._refresh_panel_view(panel)
+			FileCopyEngine.refresh_after_host_change(app_state, target_side)
 			if panel.get("vfs_handler"):
 				panel["free_sectors_count"] = getattr(panel["vfs_handler"], "free_sectors_count", panel.get("free_sectors_count", 0))
 			app_state["command_buffer"] = msg
 			return True
+		else:
+			name_field.text_key(k)
+
+def tui_show_archive_progress(stdscr, cur_num, total_num, text):
+	max_y, max_x = stdscr.getmaxyx()
+	box_w, box_h = 54, 5
+	sx, sy = max(0, (max_x - box_w) // 2), max(0, (max_y - box_h) // 2)
+	stdscr.attron(curses.color_pair(4))
+	stdscr.addstr(sy, sx, "┌" + "─" * (box_w - 2) + "┐")
+	for r in range(1, box_h - 1):
+		stdscr.addstr(sy + r, sx, "│" + " " * (box_w - 2) + "│")
+	stdscr.addstr(sy + box_h - 1, sx, "└" + "─" * (box_w - 2) + "┘")
+	stdscr.addstr(sy + 1, sx + 2, f"MAKING ARCHIVE ({cur_num} OF {total_num})", curses.A_BOLD)
+	stdscr.addstr(sy + 3, sx + 2, f"{str(text)[:32]} - please wait...")
+	stdscr.attroff(curses.color_pair(4))
+	stdscr.refresh()
+
+def tui_create_archive_wizard(stdscr, app_state, target_side):
+	"""The Make Archive pop-up: pick a type, type a name, and the archive is made in this panel from the other one."""
+	import textwrap
+	panel = app_state[target_side]
+	info = ArchiveCreateEngine.get_dialog(app_state, target_side)
+	rows, sel = info["rows"], info["first_row"]
+	name_field, message = TextField(info["name"], 255, allowed=ArchiveCreateEngine.is_name_char), ""
+	form = FieldForm()
+	box_w, box_h = 68, 21
+	max_y, max_x = stdscr.getmaxyx()
+	sx, sy = max(0, (max_x - box_w) // 2), max(0, (max_y - box_h) // 2)
+
+	while True:
+		form.start(sx + 1, sx + box_w - 1)
+		stdscr.attron(curses.color_pair(4))
+		stdscr.addstr(sy, sx, "┌" + "─" * (box_w - 2) + "┐")
+		for r in range(1, box_h - 1):
+			stdscr.addstr(sy + r, sx, "│" + " " * (box_w - 2) + "│")
+		stdscr.addstr(sy + box_h - 1, sx, "└" + "─" * (box_w - 2) + "┘")
+		stdscr.addstr(sy + 1, sx + 3, f"MAKE ARCHIVE IN {target_side.upper()} PANEL", curses.color_pair(4) | curses.A_BOLD)
+		stdscr.addstr(sy + 2, sx + 3, info["source_text"][:box_w - 6])
+		stdscr.addstr(sy + 3, sx + 3, info["free_text"][:box_w - 6])
+		stdscr.addstr(sy + 4, sx + 2, "─" * (box_w - 4))
+		for idx, row in enumerate(rows):
+			attr = curses.color_pair(3) if idx == sel else curses.color_pair(4)
+			mark = " " if row["enabled"] else "x"
+			form.put_text(stdscr, idx, sx + 3, sy + 5 + idx, f" {mark} {row['label']:<{box_w - 10}} ", attr if row["enabled"] else attr | curses.A_DIM)
+		stdscr.addstr(sy + 13, sx + 2, "─" * (box_w - 4))
+		note = message or rows[sel]["note"]
+		note_attr = curses.color_pair(2) | curses.A_BOLD if message else curses.color_pair(4)
+		for idx, line in enumerate(textwrap.wrap(note, box_w - 8)[:3]):
+			stdscr.addstr(sy + 14 + idx, sx + 3, line, note_attr)
+		form.put_text(stdscr, -1, sx + 3, sy + 17, f" Name : [ {name_field.show(47)}] ", curses.color_pair(3), name_field, True)
+		footer = " [UP/DN] Type | [ENTER] Make archive | [ESC] Cancel "
+		stdscr.addstr(sy + 19, sx + (box_w - len(footer)) // 2, footer, curses.A_REVERSE)
+		form.footer(sx + (box_w - len(footer)) // 2, sy + 19, footer)
+		stdscr.attroff(curses.color_pair(4))
+		stdscr.refresh()
+
+		k, clicked = form.read_text(stdscr)
+		if clicked is not None and clicked >= 0:
+			sel, message = clicked, ""
+		if k < 0 or k > 0x1FF:
+			continue
+		message = ""
+		if k == 27:
+			app_state["command_buffer"] = "Create Archive cancelled."
+			return False
+		if k == curses.KEY_UP:
+			sel = (sel - 1) % len(rows)
+		elif k == curses.KEY_DOWN:
+			sel = (sel + 1) % len(rows)
+		elif k in (10, 13, 459, curses.KEY_ENTER):
+			if not rows[sel]["enabled"]:
+				message = rows[sel]["note"]
+				continue
+			done, result = ArchiveCreateEngine.create(
+				app_state, target_side, rows[sel]["key"], name_field.text,
+				lambda file_name: tui_prompt_overwrite(stdscr, file_name),
+				lambda text: tui_confirm_delete(stdscr, text),
+				lambda cur, total, text: tui_show_archive_progress(stdscr, cur, total, text),
+			)
+			if done or not result.startswith("ERROR"):
+				app_state["command_buffer"] = result
+				return done
+			message = result
+		else:
+			name_field.limit = ArchiveCreateEngine.max_name_length(rows[sel]["key"], panel)
+			name_field.text_key(k)
+
+def tui_program_file_wizard(stdscr, app_state, v_ctx, export):
+	"""Asks for the name of an exported listing or a converted program, and writes the file. Returns (done, message)."""
+	import textwrap
+	info = ProgramViewEngine.get_dialog(app_state, v_ctx, export)
+	targets, at, message = info["targets"], 0, ""
+	name_field, form = TextField(info["name"], 255, allowed=ArchiveCreateEngine.is_name_char), FieldForm()
+	if not targets:
+		return False, "There is no folder or disk image that can be written to in either panel."
+	box_w, box_h = 68, 17
+	max_y, max_x = stdscr.getmaxyx()
+	sx, sy = max(0, (max_x - box_w) // 2), max(0, (max_y - box_h) // 2)
+	stdscr.timeout(100)
+
+	while True:
+		name_field.set_limit(ProgramViewEngine.name_limit(targets[at], export))
+		form.start(sx + 1, sx + box_w - 1)
+		stdscr.attron(curses.color_pair(4))
+		stdscr.addstr(sy, sx, "┌" + "─" * (box_w - 2) + "┐")
+		for r in range(1, box_h - 1):
+			stdscr.addstr(sy + r, sx, "│" + " " * (box_w - 2) + "│")
+		stdscr.addstr(sy + box_h - 1, sx, "└" + "─" * (box_w - 2) + "┘")
+		stdscr.addstr(sy + 1, sx + 3, info["title"], curses.color_pair(4) | curses.A_BOLD)
+		stdscr.addstr(sy + 2, sx + 2, "─" * (box_w - 4))
+		for idx, line in enumerate([row for note in info["notes"] for row in textwrap.wrap(note, box_w - 8)][:3]):
+			stdscr.addstr(sy + 3 + idx, sx + 3, line)
+		form.put_text(stdscr, 7, sx + 3, sy + 7, f"Goes to  {ProgramViewEngine.target_text(targets[at])}"[:box_w - 6], curses.color_pair(4))
+		form.put_text(stdscr, 9, sx + 3, sy + 9, f" Name : [ {name_field.show(47)}] ", curses.color_pair(3), name_field, True)
+		saved_as = ProgramViewEngine.final_name(name_field.text, targets[at], export) if name_field.text.strip() else ""
+		for idx, line in enumerate(textwrap.wrap(message or f"Will be saved as: {saved_as}", box_w - 8)[:3]):
+			stdscr.addstr(sy + 11 + idx, sx + 3, line, curses.color_pair(2) | curses.A_BOLD if message else curses.color_pair(4))
+		footer = " [ENTER] Save |" + (" [TAB] Other place |" if len(targets) > 1 else "") + " [ESC] Cancel "
+		stdscr.addstr(sy + 15, sx + (box_w - len(footer)) // 2, footer, curses.A_REVERSE)
+		form.footer(sx + (box_w - len(footer)) // 2, sy + 15, footer)
+		stdscr.attroff(curses.color_pair(4))
+		stdscr.refresh()
+
+		k, clicked = form.read_text(stdscr)
+		if clicked == 7:
+			k = 9
+		if k < 0 or k > 0x1FF:
+			continue
+		message = ""
+		if k == 27:
+			return False, "Export cancelled." if export else "Convert cancelled."
+		if k == 9:
+			at = (at + 1) % len(targets)
+		elif k in (10, 13, 459, curses.KEY_ENTER):
+			done, message = ProgramViewEngine.save(
+				app_state, v_ctx, export, name_field.text, targets[at],
+				lambda file_name: tui_prompt_overwrite(stdscr, file_name),
+			)
+			if done:
+				return True, message
+			stdscr.erase()
+		else:
+			name_field.text_key(k)
+
+def tui_browse_vice(stdscr, path):
+	"""Lets the user go to the folder with x64sc. Returns that folder, or "" if cancelled."""
+	browser, message = ViceBrowser(ViceEngine.browse_start(path)), ""
+	box_w, box_h = 68, 22 # As large as the settings window, which it covers
+	max_y, max_x = stdscr.getmaxyx()
+	sx, sy = max(0, (max_x - box_w) // 2), max(0, (max_y - box_h) // 2)
+	height = box_h - 8
+	while True:
+		stdscr.attron(curses.color_pair(4))
+		stdscr.addstr(sy, sx, "┌" + "─" * (box_w - 2) + "┐")
+		for r in range(1, box_h - 1):
+			stdscr.addstr(sy + r, sx, "│" + " " * (box_w - 2) + "│")
+		stdscr.addstr(sy + box_h - 1, sx, "└" + "─" * (box_w - 2) + "┘")
+		stdscr.addstr(sy + 1, sx + 3, "GO TO THE FOLDER WITH X64SC", curses.color_pair(4) | curses.A_BOLD)
+		stdscr.addstr(sy + 2, sx + 3, browser.title(box_w - 6))
+		stdscr.addstr(sy + 3, sx + 2, "─" * (box_w - 4))
+		top, shown = browser.visible(height)
+		for idx, (label, kind, _) in enumerate(shown):
+			attr = curses.color_pair(3) if top + idx == browser.at else curses.color_pair(4) | (curses.A_BOLD if kind == "USE" else 0)
+			# Letters that this terminal can't show must not stop the list
+			safe = label.encode(sys.stdout.encoding or "utf-8", "replace").decode(sys.stdout.encoding or "utf-8", "replace")
+			stdscr.addstr(sy + 4 + idx, sx + 3, f" {safe[:box_w - 8]:<{box_w - 8}} ", attr)
+		stdscr.addstr(sy + box_h - 4, sx + 3, message[:box_w - 6], curses.color_pair(4) | curses.A_BOLD)
+		footer = " [UP/DN] Move | [ENTER] Open or pick | [ESC] Cancel "
+		stdscr.addstr(sy + box_h - 2, sx + (box_w - len(footer)) // 2, footer, curses.A_REVERSE)
+		stdscr.attroff(curses.color_pair(4))
+		stdscr.refresh()
+
+		k = EditorMouse.text_getch(stdscr)
+		if k == getattr(curses, "KEY_MOUSE", 409):
+			try:
+				_, x, y, _, bstate = curses.getmouse()
+			except Exception:
+				continue
+			kinds = EditorMouse.text_kinds(bstate)
+			if "wheel_up" in kinds or "wheel_down" in kinds:
+				browser.move(-3 if "wheel_up" in kinds else 3)
+				continue
+			if "press" not in kinds:
+				continue
+			if y == sy + box_h - 2:
+				k = EditorMouse.text_label_key(footer, x - sx - (box_w - len(footer)) // 2)
+			elif sx < x < sx + box_w - 1 and 0 <= y - sy - 4 < len(shown):
+				browser.at, k = top + y - sy - 4, 10
+			else:
+				continue
+		if k < 0 or k > 0x1FF:
+			continue
+		message = ""
+		if k == 27:
+			return ""
+		if k == curses.KEY_UP:
+			browser.move(-1)
+		elif k == curses.KEY_DOWN:
+			browser.move(1)
+		elif k == curses.KEY_PPAGE:
+			browser.move(-height)
+		elif k == curses.KEY_NPAGE:
+			browser.move(height)
+		elif k == curses.KEY_HOME:
+			browser.move(-len(browser.entries))
+		elif k == curses.KEY_END:
+			browser.move(len(browser.entries))
+		elif k in (8, 127, 263, curses.KEY_BACKSPACE):
+			message = browser.up()
+		elif k in (10, 13, 459, curses.KEY_ENTER):
+			picked, message = browser.choose()
+			if picked and not message:
+				return picked
+
+def tui_vice_disk_dialog(stdscr, app_state, disk):
+	"""Asks how to start VICE with a disk image, and does it. Returns a message."""
+	import textwrap
+	rows, sel = ViceEngine.START_CHOICES, 0
+	box_w, box_h = 68, 15
+	max_y, max_x = stdscr.getmaxyx()
+	sx, sy = max(0, (max_x - box_w) // 2), max(0, (max_y - box_h) // 2)
+	while True:
+		stdscr.attron(curses.color_pair(4))
+		stdscr.addstr(sy, sx, "┌" + "─" * (box_w - 2) + "┐")
+		for r in range(1, box_h - 1):
+			stdscr.addstr(sy + r, sx, "│" + " " * (box_w - 2) + "│")
+		stdscr.addstr(sy + box_h - 1, sx, "└" + "─" * (box_w - 2) + "┘")
+		stdscr.addstr(sy + 1, sx + 3, f"OPEN IN VICE: {disk['name'][:46]}", curses.color_pair(4) | curses.A_BOLD)
+		stdscr.addstr(sy + 2, sx + 2, "─" * (box_w - 4))
+		for idx, row in enumerate(rows):
+			stdscr.addstr(sy + 4 + idx, sx + 3, f" {idx + 1}. {row[0]:<{box_w - 11}} ", curses.color_pair(3) if idx == sel else curses.color_pair(4))
+		for idx, line in enumerate(textwrap.wrap(ViceEngine.disk_notes(app_state, disk), box_w - 8)[:3]):
+			stdscr.addstr(sy + 9 + idx, sx + 3, line)
+		footer = " [UP/DN] Choose | [ENTER] Start VICE | [ESC] Cancel "
+		stdscr.addstr(sy + 13, sx + (box_w - len(footer)) // 2, footer, curses.A_REVERSE)
+		stdscr.attroff(curses.color_pair(4))
+		stdscr.refresh()
+
+		k = EditorMouse.text_getch(stdscr)
+		if k == getattr(curses, "KEY_MOUSE", 409):
+			x, y = EditorMouse.text_click() or (-1, -1)
+			if y == sy + 13:
+				k = EditorMouse.text_label_key(footer, x - sx - (box_w - len(footer)) // 2)
+			else:
+				k = ord("1") + y - sy - 4 if sx < x < sx + box_w - 1 and 0 <= y - sy - 4 < len(rows) else -1
+		if k == 27:
+			return "VICE was not started."
+		if k == curses.KEY_UP:
+			sel = (sel - 1) % len(rows)
+		elif k == curses.KEY_DOWN:
+			sel = (sel + 1) % len(rows)
+		elif ord("1") <= k < ord("1") + len(rows):
+			return ViceEngine.open_disk(app_state, disk, *rows[k - ord("1")][1:])
+		elif k in (10, 13, 459, curses.KEY_ENTER):
+			return ViceEngine.open_disk(app_state, disk, *rows[sel][1:])
+
+def tui_run_in_vice(stdscr, app_state, side):
+	"""Runs the highlighted program, or asks how to start the highlighted disk image."""
+	disk = ViceEngine.highlighted_disk(app_state[side])
+	app_state["command_buffer"] = tui_vice_disk_dialog(stdscr, app_state, disk) if disk else ViceEngine.run_file(app_state, side)
 
 def tui_file_info_modal(stdscr, app_state, target_side):
 	panel = app_state[target_side]
@@ -522,12 +909,12 @@ def tui_file_info_modal(stdscr, app_state, target_side):
 		stdscr.addstr(sy + 2, sx + 2, "─" * (box_w - 4))
 
 		meta_lines = [
-			f" File Name	 : {info['name'][:44]}",
-			f" Size (Bytes)	 : {info['byte_size']:,} bytes",
+			f" File Name     : {info['name'][:44]}",
+			f" Size (Bytes)  : {info['byte_size']:,} bytes",
 			f" Size (Blocks) : {info['cbm_blocks']} CBM blocks",
-			f" Assumed Load	 : {info['load_str']}",
-			f" Memory Range	 : {info['range_str']}",
-			f" File Type	 : {info['type_str']}",
+			f" Assumed Load  : {info['load_str']}",
+			f" Memory Range  : {info['range_str']}",
+			f" File Type     : {info['type_str']}",
 		]
 		for idx, m_txt in enumerate(meta_lines):
 			stdscr.addstr(sy + 3 + idx, sx + 3, f"{m_txt:<{box_w - 6}}"[:box_w - 6])
@@ -542,7 +929,7 @@ def tui_file_info_modal(stdscr, app_state, target_side):
 
 		# Inline File Type Selector Dropdown
 		if selecting_type:
-			stdscr.addstr(sy + 12, sx + 3, f" Select New Type : < {type_opts[type_idx]['label']} >	[ENTER=Apply] ", curses.color_pair(3))
+			stdscr.addstr(sy + 12, sx + 3, f" Select New Type : < {type_opts[type_idx]['label']} >  [ENTER=Apply] ", curses.color_pair(3))
 		elif show_chain:
 			if loop_ts:
 				warn_txt = f"File Loop detected at Track {loop_ts[0]:02d} Sector {loop_ts[1]:02d}"
@@ -619,9 +1006,13 @@ def tui_rename_item_wizard(stdscr, app_state, target_side):
 		app_state["command_buffer"] = "ALERT: Cannot rename system or parent '..' entry."
 		return False
 
-	is_vfs = bool(panel.get("is_in_container") and panel.get("vfs_handler"))
+	is_vfs = bool(panel.get("is_in_container") and panel.get("vfs_handler")) and not getattr(panel["vfs_handler"], "has_pc_names", False)
 	max_len = 16 if is_vfs else 48
-	name_buf = list((old_nm.replace("_", " ").lower() if is_vfs else old_nm)[:max_len])
+	form = FieldForm()
+	name_field = TextField(
+		(old_nm.replace("_", " ").lower() if is_vfs else old_nm)[:max_len], max_len, str.lower if is_vfs else None,
+		lambda char: char not in '\\/:*?"<>|', wide=not is_vfs,
+	)
 	err_msg = ""
 	max_y, max_x = stdscr.getmaxyx()
 	box_w, box_h = 62, 11
@@ -629,6 +1020,7 @@ def tui_rename_item_wizard(stdscr, app_state, target_side):
 	sy = max(0, (max_y - box_h) // 2)
 
 	while True:
+		form.start(sx, sx + box_w)
 		stdscr.attron(curses.color_pair(4))
 		for r in range(box_h):
 			if r == 0:
@@ -639,36 +1031,34 @@ def tui_rename_item_wizard(stdscr, app_state, target_side):
 				stdscr.addstr(sy + r, sx, "|" + " " * (box_w - 2) + "|")
 		stdscr.addstr(sy + 1, sx + 3, f"RENAME: '{old_nm[:36]}'", curses.A_BOLD)
 		stdscr.addstr(sy + 2, sx + 2, "-" * (box_w - 4))
-		disp_nm = "".join(name_buf)[-36:]
-		stdscr.addstr(sy + 4, sx + 3, f" New Name : [ {disp_nm:<36} ] ", curses.color_pair(3))
+		form.put_text(stdscr, 0, sx + 3, sy + 4, f" New Name : [ {name_field.show(36)}] ", curses.color_pair(3), name_field, True)
 		if err_msg:
 			stdscr.addstr(sy + 6, sx + 3, f"{err_msg:<{box_w - 6}}"[:box_w - 6], curses.color_pair(2) | curses.A_BOLD)
 		footer = " [ENTER] Rename | [ESC] Cancel "
 		stdscr.addstr(sy + 8, sx + max(2, (box_w - len(footer)) // 2), footer, curses.A_REVERSE)
+		form.footer(sx + max(2, (box_w - len(footer)) // 2), sy + 8, footer)
 		stdscr.attroff(curses.color_pair(4))
 		stdscr.refresh()
 
-		k = stdscr.getch()
+		k, _ = form.read_text(stdscr)
+		if k < 0:
+			continue
 		err_msg = ""
 		if k == 27:
 			app_state["command_buffer"] = "Rename cancelled."
 			return False
-		elif k in (8, 127, 263, curses.KEY_BACKSPACE):
-			if name_buf:
-				name_buf.pop()
-		elif 32 <= k <= 126:
-			ch = chr(k)
-			if len(name_buf) < max_len and ch not in '\\/:*?"<>|':
-				name_buf.append(ch.lower() if is_vfs else ch)
 		elif k in (10, 13):
-			ok, msg = RenameEngine.rename_selected_item(panel, "".join(name_buf))
+			ok, msg = RenameEngine.rename_selected_item(panel, name_field.text)
 			if not ok:
 				err_msg = msg
 				continue
 			app_state["command_buffer"] = msg
 			return True
+		else:
+			name_field.text_key(k)
 
-def tui_rename_disk_wizard(stdscr, app_state, target_side):
+def tui_rename_disk_wizard(stdscr, app_state, target_side, do_format=False):
+	"""Asks for a disk name and ID, then renames the disk or, with do_format, formats it."""
 	panel = app_state[target_side]
 	if not RenameEngine.can_rename_disk_header(panel):
 		app_state["command_buffer"] = "ERROR: Active disk/partition header cannot be modified."
@@ -693,8 +1083,8 @@ def tui_rename_disk_wizard(stdscr, app_state, target_side):
 	except Exception:
 		pass
 
-	lbl_buf = list(cur_lbl[:16])
-	id_buf = list(cur_id[:2])
+	form = FieldForm()
+	fields = (TextField(cur_lbl[:16], 16, str.lower), TextField(cur_id[:2], 2, str.upper))
 	fld = 0
 	max_y, max_x = stdscr.getmaxyx()
 	box_w, box_h = 62, 13
@@ -702,44 +1092,99 @@ def tui_rename_disk_wizard(stdscr, app_state, target_side):
 	sy = max(0, (max_y - box_h) // 2)
 
 	while True:
+		form.start(sx, sx + box_w)
 		stdscr.attron(curses.color_pair(4))
 		for r in range(box_h):
 			if r == 0 or r == box_h - 1:
 				stdscr.addstr(sy + r, sx, "+" + "-" * (box_w - 2) + "+")
 			else:
 				stdscr.addstr(sy + r, sx, "|" + " " * (box_w - 2) + "|")
-		stdscr.addstr(sy + 1, sx + 3, f"RENAME {fmt} DISK HEADER & ID", curses.A_BOLD)
+		stdscr.addstr(sy + 1, sx + 3, f"FORMAT {fmt} DISK" if do_format else f"RENAME {fmt} DISK HEADER & ID", curses.A_BOLD)
 		stdscr.addstr(sy + 2, sx + 2, "-" * (box_w - 4))
-		r0 = f" Disk Label (16 max): [ {''.join(lbl_buf):<16} ] "
-		r1 = f" Disk ID	   (2 max) : [ {''.join(id_buf):<2} ] "
-		stdscr.addstr(sy + 4, sx + 3, r0, curses.color_pair(3) if fld == 0 else curses.color_pair(4))
-		stdscr.addstr(sy + 6, sx + 3, r1, curses.color_pair(3) if fld == 1 else curses.color_pair(4))
-		footer = " [UP/DN] Field | [ENTER] Save | [ESC] Cancel "
+		r0 = f" Disk Label (16 max): [ {fields[0].show(16)}] "
+		r1 = f" Disk ID    (2 max) : [ {fields[1].show(2)}] "
+		form.put_text(stdscr, 0, sx + 3, sy + 4, r0, curses.color_pair(3) if fld == 0 else curses.color_pair(4), fields[0], fld == 0)
+		form.put_text(stdscr, 1, sx + 3, sy + 6, r1, curses.color_pair(3) if fld == 1 else curses.color_pair(4), fields[1], fld == 1)
+		footer = f" [UP/DN] Field | [ENTER] {'Format' if do_format else 'Save'} | [ESC] Cancel "
 		stdscr.addstr(sy + 10, sx + max(2, (box_w - len(footer)) // 2), footer, curses.A_REVERSE)
+		form.footer(sx + max(2, (box_w - len(footer)) // 2), sy + 10, footer)
 		stdscr.attroff(curses.color_pair(4))
 		stdscr.refresh()
 
-		k = stdscr.getch()
+		k, clicked = form.read_text(stdscr)
+		if clicked is not None:
+			fld = clicked
+		if k < 0:
+			continue
 		if k == 27:
-			app_state["command_buffer"] = "Disk header rename cancelled."
+			app_state["command_buffer"] = "Format Disk cancelled." if do_format else "Disk header rename cancelled."
 			return False
 		elif k in (curses.KEY_UP, curses.KEY_DOWN, 9):
 			fld = 1 - fld
-		elif k in (8, 127, 263, curses.KEY_BACKSPACE):
-			if fld == 0 and lbl_buf:
-				lbl_buf.pop()
-			elif fld == 1 and id_buf:
-				id_buf.pop()
-		elif 32 <= k <= 126:
-			ch = chr(k).lower() if fld == 0 else chr(k).upper()
-			if fld == 0 and len(lbl_buf) < 16:
-				lbl_buf.append(ch)
-			elif fld == 1 and len(id_buf) < 2:
-				id_buf.append(ch)
 		elif k in (10, 13):
-			_, msg = RenameEngine.rename_disk_header(panel, "".join(lbl_buf), "".join(id_buf))
+			if do_format:
+				if not tui_confirm_delete(stdscr, "Warning: formatting erases everything on this disk image. This cannot be undone. Format it?"):
+					app_state["command_buffer"] = "Format Disk cancelled."
+					return False
+				_, msg = ImageCreatorEngine.format_disk(panel, fields[0].text, fields[1].text)
+			else:
+				_, msg = RenameEngine.rename_disk_header(panel, fields[0].text, fields[1].text)
 			app_state["command_buffer"] = msg
 			return True
+		else:
+			fields[fld].text_key(k)
+
+def tui_d81_names_dialog(stdscr, start_track, end_track):
+	"""Asks for the names of a new 1581 partition. Returns (file name, disk label, ID), or None if cancelled."""
+	curses.curs_set(0)
+	form, active = FieldForm(), 0
+	fields = (
+		(" Partition Filename : ", TextField("PARTITION", 16, allowed=lambda char: char not in '\\/:*?"<>|')),
+		(" Volume Disk Label  : ", TextField("PART TITLE", 16)),
+		(" 2-Char Disk ID     : ", TextField("82", 2)),
+	)
+	while True:
+		stdscr.erase()
+		stdscr.box()
+		width = stdscr.getmaxyx()[1]
+		form.start(0, width)
+		stdscr.addstr(1, 2, f"STEP 3: NAME THE NEW PARTITION (TRACKS {start_track} TO {end_track})", curses.A_BOLD)
+		stdscr.addstr(2, 2, "─" * (width - 4))
+		for idx, (label, field) in enumerate(fields):
+			attr = curses.color_pair(3) if idx == active else curses.color_pair(4)
+			form.put_text(stdscr, idx, 4, 4 + idx * 2, f"{label}[ {field.show(field.limit)}] ".ljust(50), attr, field, idx == active)
+		footer = " [UP/DN] Field | [ENTER] Create | [ESC] Cancel "
+		stdscr.addstr(11, 4, footer, curses.A_REVERSE)
+		form.footer(4, 11, footer)
+		stdscr.refresh()
+
+		k, clicked = form.read_text(stdscr)
+		if clicked is not None:
+			active = clicked
+		if k == 27:
+			return None
+		if k in (curses.KEY_UP, curses.KEY_DOWN, 9):
+			active = (active + (-1 if k == curses.KEY_UP else 1)) % 3
+		elif k in (10, 13, curses.KEY_ENTER):
+			return tuple(field.text.strip() or default for (_, field), default in zip(fields, ("PARTITION", "PART TITLE", "82")))
+		elif k >= 0:
+			fields[active][1].text_key(k)
+
+def tui_ask_line(stdscr, prompt, limit, color):
+	"""Asks for a line of text near the bottom of the screen. Returns None if cancelled."""
+	rows, cols = stdscr.getmaxyx()
+	form, field, y = FieldForm(), TextField("", limit), min(29, rows - 2)
+	while True:
+		form.start(0, cols)
+		form.put_text(stdscr, 0, 2, y, f"{prompt}[ {field.show(limit)}]".ljust(75)[:cols - 4], curses.color_pair(color), field, True)
+		stdscr.refresh()
+		k, _ = form.read_text(stdscr)
+		if k == 27:
+			return None
+		if k in (10, 13, curses.KEY_ENTER):
+			return field.text
+		if k >= 0:
+			field.text_key(k)
 
 def main_orchestration_loop(stdscr):
 	"""Main baseline launch controller coordinating curses events or handing off to Pygame."""
@@ -795,6 +1240,7 @@ def main_orchestration_loop(stdscr):
 	saved_profile = ConfigurationManager.load_application_settings()
 	app_state["visual_mode"] = saved_profile.get("visual_mode", "STANDARD")
 
+	import textwrap
 	while True:
 		# --- NATIVE TUI TEXT FILE CONTENT PAGER CONTROLLER (AUTHENTIC ORIGINAL EXTRACTION) ---
 		if app_state.get("menu_mode") == "VIEWER":
@@ -810,47 +1256,68 @@ def main_orchestration_loop(stdscr):
 				stdscr.attroff(curses.A_REVERSE)
 				stdscr.addstr(3, 4, "SELECT VIEWING DISPLAY LAYOUT REPRESENTATION MODE:")
 				stdscr.addstr(5, 6, "1. Modern Standard ASCII format representation")
-				stdscr.addstr(7, 6, "2. Authentic Commodore PETSCII to ANSI/Unicode Translation")
-				stdscr.addstr(9, 6, "3. Pure Style C64 Pro Mono TTF PUA Quadrant Mapping")
-				stdscr.addstr(11, 6, "4. Advanced 16-Byte Hexadecimal & ASCII Buffer Code Dump")
-				stdscr.addstr(14, 4, "Select mode (1-4) or press [ESC] to abort: ")
+				stdscr.addstr(6, 6, "2. Authentic Commodore PETSCII to ANSI/Unicode Translation")
+				stdscr.addstr(7, 6, "3. Pure Style C64 Pro Mono TTF PUA Quadrant Mapping")
+				stdscr.addstr(8, 6, "4. Advanced 16-Byte Hexadecimal & ASCII Buffer Code Dump")
+				no_basic = ProgramViewEngine.program(v_ctx)["kind"] == "NONE"
+				stdscr.addstr(10, 6, "5. BASIC program listing (with export to a text file)", curses.A_DIM if no_basic else 0)
+				stdscr.addstr(11, 6, "6. Machine language disassembly")
+				stdscr.addstr(13, 6, "7. Convert this text listing into a BASIC program (.prg)", 0 if no_basic else curses.A_DIM)
+				stdscr.addstr(15, 4, f"This file: {ProgramViewEngine.summary(v_ctx)}"[:w - 5])
+				for idx, line in enumerate(textwrap.wrap(v_ctx.get("notice", ""), max(20, w - 8))[:2]):
+					stdscr.addstr(17 + idx, 4, line, curses.A_BOLD)
+				stdscr.addstr(20, 4, "Select mode (1-7) or press [ESC] to abort: ")
 				stdscr.refresh()
 				
-				t_key = stdscr.getch()
+				t_key = EditorMouse.text_getch(stdscr)
+				if t_key == getattr(curses, "KEY_MOUSE", 409):
+					x, y = EditorMouse.text_click() or (-1, -1)
+					option = {5: "1", 6: "2", 7: "3", 8: "4", 10: "5", 11: "6", 13: "7"}.get(y) if 4 <= x < 72 else None
+					t_key = ord(option) if option else 27 if y == 20 and 4 <= x < 72 else -1
+				if t_key > 0:
+					v_ctx["notice"] = ""
 				if t_key == 27: 
 					app_state["menu_mode"] = "PANELS"
 				elif t_key == ord('1'): v_ctx["display_mode"] = "ASCII"; v_ctx["lowercase_toggle"] = True
 				elif t_key == ord('2'): v_ctx["display_mode"] = "ANSI_PETSCII"; v_ctx["lowercase_toggle"] = True
 				elif t_key == ord('3'): v_ctx["display_mode"] = "PUA_PETSCII"; v_ctx["lowercase_toggle"] = True
 				elif t_key == ord('4'): v_ctx["display_mode"] = "HEX_DUMP"; v_ctx["scroll_row"] = 0
+				elif t_key in (ord('5'), ord('6')):
+					v_ctx["notice"] = ProgramViewEngine.open(v_ctx, "BASIC_LIST" if t_key == ord('5') else "ML_LIST")
+				elif t_key == ord('7'):
+					v_ctx["notice"] = ProgramViewEngine.import_problem(v_ctx)
+					if not v_ctx["notice"]:
+						done, v_ctx["notice"] = tui_program_file_wizard(stdscr, app_state, v_ctx, False)
+						if done:
+							app_state["command_buffer"] = v_ctx["notice"]
+							app_state["menu_mode"] = "PANELS"
+							stdscr.clear()
 				continue
 				
-			# --- VIEW DESIGN LAYER B: AUTHENTIC 40-COLUMN STREAM RASTER ---
+			# --- VIEW DESIGN LAYER B: AUTHENTIC 40/80-COLUMN STREAM RASTER ---
 			C64_ANSI_COLOR_MAP = {
 				144: "0", 5: "15", 28: "124", 159: "87", 156: "127", 30: "34", 31: "19", 158: "220",
 				129: "130", 149: "94", 150: "210", 151: "240", 152: "245", 153: "121", 154: "117", 155: "250"
 			}
-			# FIXED HIGH-RESOLUTION GLYPHS: Replaced thin corner wires with dense geometric blocks!
-			# This closes the padding gaps, wiping away the lowercase 'r' visual artifacts completely.
-			C64_UNICODE_FALLBACK_ROM = {
-				0x20: " ", 0xa0: "\u2588", 0x60: "\u2584", 0x7c: "\u258c", 0x7b: "\u2588",
-				0xbd: "\u2597", 0xbe: "\u2598", 0xb1: "\u2598", 0xad: "\u2596", 0xae: "\u259d",
-				0xb2: "\u2584", 0xb3: "\u2580", 0xb4: "\u2590", 0xab: "\u258c", 0xbf: "\u2584",
-				0x7d: "\u2502", 0xa1: "\u258c", 0xa2: "\u2584", 0xa3: "\u2580", 0xa4: "\u2584",
-				0xa5: "\u258c", 0xa6: "\u2591", 0xa7: "\u2590", 0xa8: "\u2580", 0xaf: "\u2584",
-				0xb5: "\u258c", 0xb6: "\u2590", 0xb9: "\u2584", 0xba: "\u2584", 0xbb: "\u2584",
-				0x63: "\u2500", 0x64: "\u2500", 0x66: "\u2500", 0x68: "\u2500", 0x69: "\u2500",
-				0x6f: "\u2500", 0x76: "\u2500", 0x77: "\u2500", 0x78: "\u2500", 0x79: "\u2500",
-				0x61: "\u2660", 0x6b: "\u2665", 0x70: "\u2663", 0x74: "\u2666", 0x62: "\u259e"
-			}
-			
 			rendered_rows = []
 			current_line_text = ""
 			col_counter = 0
 			current_fg = "15"
-			reverse_mode = False
+			program_view = disp_m in ProgramViewEngine.MODES
+			if disp_m != "HEX_DUMP" and not program_view and "columns" not in v_ctx:
+				v_ctx["columns"] = PETSCIIAnsiMap.guess_columns(raw_payload, disp_m == "ASCII")
+			columns = v_ctx.get("columns", 40)
+			if disp_m in ("ANSI_PETSCII", "PUA_PETSCII"):
+				# Laying out a large file takes a moment, so it is kept until the number of columns changes
+				if v_ctx.get("layout_columns") != columns:
+					v_ctx["layout"] = PETSCIIAnsiMap.lay_out(raw_payload, columns)
+					v_ctx["layout_columns"] = columns
+				if not v_ctx.get("case_known"):
+					v_ctx["case_known"] = True
+					v_ctx["lowercase_toggle"] = PETSCIIAnsiMap.starts_lowercase(raw_payload, v_ctx["layout"])
 			lowercase_mode = v_ctx.get("lowercase_toggle", True)
-			quote_mode_active = False
+			wide_fits = w >= columns * 2 + 3
+			wide_mode = disp_m == "ANSI_PETSCII" and wide_fits and v_ctx.get("wide_toggle", False)
 			
 			def local_ansi_seq(fg, bg="0"):
 				return f"\x1b[0;48;5;{bg};38;5;{fg}m"
@@ -858,120 +1325,49 @@ def main_orchestration_loop(stdscr):
 			current_line_text += local_ansi_seq(current_fg)
 			idx = 2 if len(raw_payload) > 2 and raw_payload == 0x01 and raw_payload == 0x08 else 0
 			
-			while idx < len(raw_payload):
-				# FIXED THREE-WAY ROUTER: Decouples hex compilation from standard text streams
-				if disp_m == "HEX_DUMP":
-					break
+			if disp_m in ("ANSI_PETSCII", "PUA_PETSCII"):
+				first_row = v_ctx.get("scroll_row", 0)
+				for row_no, row_cells in enumerate(v_ctx["layout"]):
+					if not first_row <= row_no < first_row + h: # Not on the screen now
+						rendered_rows.append("")
+						continue
+					line_text = ""
+					last_look = None
+					for cell in row_cells:
+						code, reverse_mode, color_code = cell or (0x20, False, 5)
+						current_fg = C64_ANSI_COLOR_MAP.get(color_code, "15")
+						if disp_m == "ANSI_PETSCII":
+							cells = PETSCIIAnsiMap.cells(code, lowercase_mode, reverse_mode, wide_mode)
+						else:
+							cells = [(chr((0xE100 if lowercase_mode else 0xE000) + (0x0200 if reverse_mode else 0) + code), False)]
+						for char_glyph, swapped in cells:
+							look = (current_fg, swapped)
+							if look != last_look:
+								line_text += local_ansi_seq("0", current_fg) if swapped else local_ansi_seq(current_fg)
+								last_look = look
+							line_text += char_glyph
+					rendered_rows.append(line_text + "\033[0m")
 
+			while disp_m == "ASCII" and idx < len(raw_payload):
 				b = raw_payload[idx]; idx += 1
-				
-				if disp_m == "ASCII":
-					if b in (10, 13):
-						rendered_rows.append(current_line_text.ljust(40) + "\033[0m")
-						current_line_text = local_ansi_seq(current_fg); col_counter = 0
-						if b == 13 and idx < len(raw_payload) and raw_payload[idx] == 10: idx += 1
-						continue
-					# FIXED TWO-WAY CASING: Shifts native uppercase capital text bytes down to standard lowercase words!
-					if lowercase_mode and 65 <= b <= 90:
-						char_str = chr(b + 32) # Shift capital letters down to lowercase slots
-					elif not lowercase_mode and 97 <= b <= 122:
-						char_str = chr(b - 32) # Shift lowercase letters up to capital slots
-					else:
-						char_str = chr(b) if 32 <= b <= 126 else "."
-					current_line_text += char_str
-					col_counter += 1
-					if col_counter == 40:
-						rendered_rows.append(current_line_text + "\033[0m")
-						current_line_text = local_ansi_seq(current_fg); col_counter = 0
+				if b in (10, 13):
+					rendered_rows.append(current_line_text.ljust(columns) + "\033[0m")
+					current_line_text = local_ansi_seq(current_fg); col_counter = 0
+					if b == 13 and idx < len(raw_payload) and raw_payload[idx] == 10: idx += 1
+					continue
+				# FIXED TWO-WAY CASING: Shifts native uppercase capital text bytes down to standard lowercase words!
+				if lowercase_mode and 65 <= b <= 90:
+					char_str = chr(b + 32) # Shift capital letters down to lowercase slots
+				elif not lowercase_mode and 97 <= b <= 122:
+					char_str = chr(b - 32) # Shift lowercase letters up to capital slots
 				else:
-					if quote_mode_active:
-						if b == 0x22: quote_mode_active = False
-						if disp_m == "PUA_PETSCII":
-							q_base = 0xE100 if lowercase_mode else 0xE000
-							if reverse_mode: q_base += 0x0200
-							char_glyph = chr(q_base + b)
-						else:
-							char_glyph = C64_UNICODE_FALLBACK_ROM.get(b, chr(b) if 32<=b<=126 else " ")
-						current_line_text += char_glyph; col_counter += 1
-						if col_counter == 40:
-							rendered_rows.append(current_line_text + "\033[0m")
-							current_line_text = local_ansi_seq(current_fg); col_counter = 0
-						continue
-						
-					if b == 0x22:
-						quote_mode_active = True
-						if disp_m == "PUA_PETSCII":
-							q_base = 0xE100 if lowercase_mode else 0xE000
-							if reverse_mode: q_base += 0x0200
-							char_glyph = chr(q_base + b)
-						else: char_glyph = '"'
-						current_line_text += char_glyph; col_counter += 1
-						if col_counter == 40:
-							rendered_rows.append(current_line_text + "\033[0m")
-							current_line_text = local_ansi_seq(current_fg); col_counter = 0
-						continue
+					char_str = chr(b) if 32 <= b <= 126 else "."
+				current_line_text += char_str
+				col_counter += 1
+				if col_counter == columns:
+					rendered_rows.append(current_line_text + "\033[0m")
+					current_line_text = local_ansi_seq(current_fg); col_counter = 0
 
-					# === [MODULE: TUIController] Part 5 (Authentic ANSI Engine - 2 of 2) ===
-					if b in C64_ANSI_COLOR_MAP:
-						current_fg = C64_ANSI_COLOR_MAP[b]
-						current_line_text += local_ansi_seq(current_fg, "0" if disp_m == "PUA_PETSCII" else current_fg)
-						continue
-					elif b == 18: reverse_mode = True; continue
-					elif b == 146: reverse_mode = False; continue
-					elif b == 14: lowercase_mode = True; continue
-					elif b == 142: lowercase_mode = False; continue
-					elif b == 13:
-						reverse_mode = False
-						needed_padding = 40 - col_counter
-						rendered_rows.append(current_line_text + (" " * needed_padding) + "\033[0m")
-						current_line_text = local_ansi_seq(current_fg); col_counter = 0; continue
-						
-					if disp_m == "PUA_PETSCII":
-						# FIXED GLOBAL BLANK SYMBOLS SUPPRESSION: Converts ALL uninitialized zero bytes 
-						# uniformly into clear space cells across the entire file stream to wipe out gold artifacts!
-						if b == 0x00:
-							current_line_text += " "
-						else:
-							sc = b
-							q_base = 0xE100 if lowercase_mode else 0xE000
-							if reverse_mode: q_base += 0x0200
-							current_line_text += chr(q_base + sc)
-
-					else:
-						if 0x40 <= b <= 0x5F:
-							char_glyph = chr(b).upper() if lowercase_mode else chr(b).lower()
-						elif 0xC0 <= b <= 0xDF:
-							char_glyph = chr(b - 0x40).upper() if lowercase_mode else chr(b - 0x40).lower()
-						else:
-							lookup_b = (b - 0x40) if (0xE0 <= b <= 0xFF) else b
-							char_glyph = C64_UNICODE_FALLBACK_ROM.get(lookup_b, chr(lookup_b) if 32 <= lookup_b <= 126 else " ")
-
-						# Invert block glyphs directly when reverse_mode is active so horizontal bars & spaces match C64 hardware
-						if reverse_mode:
-							invert_map = {
-								" ": "\u2588",
-								"\u2588": " ",
-								"\u2584": "\u2580",
-								"\u2580": "\u2584",
-								"\u258c": "\u2590",
-								"\u2590": "\u258c",
-								"\u2594": "\u2584",
-								"\u2583": "\u2580",
-								"\u2585": "\u2580",
-							}
-							if char_glyph in invert_map:
-								char_glyph = invert_map[char_glyph]
-								current_line_text += f"\x1b[0;48;5;0;38;5;{current_fg}m" + char_glyph
-							else:
-								current_line_text += f"\x1b[0;48;5;{current_fg};38;5;0m" + char_glyph
-						else:
-							current_line_text += f"\x1b[0;48;5;0;38;5;{current_fg}m" + char_glyph
-								
-					col_counter += 1
-					if col_counter == 40:
-						rendered_rows.append(current_line_text + "\033[0m")
-						current_line_text = local_ansi_seq(current_fg); col_counter = 0
-						
 			# FIXED LOCATION: Compiles your raw file data blocks cleanly into a 16-byte hex structure
 			if disp_m == "HEX_DUMP":
 				rendered_rows = []
@@ -979,9 +1375,15 @@ def main_orchestration_loop(stdscr):
 					chunk = raw_payload[base_offset : base_offset + 16]
 					hex_str = " ".join(f"{b:02X}" for b in chunk).ljust(47)
 					ascii_str = "".join(chr(b) if 32 <= b <= 126 else "." for b in chunk)
-					row_line = f"\x1b[0;38;5;3m${base_offset:04X}:	\x1b[0;38;5;15m{hex_str}  \x1b[0;38;5;14m{ascii_str}"
+					row_line = f"\x1b[0;38;5;3m${base_offset:04X}:  \x1b[0;38;5;15m{hex_str}  \x1b[0;38;5;14m{ascii_str}"
 					rendered_rows.append(row_line)
-			elif current_line_text:
+			elif program_view:
+				first_row = v_ctx.get("scroll_row", 0)
+				kind_colors = {"N": "3", "B": "14", "T": "15", "C": "121", "A": "210"}
+				for row_no, row_parts in enumerate(ProgramViewEngine.rows(v_ctx, w - 2)):
+					on_screen = first_row <= row_no < first_row + h
+					rendered_rows.append("".join(f"\x1b[0;38;5;{kind_colors[kind]}m{text}" for kind, text in row_parts) if on_screen else "")
+			elif disp_m == "ASCII" and current_line_text:
 				rendered_rows.append(current_line_text + "\033[0m")
 				
 			if not rendered_rows: rendered_rows = ["--- EMPTY ---"]
@@ -1000,10 +1402,31 @@ def main_orchestration_loop(stdscr):
 			filename = v_ctx.get("file_name", "UNKNOWN")
 			line1 = f" Casing Status: {status_str:<20} | Total Rows: {total_rows:<5}".ljust(w - 1)[:w - 1]
 			if disp_m == "HEX_DUMP":
-				line2 = " [Q] or [ESC] : Return to Menu Layout panes ".ljust(w - 1)[:w - 1]
+				line2 = " [HOME/END]: Top/Bottom │ [Q] or [ESC] : Return to Menu Layout panes ".ljust(w - 1)[:w - 1]
+			elif program_view:
+				line1 = f" {ProgramViewEngine.summary(v_ctx)} | Total Rows: {total_rows}".ljust(w - 1)[:w - 1]
+				if disp_m == "BASIC_LIST":
+					mode_lbl = f"BASIC, {ProgramViewEngine.style_name(v_ctx)} style"
+					line2 = f" [C]: {'petcat' if v_ctx.get('magazine', True) else 'Magazine'} Style │ [E]: Export to Text File │ [HOME/END] │ [ESC]: Return "
+				else:
+					mode_lbl = "DISASSEMBLY"
+					line2 = f" Text: {ProgramViewEngine.text_codes(v_ctx)} │ [C]: {ProgramViewEngine.text_codes(v_ctx, True)} │ [HOME/END]: Top/Bottom │ [ESC]: Return "
+				line2 = line2.ljust(w - 1)[:w - 1]
 			else:
-				line2 = " [C]: Toggle Active Casing Mode │ [Q] or [ESC] : Return to Menu Panels ".ljust(w - 1)[:w - 1]
-			line3 = f" [ARROWS]: Scroll View Up/Down │ Viewing Virtual File: '{filename.upper()}' ({mode_lbl})".ljust(w - 1)[:w - 1]
+				col_key = f"[8]: {40 if columns == 80 else 80} Columns"
+				if disp_m == "ANSI_PETSCII":
+					width_key = f"[W]: {'Normal' if wide_mode else 'Double'} Width" + ("" if wide_fits else f" (at {columns * 2 + 3}+)")
+					line2 = f" [C]: Casing │ {width_key} │ {col_key} │ [ESC]: Return "
+				else:
+					line2 = f" [C]: Toggle Active Casing Mode │ {col_key} │ [Q] or [ESC] : Return "
+				line2 = line2.ljust(w - 1)[:w - 1]
+			# A picture wider than the terminal starts at the very edge, and scrolls sideways if that is not enough
+			picture_width = 0 if disp_m == "HEX_DUMP" or program_view else columns * (2 if wide_mode else 1)
+			left_margin, right_limit = (0, w) if picture_width > w - 2 else (1, w - 1)
+			max_side_scroll = max(0, picture_width - w)
+			side_scroll = min(v_ctx.get("scroll_col", 0), max_side_scroll)
+			scroll_keys = "Scroll Up/Down/Left/Right" if max_side_scroll else "Scroll Up/Down"
+			line3 = f" [ARROWS/WHEEL]: {scroll_keys} │ Viewing Virtual File: '{filename.upper()}' ({mode_lbl})".ljust(w - 1)[:w - 1]
 
 			stdscr.erase()
 			try:
@@ -1063,6 +1486,7 @@ def main_orchestration_loop(stdscr):
 					"14":  (16, True),
 				}
 
+			plain_blocks = disp_m == "ANSI_PETSCII" and PETSCIIAnsiMap.needs_plain()
 			import re
 			ansi_token_re = re.compile(r'\x1b\[([0-9;]*)m')
 
@@ -1071,7 +1495,8 @@ def main_orchestration_loop(stdscr):
 			for idx_r, r in enumerate(range(current_top_row, display_end)):
 				raw_line = rendered_rows[r]
 				parts = ansi_token_re.split(raw_line)
-				cur_col = 1
+				cur_col = left_margin
+				hidden = side_scroll
 				cur_attr = curses.color_pair(code_to_pair.get("15", (17, True))[0])
 				for p_idx, token in enumerate(parts):
 					if p_idx % 2 == 1:
@@ -1094,31 +1519,17 @@ def main_orchestration_loop(stdscr):
 					else:
 						if not token:
 							continue
-						avail = (w - 2) - (cur_col - 1)
+						if hidden:
+							cut = min(hidden, len(token))
+							token = token[cut:]
+							hidden -= cut
+							if not token:
+								continue
+						avail = right_limit - cur_col
 						if avail <= 0:
 							break
 						seg = token[:avail]
-						if disp_m == "PUA_PETSCII":
-							safe_seg = seg
-						else:
-							cp437_map = {
-								"\u2598": "\u2580",	 # Upper-left quadrant (190 / 254) -> upper half block ▀
-								"\u259d": "\u2580",	 # Upper-right quadrant -> upper half block ▀
-								"\u2596": "\u2584",	 # Lower-left quadrant -> lower half block ▄
-								"\u2597": "\u2584",	 # Lower-right quadrant -> lower half block ▄
-								"\u2594": "\u2500",	 # Upper one-eighth block -> horizontal line
-								"\u2583": "\u2584",	 # Lower three-eighths block -> lower half block
-								"\u2585": "\u2584",	 # Lower five-eighths block -> lower half block
-								"\u258f": "\u258c",	 # Left one-eighth block -> left half block
-								"\u258e": "\u258c",	 # Left one-quarter block -> left half block
-								"\u258d": "\u258c",	 # Left three-eighths block -> left half block
-								"\u2595": "\u2590",	 # Right one-eighth block -> right half block
-								"\u2592": "\u2591",	 # Medium shade -> light shade
-							}
-							safe_seg = "".join(
-								ch if ch.encode("cp437", errors="ignore") else cp437_map.get(ch, "│")
-								for ch in seg
-							)
+						safe_seg = PETSCIIAnsiMap.plain(seg) if plain_blocks else seg
 						try:
 							stdscr.addstr(3 + idx_r, cur_col, safe_seg, cur_attr)
 						except curses.error:
@@ -1127,6 +1538,8 @@ def main_orchestration_loop(stdscr):
 
 			try:
 				stdscr.addstr(3 + view_height, 0, "─" * max(1, w - 1))
+				if v_ctx.get("notice"):
+					stdscr.addstr(4 + view_height, 1, v_ctx["notice"][:w - 3], curses.A_BOLD)
 			except curses.error:
 				pass
 
@@ -1134,34 +1547,77 @@ def main_orchestration_loop(stdscr):
 			stdscr.refresh()
 			stdscr.timeout(-1)
 
-			ch = stdscr.getch()
+			ch = EditorMouse.text_getch(stdscr)
+			if ch == getattr(curses, "KEY_MOUSE", 409):
+				try:
+					_, click_x, click_y, _, bstate = curses.getmouse()
+				except Exception:
+					continue
+				if bstate & getattr(curses, "BUTTON4_PRESSED", 0x00010000):
+					v_ctx["scroll_row"] = max(0, current_top_row - 3)
+				elif bstate & getattr(curses, "BUTTON5_PRESSED", 0x00200000):
+					# Stops when the last row is in view, but never jumps back if the keys went further
+					v_ctx["scroll_row"] = max(current_top_row, min(current_top_row + 3, total_rows - view_height))
+				ch = EditorMouse.text_label_key(line2, click_x) if click_y == 1 and "press" in EditorMouse.text_kinds(bstate) else -1
+				if ch < 0:
+					continue
 			if ch in (0, 224):
 				ext = stdscr.getch()
 				if ext == 72:
 					ch = curses.KEY_UP
 				elif ext == 80:
 					ch = curses.KEY_DOWN
+				elif ext == 75:
+					ch = curses.KEY_LEFT
+				elif ext == 77:
+					ch = curses.KEY_RIGHT
 				elif ext == 73:
 					ch = curses.KEY_PPAGE
 				elif ext == 81:
 					ch = curses.KEY_NPAGE
+				elif ext == 71:
+					ch = curses.KEY_HOME
+				elif ext == 79:
+					ch = curses.KEY_END
+			if ch >= 0:
+				v_ctx["notice"] = ""
 
-			if ch in (curses.KEY_UP, getattr(curses, "KEY_A2", -1)):
+			if ch in (curses.KEY_UP, getattr(curses, "KEY_A2", -2)):
 				if current_top_row > 0:
 					v_ctx["scroll_row"] = current_top_row - 1
-			elif ch in (curses.KEY_DOWN, getattr(curses, "KEY_C2", -1)):
+			elif ch in (curses.KEY_DOWN, getattr(curses, "KEY_C2", -2)):
 				if current_top_row + 1 < total_rows:
 					v_ctx["scroll_row"] = current_top_row + 1
 			elif ch == curses.KEY_PPAGE:
 				v_ctx["scroll_row"] = max(0, current_top_row - view_height)
 			elif ch == curses.KEY_NPAGE:
 				v_ctx["scroll_row"] = min(max(0, total_rows - 1), current_top_row + view_height)
+			elif ch in (curses.KEY_HOME, getattr(curses, "KEY_A1", -2)):
+				v_ctx["scroll_row"] = 0
+			elif ch in (curses.KEY_END, getattr(curses, "KEY_C1", -2)):
+				v_ctx["scroll_row"] = max(0, total_rows - view_height)
+			elif disp_m == "BASIC_LIST" and ch in (ord('c'), ord('C')):
+				# Lines can take up a different number of rows now, so stay at about the same place
+				v_ctx["magazine"] = not v_ctx.get("magazine", True)
+				v_ctx["scroll_row"] = current_top_row * len(ProgramViewEngine.rows(v_ctx, w - 2)) // max(1, total_rows)
+			elif disp_m == "ML_LIST" and ch in (ord('c'), ord('C')):
+				ProgramViewEngine.next_text_codes(v_ctx)
+			elif disp_m == "BASIC_LIST" and ch in (ord('e'), ord('E')):
+				_, v_ctx["notice"] = tui_program_file_wizard(stdscr, app_state, v_ctx, True)
+				stdscr.clear()
 			elif ch in (27, ord('q'), ord('Q')):
 				stdscr.timeout(100)
 				stdscr.clear()
 				app_state["menu_mode"] = "PANELS"
 			elif ch in (ord('c'), ord('C')):
 				v_ctx["lowercase_toggle"] = not v_ctx.get("lowercase_toggle", True)
+			elif ch in (ord('w'), ord('W')) and disp_m == "ANSI_PETSCII" and wide_fits:
+				v_ctx["wide_toggle"] = not v_ctx.get("wide_toggle", False)
+			elif ch == ord('8') and disp_m != "HEX_DUMP" and not program_view:
+				v_ctx["columns"] = 40 if columns == 80 else 80
+				v_ctx["scroll_row"] = v_ctx["scroll_col"] = 0
+			elif ch in (curses.KEY_LEFT, curses.KEY_RIGHT):
+				v_ctx["scroll_col"] = max(0, min(max_side_scroll, side_scroll + (8 if ch == curses.KEY_RIGHT else -8)))
 			continue
 
 		
@@ -1171,6 +1627,10 @@ def main_orchestration_loop(stdscr):
 		# FIXED: Enforce a strict boundary preventing Pygame from hijacking 
 		# or overwriting native text viewports while an active file view track is running!
 		if app_state["visual_mode"] == "PETSCII" and app_state.get("menu_mode") not in ["VIEWER", "EDITOR", "PYGAME_VIEWER"]:
+			if pygame is None:
+				app_state["visual_mode"] = "STANDARD"
+				app_state["command_buffer"] = "ALERT: The graphical mode needs pygame, which is not installed."
+				continue
 			if not curses.isendwin():
 				curses.def_prog_mode()
 				curses.endwin()
@@ -1374,9 +1834,19 @@ def main_orchestration_loop(stdscr):
 					p_dict["highlight_index"] = clicked_idx
 			continue
 
+		in_editor = app_state.get("menu_mode") in EditorMouse.EDITOR_MODES
+		if in_editor != app_state.get("_editor_mouse", False):
+			app_state["_editor_mouse"] = in_editor
+			EditorMouse.set_text_mouse(in_editor)
+
 		if key_stroke == -1:
 			try:
-				key_stroke = stdscr.getch()
+				if in_editor and hasattr(stdscr, "getch_or_wheel"):
+					key_stroke = stdscr.getch_or_wheel(buttons=True)
+				elif app_state.get("menu_mode") == "PANELS":
+					key_stroke = getattr(stdscr, "getch_or_wheel", stdscr.getch)()
+				else:
+					key_stroke = stdscr.getch()
 			except KeyboardInterrupt:
 				break
 		if key_stroke != -1:
@@ -1389,6 +1859,21 @@ def main_orchestration_loop(stdscr):
 				continue
 			app_state["_last_tui_key"] = key_stroke
 			app_state["_last_tui_key_ts"] = now_ts
+
+		if in_editor and key_stroke == getattr(curses, "KEY_MOUSE", 409):
+			try:
+				_, mx, my, _, bstate = curses.getmouse()
+			except Exception:
+				continue
+			kinds = EditorMouse.text_kinds(bstate)
+			if app_state["menu_mode"] == "BAM_EDITOR":
+				for kind in kinds:
+					EditorMouse.bam_event(app_state.get("bam_editor_state", {}), kind, mx, my)
+				continue
+			option = EditorMouse.sector_press(app_state.get("editor_state", {}), mx, my) if "press" in kinds else None
+			if option is None:
+				continue
+			key_stroke = ord(option) # Goes on as if the key was pressed
 
 		if key_stroke == getattr(curses, "KEY_MOUSE", 409):
 				try:
@@ -1642,27 +2127,15 @@ def main_orchestration_loop(stdscr):
 				continue
 
 			elif key_stroke == ord('r') or key_stroke == ord('R'):
-				live_rows, live_cols = stdscr.getmaxyx()
-				
-				curses.flushinp()
-				curses.echo()
-				stdscr.timeout(-1)
-				
-				prompt_msg = "FORCE MANUALLY READ TARGET COORDINATES (Track,Sector): "
-				stdscr.addstr(live_rows - 2, 2, prompt_msg.ljust(live_cols - 4), curses.color_pair(3))
-				stdscr.refresh()
-				
-				input_bytes = stdscr.getstr(live_rows - 2, 2 + len(prompt_msg), 12)
-				
-				curses.noecho()
-				stdscr.timeout(100)
-				
-				if active_handler:
+				typed = tui_ask_line(stdscr, "READ THIS SECTOR (Track,Sector): ", 12, 3)
+				if typed is None:
+					ctx["status_msg"] = "Read cancelled."
+				elif active_handler:
 					try:
 						# FIXED: Parse parameters using dynamic format types (D64 vs DNP)
 						fmt = ctx.get("format_type", "D64")
 						
-						raw_input_str = input_bytes.decode('utf-8', errors='ignore').strip()
+						raw_input_str = typed.strip()
 						t_str, s_str = raw_input_str.split(",")
 						nt, ns = int(t_str.strip()), int(s_str.strip())
 						
@@ -1683,29 +2156,25 @@ def main_orchestration_loop(stdscr):
 				continue
 
 			elif key_stroke == ord('t') or key_stroke == ord('T'):
-				stdscr.timeout(-1); curses.echo(); curses.flushinp()
-				stdscr.addstr(29, 2, " " * 75, curses.color_pair(5))
-				stdscr.addstr(29, 2, "INJECT STRING DATA CHARACTERS: ", curses.color_pair(5))
-				try:
-					inp = stdscr.getstr(29, 33, 30).decode('utf-8')
+				inp = tui_ask_line(stdscr, "INJECT STRING DATA CHARACTERS: ", 30, 5)
+				if inp:
 					for i, char in enumerate(inp): ctx["buffer"][(c_off + i) % 256] = ord(char) & 0xFF
 					ctx["status_msg"] = "SUCCESS: String bytes written to block memory buffer."
-				except Exception: pass
-				curses.noecho(); stdscr.timeout(100); continue
+				continue
 			elif key_stroke == ord('@'):
-				stdscr.timeout(-1); curses.echo(); curses.flushinp()
-				stdscr.addstr(29, 2, " " * 75, curses.color_pair(5))
-				stdscr.addstr(29, 2, "OVERWRITE CELL HEX BYTE (e.g. A0): ", curses.color_pair(5))
+				inp = tui_ask_line(stdscr, "OVERWRITE CELL HEX BYTE (e.g. A0): ", 2, 5)
+				if inp is None:
+					ctx["status_msg"] = "Nothing was changed."
+					continue
 				try:
-					inp = stdscr.getstr(29, 37, 2).decode('utf-8').strip()
+					inp = inp.strip()
 					ctx["buffer"][c_off] = int(inp, 16) & 0xFF
 					ctx["status_msg"] = f"SUCCESS: Offset ${c_off:02X} updated to ${inp.upper()}."
 				except Exception: ctx["status_msg"] = "FAIL: Invalid hex byte execution parameters."
-				curses.noecho(); stdscr.timeout(100); continue
+				continue
 			elif key_stroke == ord('w') or key_stroke == ord('W'):
-				# Grab the active disk panel workspace currently targeted by the cursor
-				active_panel_side = app_state.get("active_panel", "left")
-				active_disk_plugin = app_state[active_panel_side].get("vfs_handler")
+				# Always the disk the editor was opened on, whichever panel it is in
+				active_disk_plugin = active_handler
 
 				if active_disk_plugin is not None:
 					# FIXED: Pull everything directly from the true live 'ctx' object already in scope!
@@ -1750,7 +2219,6 @@ def main_orchestration_loop(stdscr):
 			cur_t = ctx.get("cursor_track", 1)
 			cur_s = ctx.get("cursor_sector", 0)
 			max_t = ctx.get("max_track", 35)
-			view_height = 16
 
 			# Handle integer and string keystrokes cleanly from your main loop architecture
 			try:
@@ -1767,16 +2235,14 @@ def main_orchestration_loop(stdscr):
 			elif key_stroke == curses.KEY_UP:
 				if cur_s > 0:
 					ctx["cursor_sector"] -= 1
-					if ctx["cursor_sector"] < ctx["top_visible_sector"]:
-						ctx["top_visible_sector"] = ctx["cursor_sector"]
+					EditorMouse.bam_show_cursor(ctx)
 				continue
 
 			elif key_stroke == curses.KEY_DOWN:
 				current_track_max = ctx["sector_map"].get(cur_t, 21)
 				if cur_s < current_track_max - 1:
 					ctx["cursor_sector"] += 1
-					if ctx["cursor_sector"] >= ctx["top_visible_sector"] + view_height:
-						ctx["top_visible_sector"] = ctx["cursor_sector"] - view_height + 1
+					EditorMouse.bam_show_cursor(ctx)
 				continue
 
 			elif key_stroke == curses.KEY_LEFT:
@@ -1786,8 +2252,7 @@ def main_orchestration_loop(stdscr):
 					target_track_max = ctx["sector_map"].get(ctx["cursor_track"], 21)
 					if ctx["cursor_sector"] >= target_track_max:
 						ctx["cursor_sector"] = target_track_max - 1
-					if ctx["cursor_track"] < ctx["left_visible_track"]:
-						ctx["left_visible_track"] = ctx["cursor_track"]
+					EditorMouse.bam_show_cursor(ctx)
 				continue
 
 			elif key_stroke == curses.KEY_RIGHT:
@@ -1797,8 +2262,7 @@ def main_orchestration_loop(stdscr):
 					target_track_max = ctx["sector_map"].get(ctx["cursor_track"], 21)
 					if ctx["cursor_sector"] >= target_track_max:
 						ctx["cursor_sector"] = target_track_max - 1
-					if ctx["cursor_track"] >= ctx["left_visible_track"] + 8:
-						ctx["left_visible_track"] = ctx["cursor_track"] - 8 + 1
+					EditorMouse.bam_show_cursor(ctx)
 				continue
 
 			elif key_stroke == ord(' ') or key_char == ' ':
@@ -1826,7 +2290,7 @@ def main_orchestration_loop(stdscr):
 					
 					stdscr.attron(curses.A_BOLD)
 					stdscr.addstr(prompt_y - 2, prompt_x, "+" + "-" * 50 + "+")
-					stdscr.addstr(prompt_y - 1, prompt_x, "| WRITE CHANGES TO DISK IMAGE CANVASES?			  |")
+					stdscr.addstr(prompt_y - 1, prompt_x, "| WRITE CHANGES TO DISK IMAGE CANVASES?            |")
 					stdscr.addstr(prompt_y,		prompt_x, "| Are you sure you want to write BAM updates? (Y/N)|")
 					stdscr.addstr(prompt_y + 1, prompt_x, "+" + "-" * 50 + "+")
 					stdscr.attroff(curses.A_BOLD)
@@ -1944,14 +2408,7 @@ def main_orchestration_loop(stdscr):
 				
 				# Natively step out of active virtual containers back to host OS filesystem paths safely
 				if active_panel.get("is_in_container"):
-					active_panel["current_path"] = active_panel.get("backed_host_path", os.getcwd())
-					active_panel["file_list"] = HostSystemScanner.scan_directory(active_panel["current_path"])
-					active_panel["free_space_msg"] = TUIController.get_host_free_space_string(active_panel["current_path"])
-					active_panel["is_in_container"] = False
-					active_panel["vfs_handler"] = None
-					active_panel["disk_label_msg"] = None
-					active_panel["highlight_index"] = 0
-					active_panel["top_visible_row"] = 0
+					SharedVFSController.leave_container(active_panel)
 					app_state["command_buffer"] = "VFS Dropped: Returned cleanly to host filesystem views."
 			continue  # Block handled safely, re-kick the orchestration loop refresh cycle
 
@@ -2016,6 +2473,9 @@ def main_orchestration_loop(stdscr):
 					if m_idx == 3 and i_idx == 0:
 						TUIDropDownMenu.show_settings_popup(stdscr, app_state)
 						continue
+					elif m_idx == 2:
+						SharedVFSController.run_command_menu(app_state, i_idx, lambda msg: tui_show_copy_progress(stdscr, 1, 1, msg))
+						continue
 					elif m_idx == 3 and i_idx == 1:
 						TUIDropDownMenu.show_dev_mode_popup(stdscr, app_state)
 						continue
@@ -2024,22 +2484,10 @@ def main_orchestration_loop(stdscr):
 						continue
 					elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Rescan Directory" in items[i_idx]:
 						target_side = "left" if m_idx == 0 else "right"
-						t_p = app_state[target_side]
 						app_state["menu_mode"] = "PANELS"
-						if t_p.get("is_in_container") and t_p.get("vfs_handler"):
-							vh = t_p["vfs_handler"]
-							if hasattr(vh, "mount"):
-								vh.mount()
-							if hasattr(vh, "list_directory"):
-								res_fl = vh.list_directory()
-								if isinstance(res_fl, list):
-									vh.file_list = res_fl
-							t_p["file_list"] = getattr(vh, "file_list", [])
-							t_p["free_sectors_count"] = getattr(vh, "free_sectors_count", t_p.get("free_sectors_count", 0))
-							t_p["disk_label_msg"] = getattr(vh, "disk_label_msg", t_p.get("disk_label_msg", ""))
-						else:
-							FileCopyEngine._refresh_panel_view(t_p)
-						app_state["command_buffer"] = f"Rescanned {target_side.upper()} panel."
+						app_state["command_buffer"] = FileCopyEngine.rescan_panel(
+							app_state[target_side], target_side, lambda msg: tui_confirm_delete(stdscr, msg)
+						)
 						continue
 					elif (m_idx == 0 or m_idx == 4) and i_idx == 1 and show_editor:
 						# View Sector Editor action chosen
@@ -2051,7 +2499,7 @@ def main_orchestration_loop(stdscr):
 							handler_instance = menu_panel.get("vfs_handler")
 							driver_class_name = handler_instance.__class__.__name__.upper()
 							# FIXED: Queries the active panel's VFS handler directly for its encapsulated format type!
-							fmt_type = getattr(panel.get("vfs_handler"), "format_type", "D64")
+							fmt_type = getattr(handler_instance, "format_type", "D64")
 							start_t = handler_instance.default_dir_track
 							start_s = handler_instance.default_dir_sector
 							max_t = handler_instance.max_tracks_limit
@@ -2071,10 +2519,57 @@ def main_orchestration_loop(stdscr):
 							}
 							app_state["menu_mode"] = "EDITOR"
 							continue
+					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "View GCR Stream" in items[i_idx]:
+						target_side = "left" if m_idx == 0 else "right"
+						menu_panel = app_state[target_side]
+						handler_instance = menu_panel.get("vfs_handler")
+						
+						if menu_panel.get("is_in_container") and getattr(handler_instance, "format_type", "") == "G64":
+							# Capture raw binary track 18 data stream immediately upon entry
+							start_track = 18
+							if hasattr(handler_instance, "get_raw_gcr_track_stream"):
+								track_data, _ = handler_instance.get_raw_gcr_track_stream(start_track)
+								raw_bytes = bytearray(track_data)
+							else:
+								raw_bytes = bytearray()
+							
+							app_state["gcr_viewer_state"] = {
+								"archive_name": menu_panel["current_path"].split("//")[-1],
+								"track": start_track,
+								"scroll_offset": 0,
+								"raw_stream": raw_bytes,
+								"vfs_handler": handler_instance
+							}
+							app_state["menu_mode"] = "GCR_VIEWER"
+							continue
 					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Create Image" in items[i_idx]:
 						target_side = "left" if m_idx == 0 else "right"
 						app_state["menu_mode"] = "PANELS"
 						tui_create_image_wizard(stdscr, app_state, target_side)
+						continue
+					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Open Disk in VICE" in items[i_idx]:
+						app_state["menu_mode"] = "PANELS"
+						disk = ViceEngine.mounted_disk(app_state["left" if m_idx == 0 else "right"])
+						if disk:
+							app_state["command_buffer"] = tui_vice_disk_dialog(stdscr, app_state, disk)
+						continue
+					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Switch to C" in items[i_idx]:
+						app_state["menu_mode"] = "PANELS"
+						app_state["command_buffer"] = CPMFileSystem.switch_panel(app_state["left" if m_idx == 0 else "right"])
+						continue
+					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Copy CP/M System" in items[i_idx]:
+						app_state["menu_mode"] = "PANELS"
+						app_state["command_buffer"] = CPMFileSystem.run_copy_system(
+							app_state, "left" if m_idx == 0 else "right", lambda msg: tui_confirm_delete(stdscr, msg)
+						)
+						continue
+					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Recover CMD Image" in items[i_idx]:
+						app_state["menu_mode"] = "PANELS"
+						tui_recovery_dialog(stdscr, app_state, "left" if m_idx == 0 else "right")
+						continue
+					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Create Archive" in items[i_idx]:
+						app_state["menu_mode"] = "PANELS"
+						tui_create_archive_wizard(stdscr, app_state, "left" if m_idx == 0 else "right")
 						continue
 					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Make Subdir" in items[i_idx]:
 						target_side = "left" if m_idx == 0 else "right"
@@ -2092,9 +2587,15 @@ def main_orchestration_loop(stdscr):
 						if dc_warn and not tui_confirm_delete(stdscr, "Warning copying from .G64 to .D64 may result in missing format data inside the .D64 or a non-working .D64. Still proceed?"):
 							app_state["command_buffer"] = "Disk image copy cancelled."
 							continue
+						id_choices = DiskCopyEngine.get_zipcode_id_choices(app_state, src_side)
+						new_id = tui_choose_disk_id(stdscr, id_choices) if id_choices else None
+						if id_choices and new_id is None:
+							app_state["command_buffer"] = "Disk image copy cancelled."
+							continue
 						_, msg = DiskCopyEngine.execute_disk_copy(
 							app_state, src_side,
-							progress_cb=lambda m: tui_show_copy_progress(stdscr, 1, 1, m)
+							progress_cb=lambda m: tui_show_copy_progress(stdscr, 1, 1, m),
+							disk_id=new_id
 						)
 						app_state["command_buffer"] = msg
 						continue
@@ -2112,6 +2613,10 @@ def main_orchestration_loop(stdscr):
 						app_state["menu_mode"] = "PANELS"
 						tui_rename_disk_wizard(stdscr, app_state, target_side)
 						continue
+					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Format Disk" in items[i_idx]:
+						app_state["menu_mode"] = "PANELS"
+						tui_rename_disk_wizard(stdscr, app_state, "left" if m_idx == 0 else "right", do_format=True)
+						continue
 					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Import " in items[i_idx] and "Partition" in items[i_idx]:
 						src_side = "left" if m_idx == 0 else "right"
 						pt_side = "right" if src_side == "left" else "left"
@@ -2123,30 +2628,31 @@ def main_orchestration_loop(stdscr):
 						s_p = app_state[src_side]
 						s_it = s_p["file_list"][s_p["highlight_index"]]
 						def_nm = os.path.splitext(s_it.get("name", "IMPORT"))[0].upper()[:16]
-						p_buf = list(def_nm)
+						form = FieldForm()
+						name_field = TextField(def_nm, 16, str.upper, lambda char: char not in '\\/:*?"<>|')
 						my_i, mx_i = stdscr.getmaxyx()
 						bx_i, by_i = max(0, (mx_i - 58) // 2), max(0, (my_i - 9) // 2)
 						chosen_nm = None
 						while True:
+							form.start(bx_i, bx_i + 58)
 							stdscr.attron(curses.color_pair(4))
 							for r_i in range(9):
 								stdscr.addstr(by_i + r_i, bx_i, ("+" + "-" * 56 + "+") if r_i in (0, 8) else ("|" + " " * 56 + "|"))
 							stdscr.addstr(by_i + 1, bx_i + 3, "IMPORT DISK IMAGE AS NEW PARTITION", curses.A_BOLD)
 							stdscr.addstr(by_i + 3, bx_i + 3, f" Source : {s_it.get('name', '')[:38]}")
-							stdscr.addstr(by_i + 5, bx_i + 3, f" Partition Name: [ {''.join(p_buf):<16} ] ", curses.color_pair(3))
+							form.put_text(stdscr, 0, bx_i + 3, by_i + 5, f" Partition Name: [ {name_field.show(16)}] ", curses.color_pair(3), name_field, True)
 							stdscr.addstr(by_i + 7, bx_i + 12, " [ENTER] Import | [ESC] Cancel ", curses.A_REVERSE)
+							form.footer(bx_i + 12, by_i + 7, " [ENTER] Import | [ESC] Cancel ")
 							stdscr.attroff(curses.color_pair(4))
 							stdscr.refresh()
-							ki = stdscr.getch()
+							ki, _ = form.read_text(stdscr)
 							if ki == 27:
 								break
-							elif ki in (8, 127, 263, curses.KEY_BACKSPACE) and p_buf:
-								p_buf.pop()
-							elif 32 <= ki <= 126 and len(p_buf) < 16 and chr(ki) not in '\\/:*?"<>|':
-								p_buf.append(chr(ki).upper())
 							elif ki in (10, 13):
-								chosen_nm = "".join(p_buf).strip()
+								chosen_nm = name_field.text.strip()
 								break
+							elif ki >= 0:
+								name_field.text_key(ki)
 						if not chosen_nm:
 							app_state["command_buffer"] = "Partition import cancelled."
 							continue
@@ -2166,6 +2672,22 @@ def main_orchestration_loop(stdscr):
 							app_state["menu_mode"] = "PANELS"
 							tui_cmd_partition_wizard(stdscr, app_state, target_side)
 							continue
+						elif "Set Default Partition" in sel_txt:
+							app_state["menu_mode"] = "PANELS"
+							if not CMDPartitionManager.get_default_choices(t_handler):
+								app_state["command_buffer"] = "ALERT: There is no partition to set as the default yet."
+								continue
+							fl = t_panel.get("file_list", [])
+							hi = t_panel.get("highlight_index", 0)
+							start_id = fl[hi].get("sector") if fl and hi < len(fl) else None
+							new_id = tui_choose_default_partition(stdscr, t_handler, "SET DEFAULT PARTITION", start_id=start_id)
+							if new_id is None:
+								app_state["command_buffer"] = "Set Default Partition cancelled."
+								continue
+							_, msg = CMDPartitionManager.set_default_partition(t_handler, new_id)
+							FileCopyEngine._refresh_panel_view(t_panel)
+							app_state["command_buffer"] = msg
+							continue
 						elif "Delete Partition" in sel_txt:
 							app_state["menu_mode"] = "PANELS"
 							fl = t_panel.get("file_list", [])
@@ -2173,7 +2695,13 @@ def main_orchestration_loop(stdscr):
 							if fl and hi < len(fl) and fl[hi].get("name") not in ("..", "SYSTEM"):
 								p_item = fl[hi]
 								if tui_confirm_delete(stdscr, f"Delete partition '{p_item['name']}'?"):
-									_, msg = CMDPartitionManager.delete_partition(t_handler, p_item.get("sector", -1))
+									new_id = None
+									if CMDPartitionManager.needs_new_default(t_handler, p_item.get("sector", -1)):
+										new_id = tui_choose_default_partition(stdscr, t_handler, f"DELETING THE DEFAULT '{p_item['name']}': CHOOSE A NEW ONE", exclude_id=p_item["sector"])
+										if new_id is None:
+											app_state["command_buffer"] = "Delete cancelled: no new default partition was chosen."
+											continue
+									_, msg = CMDPartitionManager.delete_partition(t_handler, p_item.get("sector", -1), new_id)
 									FileCopyEngine._refresh_panel_view(t_panel)
 									app_state["command_buffer"] = msg
 							else:
@@ -2198,7 +2726,7 @@ def main_orchestration_loop(stdscr):
 								for r_e in range(7):
 									stdscr.addstr(by_e + r_e, bx_e, ("+" + "-" * 50 + "+") if r_e in (0, 6) else ("|" + " " * 50 + "|"))
 								stdscr.addstr(by_e + 1, bx_e + 3, "EXPORT 1541 PARTITION FORMAT", curses.A_BOLD)
-								stdscr.addstr(by_e + 3, bx_e + 3, " [D] Standard .D64	|	[G] GCR .G64   |   [ESC] ")
+								stdscr.addstr(by_e + 3, bx_e + 3, " [D] Standard .D64   |   [G] GCR .G64   |   [ESC] ")
 								stdscr.attroff(curses.color_pair(4))
 								stdscr.refresh()
 								while True:
@@ -2257,7 +2785,7 @@ def main_orchestration_loop(stdscr):
 								stdscr.addstr(1, 2, "🔨 COMMODORE 1581 VIRTUAL PARTITION ARCHITECT ENGINE", curses.A_BOLD)
 								stdscr.addstr(2, 2, "─" * (max_x - 4))
 								stdscr.addstr(4, 2, "👉 STEP 1: Select Your Partition Starting Track Coordinate Boundary")
-								stdscr.addstr(5, 2, "	(Use LEFT/RIGHT arrow keys, press [ENTER] to confirm selection lock-in)")
+								stdscr.addstr(5, 2, "   (Use LEFT/RIGHT arrow keys, press [ENTER] to confirm selection lock-in)")
 
 								window_start_t = max(1, min(69, active_track_cursor - 6))
 								
@@ -2346,7 +2874,7 @@ def main_orchestration_loop(stdscr):
 								stdscr.addstr(1, 2, "🔨 COMMODORE 1581 VIRTUAL PARTITION ARCHITECT ENGINE", curses.A_BOLD)
 								stdscr.addstr(2, 2, "─" * (max_x - 4))
 								stdscr.addstr(4, 2, f"👉 STEP 2: Select Your Partition Ending Track Ceiling (Starting Track: {start_track_selection})")
-								stdscr.addstr(5, 2, "	(Use LEFT/RIGHT arrow keys, press [ENTER] to confirm layout lock-in)")
+								stdscr.addstr(5, 2, "   (Use LEFT/RIGHT arrow keys, press [ENTER] to confirm layout lock-in)")
 
 								window_end_t = max(1, min(69, active_end_cursor - 6))
 								
@@ -2397,31 +2925,13 @@ def main_orchestration_loop(stdscr):
 								continue
 
 							# --- PHASE 3 BOARD LOOP: METADATA DATA TEXT PROMPTS ---
-							p_filename, p_label, p_id = "PARTITION", "PART TITLE", "82"
-							
-							def capture_text_field(prompt_str, max_len, default_val):
+							new_names = tui_d81_names_dialog(stdscr, start_track_selection, end_track_selection)
+							if new_names is None:
 								stdscr.clear()
-								stdscr.box()
-								stdscr.addstr(2, 2, "📝 STEP 3: Enter Your Partition Configuration Descriptors Metadata", curses.A_BOLD)
-								stdscr.addstr(4, 2, prompt_str)
-								stdscr.addstr(5, 4, f"(Press [ENTER] to lock string value. Default: '{default_val}')")
-								stdscr.move(4, len(prompt_str) + 3)
-								stdscr.refresh()
-								
-								curses.flushinp()
-								stdscr.timeout(-1)
-								curses.echo()
-								input_bytes = stdscr.getstr(4, len(prompt_str) + 3, min(48, max_len * 3))
-								curses.noecho()
-								stdscr.timeout(100)
-
-								decoded_str = input_bytes.decode('utf-8', 'ignore').strip()[:max_len]
-								return decoded_str if decoded_str else default_val
-
-
-							p_filename = capture_text_field("↳ Enter Partition Filename (16 chars max): ", 16, p_filename)
-							p_label	   = capture_text_field("↳ Enter Partition Volume Disk Label (16 chars max): ", 16, p_label)
-							p_id	   = capture_text_field("↳ Enter 2-Character Disk Partition ID (2 chars max): ", 2, p_id)
+								app_state["menu_mode"] = "PANELS"
+								app_state["command_buffer"] = "Create 1581 Partition cancelled."
+								continue
+							p_filename, p_label, p_id = new_names
 
 							# --- PHASE 4 EXECUTION BLOCK: COMMIT TRACK BYTES ---
 							stdscr.clear()
@@ -2446,29 +2956,6 @@ def main_orchestration_loop(stdscr):
 							app_state["menu_mode"] = "PANELS"
 							continue
 				# =========================================================================
-						elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "View GCR Stream" in items[i_idx]:
-							target_side = "left" if m_idx == 0 else "right"
-							menu_panel = app_state[target_side]
-							handler_instance = menu_panel.get("vfs_handler")
-							
-							if menu_panel.get("is_in_container") and getattr(handler_instance, "format_type", "") == "G64":
-								# Capture raw binary track 18 data stream immediately upon entry
-								start_track = 18
-								if hasattr(handler_instance, "get_raw_gcr_track_stream"):
-									track_data, _ = handler_instance.get_raw_gcr_track_stream(start_track)
-									raw_bytes = bytearray(track_data)
-								else:
-									raw_bytes = bytearray()
-								
-								app_state["gcr_viewer_state"] = {
-									"archive_name": menu_panel["current_path"].split("//")[-1],
-									"track": start_track,
-									"scroll_offset": 0,
-									"raw_stream": raw_bytes,
-									"vfs_handler": handler_instance
-								}
-								app_state["menu_mode"] = "GCR_VIEWER"
-								continue
 						else:
 							app_state["command_buffer"] = f"CRITICAL: Cannot open editor. The {target_side.upper()} panel has NO disk mounted."
 							continue
@@ -2568,6 +3055,10 @@ def main_orchestration_loop(stdscr):
 								app_state["menu_mode"] = "PANELS"
 								tui_file_info_modal(stdscr, app_state, app_state.get("active_side", "left"))
 								continue
+							elif i_idx == 5 and "Run in VICE" in items[i_idx]:
+								app_state["menu_mode"] = "PANELS"
+								tui_run_in_vice(stdscr, app_state, target_side)
+								continue
 			app_state["menu_mode"] = "PANELS"
 
 
@@ -2577,7 +3068,7 @@ def main_orchestration_loop(stdscr):
 		# --- FIXED STEP 2: STABLE DUAL SIDEPANELS BROWSING KEYMAPS ---
 		if key_stroke == 9: # TAB Key swaps active focus tracks
 			app_state["active_side"] = "right" if active_side == "left" else "left"
-		elif key_stroke in (curses.KEY_UP, getattr(curses, "KEY_SR", 337), getattr(curses, "KEY_A2", -1), 547, 566):
+		elif key_stroke in (curses.KEY_UP, getattr(curses, "KEY_SR", 337), getattr(curses, "KEY_A2", -2), 547, 566):
 			is_shift = key_stroke in (getattr(curses, "KEY_SR", 337), 547, 566)
 			if hasattr(curses, "PDC_get_key_modifiers") and (curses.PDC_get_key_modifiers() & 0x01):
 				is_shift = True
@@ -2600,7 +3091,7 @@ def main_orchestration_loop(stdscr):
 						it_r["selected"] = (lo_r <= idx_r <= hi_r)
 			else:
 				panel.pop("_sel_anchor", None)
-		elif key_stroke in (curses.KEY_DOWN, getattr(curses, "KEY_SF", 336), getattr(curses, "KEY_C2", -1), 548, 525):
+		elif key_stroke in (curses.KEY_DOWN, getattr(curses, "KEY_SF", 336), getattr(curses, "KEY_C2", -2), 548, 525):
 			is_shift = key_stroke in (getattr(curses, "KEY_SF", 336), 548, 525)
 			if hasattr(curses, "PDC_get_key_modifiers") and (curses.PDC_get_key_modifiers() & 0x01):
 				is_shift = True
@@ -2726,6 +3217,20 @@ def main_orchestration_loop(stdscr):
 				app_state,
 				lambda msg: tui_confirm_delete(stdscr, msg)
 			)
+			continue
+		elif key_stroke == (curses.KEY_F0 + 4):
+			t_side = app_state.get("active_side", "left")
+			t_panel = app_state[t_side]
+			if (
+				t_panel.get("is_in_container") and not t_panel.get("no_sector_editor", False)
+				and getattr(t_panel.get("vfs_handler"), "format_type", "") not in ("D2M", "D4M", "DHD")
+			):
+				app_state["menu_mode"] = "MENU"
+				app_state["active_menu_header_idx"] = 0 if t_side == "left" else 4
+				app_state["active_menu_item_idx"] = 1
+				app_state["_auto_exec_menu"] = True
+			else:
+				app_state["command_buffer"] = CPMFileSystem.no_editor_text(app_state)
 			continue
 		elif key_stroke == (curses.KEY_F0 + 7):
 			t_side = app_state.get("active_side", "left")

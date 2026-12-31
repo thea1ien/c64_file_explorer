@@ -33,8 +33,36 @@ class DiskCopyEngine:
 		if dst_ro:
 			return True, False, f" Disk copy to {dst_short} unavail - Read only ", False
 
-		warn = (src_fmt == "G64" and dst_fmt == "D64")
+		# A 4-pack holds plain sectors only, so no format data can get lost. Its disk ID is checked separately.
+		warn = (src_fmt == "G64" and dst_fmt == "D64" and not getattr(src_h, "is_zipcode_4pack", False))
 		return True, True, f" Disk image copy from {src_label} to {dst_label} ", warn
+
+	@classmethod
+	def get_zipcode_id_choices(cls, app_state, src_side):
+		"""For a mounted 4-pack ZipCode copied to a D64, returns [(id_bytes, text), ...] if its two disk IDs differ:
+		the sector header ID (stored at the start of part 1!) and the one in track 18 sector 0.
+		Returns an empty list when there is nothing to choose."""
+		src_h = app_state[src_side].get("vfs_handler")
+		dst_h = app_state["right" if src_side == "left" else "left"].get("vfs_handler")
+		if not getattr(src_h, "is_zipcode_4pack", False) or getattr(dst_h, "format_type", "") != "D64":
+			return []
+		raw = bytes(src_h.payload)
+		off_pos = 0x0C + (18 - 1) * 2 * 4
+		trk_off = int.from_bytes(raw[off_pos : off_pos + 4], "little")
+		hdr8, _ = cls._decode_gcr_slice(raw[trk_off + 7 : trk_off + 17])
+		header_id = bytes([hdr8[5], hdr8[4]])
+		bam_id = bytes(src_h.read_virtual_sector(18, 0)[0xA2:0xA4])
+		if header_id == bam_id:
+			return []
+
+		def show(id_b):
+			txt = "".join(chr(b) if 0x20 <= b <= 0x5F else "?" for b in id_b)
+			return f"'{txt}' (${id_b[0]:02X} ${id_b[1]:02X})"
+
+		return [
+			(header_id, f"{show(header_id)}  Sector header ID, from 1!"),
+			(bam_id, f"{show(bam_id)}  Directory ID, from track 18 sector 0"),
+		]
 
 	@staticmethod
 	def _gcr_decode_5_to_4(b0, b1, b2, b3, b4):
@@ -196,10 +224,11 @@ class DiskCopyEngine:
 
 	@classmethod
 	def _commit_and_reload_target(cls, dst_h, dst_panel, new_bytes):
-		"""Flushes new_bytes to disk/parent and re-instantiates a fresh VFS handler so all caches reset."""
+		"""Flushes new_bytes to disk/parent and re-instantiates a fresh VFS handler so all caches reset.
+		Returns False if they could not be saved."""
 		mut_buf = bytearray(new_bytes)
 		dst_h.payload = mut_buf
-		cls._flush_target_container(dst_h, dst_panel)
+		saved = cls._flush_target_container(dst_h, dst_panel)
 
 		arch_name = getattr(dst_h, "archive_name", "")
 		fresh_h = VFSDriverRegistry.instantiate_handler(arch_name, bytes(mut_buf))
@@ -224,10 +253,14 @@ class DiskCopyEngine:
 		dst_panel["disk_label_msg"] = getattr(dst_h, "disk_label_msg", "")
 		dst_panel["highlight_index"] = 0
 		dst_panel["top_visible_row"] = 0
+		FileCopyEngine._sync_dnp_root_path(dst_panel)
+		return saved
 
 	@classmethod
-	def execute_disk_copy(cls, app_state, src_side, progress_cb=None):
-		"""Executes full disk image copy from src_side panel to opposite panel."""
+	def execute_disk_copy(cls, app_state, src_side, progress_cb=None, disk_id=None):
+		"""Executes full disk image copy from src_side panel to opposite panel.
+		disk_id: for G64 -> D64, the ID to write to track 18 sector 0. A D64 has no sector header IDs,
+		so this one stands for both and ID mismatch errors no longer apply."""
 		dst_side = "right" if src_side == "left" else "left"
 		src_panel = app_state[src_side]
 		dst_panel = app_state[dst_side]
@@ -315,11 +348,17 @@ class DiskCopyEngine:
 			sec_cnt = ImageGeometryRegistry.get_sectors_in_track("D64", trk)
 			for sec in range(sec_cnt):
 				sec256, err_code = cls._extract_g64_sector_with_error(src_h, trk, sec)
+				if disk_id and err_code == 0x0B:
+					err_code = 0x01
 				off = ImageCreatorEngine._d64_sector_offset(trk, sec)
 				d64_buf[off : off + 256] = sec256
 				err_table.append(err_code)
 				if err_code != 0x01:
 					error_count += 1
+
+		if disk_id:
+			id_off = ImageCreatorEngine._d64_sector_offset(18, 0) + 0xA2
+			d64_buf[id_off : id_off + 2] = disk_id
 
 		if error_count > 0 and not is_cmd_part:
 			d64_buf.extend(err_table)
@@ -438,12 +477,12 @@ class DiskCopyEngine:
 				out_b = bytearray(target_bytes_len)
 				out_b[:len(src_bytes)] = src_bytes
 				tgt_trks = max(2, min(255, target_bytes_len // 65536))
-				if len(out_b) >= 512 + 9:
+				if len(out_b) >= 34 * 256: # BAM starts at T1 S2
 					old_max_t = max(2, min(255, len(src_bytes) // 65536))
-					out_b[256 + 8] = tgt_trks
+					out_b[512 + 8] = tgt_trks
 					for extra_t in range(old_max_t + 1, tgt_trks + 1):
-						bam_off = 256 + 32 + ((extra_t - 1) * 32)
-						if bam_off + 32 <= 256 + (32 * 256):
+						bam_off = 512 + (extra_t * 32)
+						if bam_off + 32 <= 34 * 256:
 							out_b[bam_off : bam_off + 32] = b"\xFF" * 32
 				return True, bytes(out_b), f"Imported DNP into {tgt_trks}-track NAT partition"
 			return True, bytes(src_bytes), f"Copied DNP ({max(2, len(src_bytes)//65536)} tracks)"
@@ -562,6 +601,12 @@ class DiskCopyEngine:
 
 		return show_export, show_import, imp_ok, imp_label
 
+	@staticmethod
+	def is_cpm_disk(d81_bytes):
+		"""True for a CP/M disk of the C128 in 1581 format: it has a CP/M directory, or the file that makes it boot."""
+		data = bytes(d81_bytes)
+		return RecoveryCPMVolume.is_directory(data[:4096]) or data[1563 * 256 + 2 : 1563 * 256 + 21] == b"\x83\x28\x04COPYRIGHT CBM 86"
+
 	@classmethod
 	def import_image_to_partition(cls, app_state, pt_side, new_part_name=None, progress_cb=None):
 		"""Creates a new matching CMD partition on pt_side and imports the opposite panel's disk image into it."""
@@ -601,6 +646,8 @@ class DiskCopyEngine:
 			req_cbm = 1368
 		elif type_short == "81":
 			req_cbm = 3200
+			if h.format_type == "DHD" and cls.is_cpm_disk(src_bytes):
+				type_short = "C81" # The hard drive only lets a C128 boot CP/M from this type. The data is the same
 		else:
 			trks = max(2, min(255, (len(src_bytes) + 65535) // 65536))
 			req_cbm = trks * 256
@@ -647,4 +694,4 @@ class DiskCopyEngine:
 		if hasattr(h, "mount"):
 			h.mount()
 		FileCopyEngine._refresh_panel_view(p_panel)
-		return True, f"SUCCESS: Imported '{s_name}' as {type_short} partition '{clean_p_name}' ({info_msg})."
+		return True, f"SUCCESS: Imported '{s_name}' as {'CP/M' if type_short == 'C81' else type_short} partition '{clean_p_name}' ({info_msg})."

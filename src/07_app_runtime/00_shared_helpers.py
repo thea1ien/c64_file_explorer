@@ -1057,9 +1057,10 @@ def tui_rename_item_wizard(stdscr, app_state, target_side):
 
 	is_vfs = bool(panel.get("is_in_container") and panel.get("vfs_handler")) and not getattr(panel["vfs_handler"], "has_pc_names", False)
 	max_len = 16 if is_vfs else 48
+	raw_nm = RenameEngine.stored_name(panel) if is_vfs else None
 	form = FieldForm()
 	name_field = TextField(
-		(old_nm.replace("_", " ").lower() if is_vfs else old_nm)[:max_len], max_len, str.lower if is_vfs else None,
+		(old_nm if not is_vfs else PetsciiName.from_bytes(raw_nm) if raw_nm else old_nm.replace("_", " ").lower())[:max_len], max_len, str.lower if is_vfs else None,
 		lambda char: char not in '\\/:*?"<>|', wide=not is_vfs,
 	)
 	err_msg = ""
@@ -1083,7 +1084,9 @@ def tui_rename_item_wizard(stdscr, app_state, target_side):
 		form.put_text(stdscr, 0, sx + 3, sy + 4, f" New Name : [ {name_field.show(36)}] ", curses.color_pair(3), name_field, True)
 		if err_msg:
 			stdscr.addstr(sy + 6, sx + 3, f"{err_msg:<{box_w - 6}}"[:box_w - 6], curses.color_pair(2) | curses.A_BOLD)
-		footer = " [ENTER] Rename | [ESC] Cancel "
+		if is_vfs:
+			PetsciiPicker.draw_preview_text(stdscr, sy + 5, sx + 3, name_field, curses.color_pair(4))
+		footer = " [ENTER] Rename | [F2] PETSCII | [ESC] Cancel " if is_vfs else " [ENTER] Rename | [ESC] Cancel "
 		stdscr.addstr(sy + 8, sx + max(2, (box_w - len(footer)) // 2), footer, curses.A_REVERSE)
 		form.footer(sx + max(2, (box_w - len(footer)) // 2), sy + 8, footer)
 		stdscr.attroff(curses.color_pair(4))
@@ -1103,6 +1106,10 @@ def tui_rename_item_wizard(stdscr, app_state, target_side):
 				continue
 			app_state["command_buffer"] = msg
 			return True
+		elif k == curses.KEY_F0 + 2:
+			if is_vfs:
+				PetsciiPicker(name_field, "New Name").run_text(stdscr)
+				TUIRenderer.paint_complete_screen(stdscr, app_state)
 		else:
 			name_field.text_key(k)
 
@@ -1114,24 +1121,7 @@ def tui_rename_disk_wizard(stdscr, app_state, target_side, do_format=False):
 		return False
 	h = panel["vfs_handler"]
 	fmt = getattr(h, "format_type", "D64")
-	cur_lbl, cur_id = "DISK LABEL", ("81" if fmt == "D81" else "2A")
-	try:
-		if fmt in ("D64", "G64", "D71"):
-			hdr = h.read_virtual_sector(18, 0)
-			cur_lbl = PETSCIIDecoder.decode_name(hdr[144:160]).replace("_", " ").rstrip()
-			cur_id = PETSCIIDecoder.decode_name(hdr[162:164]).strip().upper() or "2A"
-		elif fmt == "D81":
-			hdr = h.read_virtual_sector(int(getattr(h, "current_dir_track", 40)), 0)
-			cur_lbl = PETSCIIDecoder.decode_name(hdr[4:20]).replace("_", " ").rstrip()
-			cur_id = PETSCIIDecoder.decode_name(hdr[22:24]).strip().upper() or "81"
-		elif fmt == "DNP":
-			inner = getattr(h, "dnp_h", h)
-			hdr = h.read_virtual_sector(int(getattr(inner, "current_track", 1)), int(getattr(inner, "current_sector", 1)))
-			cur_lbl = PETSCIIDecoder.decode_name(hdr[4:20]).replace("_", " ").rstrip()
-			cur_id = PETSCIIDecoder.decode_name(hdr[22:24]).strip().upper() or "1H"
-	except Exception:
-		pass
-
+	cur_lbl, cur_id = RenameEngine.stored_header(h)
 	form = FieldForm()
 	fields = (TextField(cur_lbl[:16], 16, str.lower), TextField(cur_id[:2], 2, str.upper))
 	fld = 0
@@ -1154,7 +1144,8 @@ def tui_rename_disk_wizard(stdscr, app_state, target_side, do_format=False):
 		r1 = f" Disk ID    (2 max) : [ {fields[1].show(2)}] "
 		form.put_text(stdscr, 0, sx + 3, sy + 4, r0, curses.color_pair(3) if fld == 0 else curses.color_pair(4), fields[0], fld == 0)
 		form.put_text(stdscr, 1, sx + 3, sy + 6, r1, curses.color_pair(3) if fld == 1 else curses.color_pair(4), fields[1], fld == 1)
-		footer = f" [UP/DN] Field | [ENTER] {'Format' if do_format else 'Save'} | [ESC] Cancel "
+		PetsciiPicker.draw_preview_text(stdscr, sy + 8, sx + 3, fields[fld], curses.color_pair(4))
+		footer = f" [UP/DN] Field | [ENTER] {'Format' if do_format else 'Save'} | [F2] PETSCII | [ESC] Cancel "
 		stdscr.addstr(sy + 10, sx + max(2, (box_w - len(footer)) // 2), footer, curses.A_REVERSE)
 		form.footer(sx + max(2, (box_w - len(footer)) // 2), sy + 10, footer)
 		stdscr.attroff(curses.color_pair(4))
@@ -1168,6 +1159,9 @@ def tui_rename_disk_wizard(stdscr, app_state, target_side, do_format=False):
 		if k == 27:
 			app_state["command_buffer"] = "Format Disk cancelled." if do_format else "Disk header rename cancelled."
 			return False
+		elif k == curses.KEY_F0 + 2:
+			PetsciiPicker(fields[fld], ("Disk Label", "Disk ID")[fld]).run_text(stdscr)
+			TUIRenderer.paint_complete_screen(stdscr, app_state)
 		elif k in (curses.KEY_UP, curses.KEY_DOWN, 9):
 			fld = 1 - fld
 		elif k in (10, 13):
@@ -1829,6 +1823,7 @@ def main_orchestration_loop(stdscr):
 				stdscr.timeout(-1)
 			else:
 				stdscr.timeout(100)
+		TUIController.forget_old_anchor(app_state["left"], app_state["right"])
 		win_shift_click = None
 		if os.name == "nt" and app_state.get("menu_mode") == "PANELS":
 			try:
@@ -1941,6 +1936,20 @@ def main_orchestration_loop(stdscr):
 						for _ in range(3):
 							TUIController.process_scrolling_movement(app_state[wheel_side], direction, (max_r, max_c))
 						continue
+
+					# Right-click selects a range of files
+					right_click_mask = 0
+					for button_name in ("BUTTON3_PRESSED", "BUTTON3_CLICKED", "BUTTON3_DOUBLE_CLICKED"):
+						right_click_mask |= getattr(curses, button_name, 0)
+					if bstate & right_click_mask:
+						if app_state.get("menu_mode") == "PANELS" and 4 <= my < max_r - 4:
+							clicked_side = "left" if mx < mid_c else "right"
+							app_state["active_side"] = clicked_side
+							p_dict = app_state[clicked_side]
+							start_y = 5 if (p_dict["current_path"].startswith("VFS://") and p_dict.get("disk_label_msg")) else 4
+							if my >= start_y:
+								TUIController.select_range_to(p_dict, p_dict.get("top_visible_row", 0) + my - start_y)
+						continue
 					left_click_mask = (
 						getattr(curses, "BUTTON1_PRESSED", 0x0002)
 						| getattr(curses, "BUTTON1_CLICKED", 0x0004)
@@ -1965,7 +1974,7 @@ def main_orchestration_loop(stdscr):
 						m_hdr = app_state.get("active_menu_header_idx", 0)
 						menu_cols = {0: 2, 1: 10, 2: 18, 3: 29, 4: 40}
 						sx = menu_cols.get(m_hdr, 2)
-						if sx <= mx <= sx + 54 and 2 <= my <= 14:
+						if sx <= mx <= sx + 54 and 2 <= my < 2 + len(TUIDropDownMenu.build_menu_items(m_hdr, app_state)):
 							app_state["active_menu_item_idx"] = my - 2
 							key_stroke = 10	 # Trigger Enter on the clicked dropdown item
 						else:
@@ -2668,6 +2677,11 @@ def main_orchestration_loop(stdscr):
 						target_side = "left" if m_idx == 0 else "right"
 						app_state["menu_mode"] = "PANELS"
 						tui_rename_disk_wizard(stdscr, app_state, target_side)
+						continue
+					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Reorder Files" in items[i_idx]:
+						app_state["menu_mode"] = "PANELS"
+						order = DirectoryOrder(app_state["left" if m_idx == 0 else "right"])
+						app_state["command_buffer"] = order.run_text(stdscr, lambda text: tui_confirm_delete(stdscr, text))
 						continue
 					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Format Disk" in items[i_idx]:
 						app_state["menu_mode"] = "PANELS"

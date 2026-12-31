@@ -1,6 +1,6 @@
 class ConfigurationManager:
 	"""Handles robust JSON configuration file operations with version matrix matching."""
-	VERSION = "2.2.1" # Added tweaks to BAM editor as well as support for CMD-HD device number
+	VERSION = "2.3.0" # Added PETSCII picker for names, reordering/sorting files and adding dividers in directories, and right-click to select a range of files
 	FILE_NAME = "c64_file_explorer_config.json"
 	DEFAULT_CONFIG = {
 		"version": VERSION,
@@ -11,6 +11,7 @@ class ConfigurationManager:
 		"disable_file_delete_warning": False,
 		"vice_support": False,
 		"vice_path": "",
+		"petscii_pro_font": False,
 		"custom_cmd_hd_size_str": "8G" # FIXED: Changed from blocks integer to clean humand-readable string token!
 	}
 

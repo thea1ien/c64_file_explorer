@@ -89,6 +89,8 @@ class TUIDropDownMenu:
 				menu_items.append(" Validate Disk ")
 			if RenameEngine.can_rename_disk_header(true_panel):
 				menu_items.append(" Rename Disk / ID ")
+			if DirectoryOrder.can_reorder(true_panel):
+				menu_items.append(" Reorder Files ")
 			if ImageCreatorEngine.can_format_disk(true_panel):
 				menu_items.append(" Format Disk ")
 			if ViceEngine.enabled() and ViceEngine.mounted_disk(true_panel):
@@ -330,6 +332,7 @@ class TUIDropDownMenu:
 					"disable_file_delete_warning": curr_disable_del_warn,
 					"vice_support": curr_vice,
 					"vice_path": vice_path.strip(),
+					"petscii_pro_font": PetsciiPicker.uses_pro_font(),
 				}
 				ConfigurationManager.save_application_settings(saved_payload)
 				break

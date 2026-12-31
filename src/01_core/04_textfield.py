@@ -33,6 +33,15 @@ class TextField:
 				self._chars.insert(self.at, char)
 				self.at += 1
 
+	def insert_code(self, code):
+		"""Inserts any PETSCII character. Returns False if there is no room."""
+		if len(self._chars) >= self.limit:
+			return False
+		char = PetsciiName.char(code)
+		self._chars.insert(self.at, self.change(char) if self.change else char)
+		self.at += 1
+		return True
+
 	def press(self, key):
 		"""Moves the cursor or deletes a character."""
 		if key == "LEFT":
@@ -101,6 +110,8 @@ class TextField:
 class FieldForm:
 	"""Remembers where the lines of a pop-up are, so that they can be clicked. Both screen modes use it.
 	Columns and rows are counted in characters in text mode, and in pixels in Pygame."""
+	c64_font = None # The built-in C64 font, once Pygame has started
+
 	def __init__(self):
 		self.start(0, 0)
 
@@ -110,7 +121,12 @@ class FieldForm:
 
 	def put_text(self, stdscr, row, x, y, text, attr, field=None, active=False):
 		"""Draws a line in text mode. row: what a click on it gives, or None. A field is shown behind "[ "."""
+		special = [(at, PetsciiName.code_of(char)) for at, char in enumerate(text) if field and PetsciiName.code_of(char) is not None]
+		for at, _ in special:
+			text = text[:at] + " " + text[at + 1 :]
 		stdscr.addstr(y, x, text, attr)
+		for at, code in special:
+			PetsciiName.draw_text(stdscr, y, x + at, [code], attr)
 		start = text.index("[ ") + 2 if field else 0
 		if row is not None:
 			self.lines.append((row, x, y, text, field, start))
@@ -118,10 +134,17 @@ class FieldForm:
 			at = start + field.at - field.top
 			if at < len(text):
 				stdscr.addstr(y, x + at, text[at], curses.color_pair(4) | curses.A_BOLD)
+				if at in dict(special):
+					PetsciiName.draw_text(stdscr, y, x + at, [dict(special)[at]], curses.color_pair(4) | curses.A_BOLD)
 
 	def put_pygame(self, screen, font, row, x, y, text, color, letter_w, char_h, field=None, active=False):
 		"""Draws a line in Pygame."""
+		special = [(at, PetsciiName.code_of(char)) for at, char in enumerate(text) if field and PetsciiName.code_of(char) is not None]
+		for at, _ in special:
+			text = text[:at] + " " + text[at + 1 :]
 		screen.blit(font.render(text, True, color), (x, y))
+		for at, code in special:
+			PetsciiName.draw_pygame(screen, x + at * letter_w, y, [code], color, letter_w)
 		start = text.index("[ ") + 2 if field else 0
 		if row is not None:
 			self.lines.append((row, x, y, text, field, start))
@@ -130,6 +153,8 @@ class FieldForm:
 			if at < len(text):
 				pygame.draw.rect(screen, (0, 0, 170), (x + at * letter_w, y, letter_w, char_h))
 				screen.blit(font.render(text[at], True, (255, 255, 255)), (x + at * letter_w, y))
+				if at in dict(special):
+					PetsciiName.draw_pygame(screen, x + at * letter_w, y, [dict(special)[at]], (255, 255, 255), letter_w)
 
 	def footer(self, x, y, text):
 		self.foot = (x, y, text)
@@ -164,12 +189,12 @@ class FieldForm:
 		if not place:
 			return -1, None
 		row, label = self.click(*place)
-		return {"ESC": 27, "ENTER": 10, "TAB": 9, "LEFT": curses.KEY_LEFT, "RIGHT": curses.KEY_RIGHT}.get(label, -1), row
+		return {"ESC": 27, "ENTER": 10, "TAB": 9, "F2": curses.KEY_F0 + 2, "LEFT": curses.KEY_LEFT, "RIGHT": curses.KEY_RIGHT}.get(label, -1), row
 
 	def read_pygame(self, event, letter_w, char_h):
 		"""Turns a click into a key event if it means one. Returns (event, clicked row or None)."""
 		if event.type != pygame.MOUSEBUTTONDOWN or event.button != 1:
 			return event, None
 		row, label = self.click(*event.pos, letter_w, char_h)
-		key = {"ESC": pygame.K_ESCAPE, "ENTER": pygame.K_RETURN, "TAB": pygame.K_TAB, "LEFT": pygame.K_LEFT, "RIGHT": pygame.K_RIGHT}.get(label)
+		key = {"ESC": pygame.K_ESCAPE, "ENTER": pygame.K_RETURN, "TAB": pygame.K_TAB, "F2": pygame.K_F2, "LEFT": pygame.K_LEFT, "RIGHT": pygame.K_RIGHT}.get(label)
 		return (pygame.event.Event(pygame.KEYDOWN, key=key, unicode="", mod=0) if key else event), row

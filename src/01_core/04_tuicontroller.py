@@ -132,6 +132,27 @@ class TUIController:
 					panel_dict["top_visible_row"] = panel_dict["highlight_index"] - (max_rows - 1) + 1
 
 	@staticmethod
+	def forget_old_anchor(*panels):
+		"""Forgets where a range selection starts once the panel shows another list, as the row number no longer fits."""
+		for panel in panels:
+			if panel.get("_sel_list") is not panel.get("file_list"):
+				panel["_sel_list"] = panel.get("file_list")
+				panel.pop("_sel_anchor", None)
+
+	@staticmethod
+	def select_range_to(panel, clicked_idx):
+		"""Right-click: selects from the last clicked file to this one. Like Shift+click, which many terminals keep for themselves."""
+		files = panel.get("file_list", [])
+		if not 0 <= clicked_idx < len(files):
+			return
+		anchor = panel.setdefault("_sel_anchor", panel.get("highlight_index", 0))
+		first, last = min(anchor, clicked_idx), max(anchor, clicked_idx)
+		for row, item in enumerate(files):
+			if item.get("name") not in ("..", "SYSTEM"):
+				item["selected"] = first <= row <= last
+		panel["highlight_index"] = clicked_idx
+
+	@staticmethod
 	def check_target_for_duplicate_filename(target_file_list, source_filename):
 		"""Automated name collision gatekeeper scanning target directories and virtual container 
 		disk images to intercept identical filename strings and prevent silent data overwrites.

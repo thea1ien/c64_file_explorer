@@ -91,12 +91,8 @@ class ImageCreatorEngine:
 
 	@staticmethod
 	def _petscii_pad(text, length=16, pad_byte=0xA0):
-		clean = str(text or "").upper()[:length]
-		out = bytearray([pad_byte] * length)
-		for i, ch in enumerate(clean):
-			code = ord(ch)
-			out[i] = code if 32 <= code <= 126 else 0x3F
-		return out
+		text = str(text or "").upper()[:length]
+		return bytearray(PetsciiName.to_bytes(text, len(text)).ljust(length, bytes([pad_byte])))
 
 	@classmethod
 	def can_format_disk(cls, panel):
@@ -128,7 +124,7 @@ class ImageCreatorEngine:
 			new_bytes = {"D64": cls.build_d64_bytes, "G64": cls.build_g64_bytes, "D71": cls.build_d71_bytes, "D81": cls.build_d81_bytes}[fmt](lbl, did)
 		if DiskCopyEngine._commit_and_reload_target(h, panel, new_bytes) is False:
 			return False, "ERROR: The formatted disk could not be saved."
-		return True, f"SUCCESS: Formatted {fmt} disk '{lbl}' (ID: {did})."
+		return True, f"SUCCESS: Formatted {fmt} disk '{PetsciiName.plain(lbl)}' (ID: {PetsciiName.plain(did)})."
 
 	@staticmethod
 	def _d64_sector_offset(track, sector):

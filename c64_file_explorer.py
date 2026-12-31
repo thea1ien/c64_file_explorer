@@ -1527,10 +1527,11 @@ class BaseVFSHandler:
 	def list_directory(self):
 		return self.file_list
 		
-	def check_target_for_duplicate_filename(self, target_name, force_replace=False):
+	def check_target_for_duplicate_filename(self, target_name, force_replace=False, raw_name=None):
 		"""Scans the active directory blocks for a matching filename.
 		Supports automated save-with-replace mode (force_replace=True) for nested image 
 		saving, and standard verification reporting flags for the file copier loops.
+		With raw_name (the bytes on another disk) only a name with the same bytes counts, as on a C64.
 		"""
 		# Listings show spaces as underscores, so both count as the same character here. Leading ones matter.
 		def name_key(name):
@@ -1541,6 +1542,12 @@ class BaseVFSHandler:
 			item for item in (getattr(self, "file_list", None) or [])
 			if item.get("name") != ".." and name_key(item.get("name", "")) == target_key
 		]
+		if raw_name is not None:
+			stored = lambda item: bytes(((item.get("vfs_meta") or {}).get("raw_slot") or b"")[3:19]).rstrip(b"\xA0\x00")
+			matches = [
+				item for item in (getattr(self, "file_list", None) or [])
+				if item.get("name") != ".." and stored(item) == bytes(raw_name).rstrip(b"\xA0\x00")
+			]
 		if not matches:
 			return {"exists": False, "meta": None, "cleared": False}
 
@@ -1549,7 +1556,7 @@ class BaseVFSHandler:
 			raw_slot = (item.get("vfs_meta") or {}).get("raw_slot") or b""
 			return bytes(raw_slot[3:19]).rstrip(b"\xA0\x00") == str(target_name).upper().encode("ascii", "replace")
 
-		item = next((entry for entry in matches if is_exact(entry)), matches[0])
+		item = matches[0] if raw_name is not None else next((entry for entry in matches if is_exact(entry)), matches[0])
 		result = {
 			"exists": True, "meta": item.get("vfs_meta", item.get("raw_meta")),
 			"is_directory": bool(item.get("is_directory")), "cleared": False,
@@ -2710,7 +2717,7 @@ class BasicProgram:
 
 class ConfigurationManager:
 	"""Handles robust JSON configuration file operations with version matrix matching."""
-	VERSION = "2.2.1" # Added tweaks to BAM editor as well as support for CMD-HD device number
+	VERSION = "2.3.0" # Added PETSCII picker for names, reordering/sorting files and adding dividers in directories, and right-click to select a range of files
 	FILE_NAME = "c64_file_explorer_config.json"
 	DEFAULT_CONFIG = {
 		"version": VERSION,
@@ -2721,6 +2728,7 @@ class ConfigurationManager:
 		"disable_file_delete_warning": False,
 		"vice_support": False,
 		"vice_path": "",
+		"petscii_pro_font": False,
 		"custom_cmd_hd_size_str": "8G" # FIXED: Changed from blocks integer to clean humand-readable string token!
 	}
 
@@ -2805,6 +2813,174 @@ class ConfigurationManager:
 					executable_path = executable_path.lower().replace("pythonw.exe", "python.exe")
 		subprocess.Popen([executable_path] + sys.argv)
 		sys.exit(0)
+
+# ----------------------------------------------------------------------------
+# MODULE: src/01_core/04_directoryline.py
+# ----------------------------------------------------------------------------
+
+class DirectoryLine:
+	"""Lines in a directory that are no files: dividers and directory artwork, with 0 blocks.
+
+	They are stored the way the Directory Editor of Maverick does it: as a closed DEL entry that points at the header
+	of the disk. That block is always in use, so validating the disk on a real drive finds nothing wrong with it.
+	"""
+	FORMATS = ("D64", "G64", "D71", "D81", "DNP")
+	DASHES = b"-" * 16
+
+	@staticmethod
+	def header(handler):
+		"""Returns (track, sector) of the header of the directory that is shown."""
+		fmt = getattr(handler, "format_type", "")
+		if fmt == "D81":
+			return int(getattr(handler, "current_dir_track", 40)), 0
+		if fmt == "DNP":
+			core = getattr(handler, "dnp_h", None) or handler
+			return int(getattr(core, "current_track", 1)), int(getattr(core, "current_sector", 1))
+		return 18, 0
+
+	@classmethod
+	def chain(cls, handler):
+		"""Returns (track, sector) of every sector of the directory that is shown, in order."""
+		fmt, (track, sector) = getattr(handler, "format_type", ""), cls.header(handler)
+		if fmt == "DNP":
+			track, sector = handler.read_virtual_sector(track, sector)[:2]
+		else:
+			sector = 3 if fmt == "D81" else 1
+		out = []
+		while track and (track, sector) not in out:
+			data = handler.read_virtual_sector(track, sector)
+			if not data or len(data) < 256:
+				break
+			out.append((track, sector))
+			track, sector = int(data[0]), int(data[1])
+		return out
+
+	@classmethod
+	def system_sectors(cls, handler):
+		"""The sectors that hold the header, the block map and the directory. They never belong to a file."""
+		fmt, head = getattr(handler, "format_type", ""), cls.header(handler)
+		if fmt not in cls.FORMATS:
+			return set()
+		if fmt == "D81":
+			own = {(track, sector) for track in (40, head[0]) for sector in range(4)}
+		elif fmt == "DNP":
+			own = {(1, sector) for sector in range(35)}
+		else:
+			own = {(18, 0), (18, 1)} | ({(53, 0)} if fmt == "D71" else set())
+		return own | {head} | set(cls.chain(handler))
+
+	@classmethod
+	def starts_in_system(cls, handler, meta):
+		"""Tells if an entry points at the directory itself. Deleting it must not free those sectors."""
+		return (int(meta.get("track", 0)), int(meta.get("sector", 0))) in cls.system_sectors(handler)
+
+	@staticmethod
+	def is_line(entry, system):
+		"""Tells if a directory entry is only a line. system is what system_sectors returned."""
+		return len(entry) >= 30 and entry[0] and entry[0] & 0x0F < 4 and not entry[28] and not entry[29] and (not entry[1] or (entry[1], entry[2]) in system)
+
+	@classmethod
+	def is_item(cls, handler, item):
+		"""The same for a line of a panel."""
+		slot = bytes((item.get("vfs_meta") or {}).get("raw_slot") or b"")
+		if len(slot) < 30 or slot[28] or slot[29] or getattr(handler, "format_type", "") not in cls.FORMATS:
+			return False
+		return cls.is_line(slot, cls.system_sectors(handler))
+
+	@classmethod
+	def make(cls, handler, name=DASHES, kind=0x80):
+		"""Returns the directory entry for a line."""
+		return bytes([kind, *cls.header(handler)]) + bytes(name)[:16].ljust(16, b"\xa0") + bytes(11)
+
+	# --- Room in the directory ---
+	@classmethod
+	def places(cls, handler, used):
+		"""Returns (track, sector, offset) of all entries that are in use, or of all free ones."""
+		out = []
+		for track, sector in cls.chain(handler):
+			data = handler.read_virtual_sector(track, sector)
+			out += [(track, sector, offset) for offset in range(2, 256, 32) if bool(data[offset]) == used]
+		return out
+
+	@classmethod
+	def _free_sectors(cls, handler, bam):
+		"""Returns the sectors by which the directory can still grow."""
+		fmt, (track, sector), chain = getattr(handler, "format_type", ""), cls.header(handler), cls.chain(handler)
+		if fmt == "DNP":
+			# The first 64 sectors are kept for the main directory
+			wanted = [(1, at) for at in range(34, 64)] if (track, sector) == (1, 1) else []
+			wanted += [(trk, at) for trk in range(1, bam.params["max_tracks"] + 1) for at in range(64 if trk == 1 else 0, 256)]
+		else:
+			wanted = [(track, at) for at in (range(3, 40) if fmt == "D81" else range(1, 19))]
+		if fmt == "G64":
+			wanted = [place for place in wanted if handler.get_cached_sector_bit_offset(*place) is not None]
+		return [place for place in wanted if place not in chain and bam.check_sector_status(*place)]
+
+	@classmethod
+	def capacity(cls, handler):
+		"""Returns how many entries the directory can hold when it uses all sectors it can get."""
+		return 8 * (len(cls.chain(handler)) + len(cls._free_sectors(handler, BAMManager(handler))))
+
+	@classmethod
+	def grow(cls, handler):
+		"""Adds a sector to the directory. Returns False if there is none left."""
+		bam = BAMManager(handler)
+		free, last = cls._free_sectors(handler, bam)[:1], cls.chain(handler)[-1:]
+		if not free or not last or handler.write_virtual_sector(*free[0], b"\x00\xff" + bytes(254)) is False:
+			return False
+		if handler.write_virtual_sector(*last[0], bytes(free[0]) + bytes(handler.read_virtual_sector(*last[0]))[2:]) is False:
+			return False
+		bam.allocate_sector(*free[0])
+		bam.flush_bam_changes_to_media()
+		return True
+
+	@staticmethod
+	def saving_once(handler, work):
+		"""Calls work(). A native partition is then saved once instead of once per sector."""
+		inner = getattr(handler, "dnp_h", None)
+		if not inner:
+			return work()
+		waiting = getattr(handler, "_defer_disk_flush", False)
+		handler._defer_disk_flush = True
+		try:
+			return work()
+		finally:
+			handler._defer_disk_flush = waiting
+			SubdirCreatorEngine._flush_dnp_to_parent(handler, inner)
+
+	@classmethod
+	def set_name(cls, handler, used, name):
+		"""Gives the entry that was added since used = places(handler, True) its exact name."""
+		for track, sector, offset in cls.places(handler, True):
+			data = bytearray(handler.read_virtual_sector(track, sector))
+			if (track, sector, offset) in used or data[offset + 3 : offset + 19] == name:
+				continue
+			data[offset + 3 : offset + 19] = name
+			handler.write_virtual_sector(track, sector, bytes(data))
+			if getattr(handler, "format_type", "") == "D64":
+				handler.mount()
+			else:
+				listed = handler.list_directory()
+				if isinstance(listed, list):
+					handler.file_list = listed
+
+	@classmethod
+	def copy_to(cls, handler, slot):
+		"""Adds a copy of a line to the directory of another disk. Returns (done, message)."""
+		name = PETSCIIDecoder.decode_name(slot[3:19]).strip()
+		if getattr(handler, "format_type", "") not in cls.FORMATS:
+			return False, f"SKIPPED '{name}': it is only a line in the directory."
+
+		def work():
+			if not cls.places(handler, False) and not cls.grow(handler):
+				return False, "ERROR: Max file names reached."
+			track, sector, offset = cls.places(handler, False)[0]
+			data = bytearray(handler.read_virtual_sector(track, sector))
+			data[offset : offset + 30] = cls.make(handler, slot[3:19], slot[0])
+			if handler.write_virtual_sector(track, sector, bytes(data)) is False:
+				return False, f"ERROR: Track {track}, sector {sector} could not be written."
+			return True, f"SUCCESS: Copied the line '{name}'."
+		return cls.saving_once(handler, work)
 
 # ----------------------------------------------------------------------------
 # MODULE: src/01_core/04_disassembler6502.py
@@ -3124,7 +3300,7 @@ class EditorMouse:
 		start = 0
 		for part in re.split(r"[│|]", text):
 			if start <= column < start + len(part):
-				label = re.search(r"\[(ESC|ENTER|TAB|[A-Z0-9])\]", part)
+				label = re.search(r"\[(ESC|ENTER|SPACE|TAB|F[23]|SHIFT\+D|[A-Z0-9])\]", part)
 				return label.group(1) if label else None
 			start += len(part) + 1
 		return None
@@ -4094,6 +4270,7 @@ class PygameVisualEngine:
 		# The font a Mac gives for "monospace" has no line characters. Courier New has, and is what Windows gives
 		font_obj = pygame.font.SysFont("couriernew,menlo" if sys.platform == "darwin" else "monospace", 14, bold=True)
 		# How far apart the letters are drawn. The size of a single letter can be larger than that
+		FieldForm.c64_font = c64_font_obj
 		letter_w = max(1, round((font_obj.size("0" * 20)[0] - font_obj.size("0" * 10)[0]) / 10))
 		clock = pygame.time.Clock()
 		
@@ -5330,9 +5507,10 @@ class PygameVisualEngine:
 
 			is_vfs = bool(panel.get("is_in_container") and panel.get("vfs_handler")) and not getattr(panel["vfs_handler"], "has_pc_names", False)
 			max_len = 16 if is_vfs else 48
+			raw_nm = RenameEngine.stored_name(panel) if is_vfs else None
 			form = FieldForm()
 			name_field = TextField(
-				(old_nm.replace("_", " ").lower() if is_vfs else old_nm)[:max_len], max_len, str.lower if is_vfs else None,
+				(old_nm if not is_vfs else PetsciiName.from_bytes(raw_nm) if raw_nm else old_nm.replace("_", " ").lower())[:max_len], max_len, str.lower if is_vfs else None,
 				lambda char: char not in '\\/:*?"<>|',
 			)
 			err_msg = ""
@@ -5347,9 +5525,13 @@ class PygameVisualEngine:
 				pygame.draw.rect(screen, (255, 255, 255), (px + char_w * 2, ry, pw - char_w * 4, char_h))
 				form.put_pygame(screen, font_obj, 0, px + char_w * 2, ry, f" New Name : [ {name_field.show(36)}] ", (0, 0, 0), letter_w, char_h, name_field, True)
 				if err_msg:
-					screen.blit(font_obj.render(f" {err_msg[:56]}", True, (255, 119, 119)), (px + char_w * 2, py + char_h * 6))
-				screen.blit(font_obj.render(" [ENTER] Rename | [ESC] Cancel ", True, (170, 255, 255)), (px + char_w * 15, py + char_h * 8))
-				form.footer(px + char_w * 15, py + char_h * 8, " [ENTER] Rename | [ESC] Cancel ")
+					screen.blit(font_obj.render(f" {err_msg[:56]}", True, (255, 119, 119)), (px + char_w * 2, py + char_h * 7))
+				if is_vfs:
+					PetsciiPicker.draw_preview_pygame(screen, font_obj, px + char_w * 2, py + char_h * 5 + 4, name_field, letter_w)
+				footer = " [ENTER] Rename | [F2] PETSCII | [ESC] Cancel " if is_vfs else " [ENTER] Rename | [ESC] Cancel "
+				foot_x = px + (pw - len(footer) * letter_w) // 2
+				screen.blit(font_obj.render(footer, True, (170, 255, 255)), (foot_x, py + char_h * 9))
+				form.footer(foot_x, py + char_h * 9, footer)
 				pygame.display.flip()
 				for ev in pygame.event.get():
 					if ev.type == pygame.QUIT:
@@ -5369,6 +5551,9 @@ class PygameVisualEngine:
 							global_tui_state["command_buffer"] = msg
 							pygame.event.clear()
 							return True
+						elif ev.key == pygame.K_F2:
+							if is_vfs:
+								PetsciiPicker(name_field, "New Name").run_pygame(screen, font_obj, char_w, char_h, letter_w)
 						else:
 							name_field.pygame_key(ev)
 
@@ -5379,24 +5564,7 @@ class PygameVisualEngine:
 				return False
 			h = panel["vfs_handler"]
 			fmt = getattr(h, "format_type", "D64")
-			cur_lbl, cur_id = "DISK LABEL", ("81" if fmt == "D81" else "2A")
-			try:
-				if fmt in ("D64", "G64", "D71"):
-					hdr = h.read_virtual_sector(18, 0)
-					cur_lbl = PETSCIIDecoder.decode_name(hdr[144:160]).replace("_", " ").rstrip()
-					cur_id = PETSCIIDecoder.decode_name(hdr[162:164]).strip().upper() or "2A"
-				elif fmt == "D81":
-					hdr = h.read_virtual_sector(int(getattr(h, "current_dir_track", 40)), 0)
-					cur_lbl = PETSCIIDecoder.decode_name(hdr[4:20]).replace("_", " ").rstrip()
-					cur_id = PETSCIIDecoder.decode_name(hdr[22:24]).strip().upper() or "81"
-				elif fmt == "DNP":
-					inner = getattr(h, "dnp_h", h)
-					hdr = h.read_virtual_sector(int(getattr(inner, "current_track", 1)), int(getattr(inner, "current_sector", 1)))
-					cur_lbl = PETSCIIDecoder.decode_name(hdr[4:20]).replace("_", " ").rstrip()
-					cur_id = PETSCIIDecoder.decode_name(hdr[22:24]).strip().upper() or "1H"
-			except Exception:
-				pass
-
+			cur_lbl, cur_id = RenameEngine.stored_header(h)
 			form = FieldForm()
 			fields = (TextField(cur_lbl[:16], 16, str.lower), TextField(cur_id[:2], 2, str.upper))
 			fld = 0
@@ -5418,9 +5586,11 @@ class PygameVisualEngine:
 						form.put_pygame(screen, font_obj, fid, px + char_w * 2, ry, ftxt, (0, 0, 0), letter_w, char_h, fields[fid], True)
 					else:
 						form.put_pygame(screen, font_obj, fid, px + char_w * 2, ry, ftxt, (255, 255, 255), letter_w, char_h, fields[fid])
-				footer = f" [UP/DN] Field | [ENTER] {'Format' if do_format else 'Save'} | [ESC] Cancel "
-				screen.blit(font_obj.render(footer, True, (170, 255, 255)), (px + char_w * 10, py + char_h * 9))
-				form.footer(px + char_w * 10, py + char_h * 9, footer)
+				PetsciiPicker.draw_preview_pygame(screen, font_obj, px + char_w * 2, py + char_h * 8, fields[fld], letter_w)
+				footer = f" [UP/DN] Field | [ENTER] {'Format' if do_format else 'Save'} | [F2] PETSCII | [ESC] Cancel "
+				foot_x = px + (pw - len(footer) * letter_w) // 2
+				screen.blit(font_obj.render(footer, True, (170, 255, 255)), (foot_x, py + char_h * 11))
+				form.footer(foot_x, py + char_h * 11, footer)
 				pygame.display.flip()
 				for ev in pygame.event.get():
 					if ev.type == pygame.QUIT:
@@ -5435,6 +5605,8 @@ class PygameVisualEngine:
 							return False
 						elif ev.key in (pygame.K_UP, pygame.K_DOWN, pygame.K_TAB):
 							fld = 1 - fld
+						elif ev.key == pygame.K_F2:
+							PetsciiPicker(fields[fld], ("Disk Label", "Disk ID")[fld]).run_pygame(screen, font_obj, char_w, char_h, letter_w)
 						elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
 							if do_format and not pg_confirm_delete("Warning: formatting erases everything on this disk image. This cannot be undone. Format it?"):
 								msg = "Format Disk cancelled."
@@ -5992,9 +6164,19 @@ class PygameVisualEngine:
 
 			pygame.display.flip()
 			# --- HARDWARE EVENT ROUTERS AND KEYBOARD MAPS INTERCEPT LOOP ---
+			TUIController.forget_old_anchor(global_tui_state["left"], global_tui_state["right"])
 			for event in pygame.event.get():
 				if event.type == pygame.QUIT:
 					running_mirror = False
+				elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 3: # Right-click selects a range of files
+					col_c, row_c = event.pos[0] // char_w, event.pos[1] // char_h
+					clicked_side = "left" if 2 <= col_c < 39 else "right" if 41 <= col_c < 78 else None
+					if clicked_side and 8 <= row_c < 24 and global_tui_state.get("menu_mode", "PANELS") in ("PANELS", "PYGAME_PANELS", "NORMAL"):
+						global_tui_state["active_side"] = clicked_side
+						p_dict = global_tui_state[clicked_side]
+						row_start_c = 9 if (p_dict.get("is_in_container") and p_dict.get("disk_label_msg")) else 8
+						if row_c >= row_start_c:
+							TUIController.select_range_to(p_dict, p_dict.get("top_visible_row", 0) + row_c - row_start_c)
 				elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
 						mx_px, my_px = event.pos
 						col_c = mx_px // char_w
@@ -6396,6 +6578,7 @@ class PygameVisualEngine:
 								"disable_file_delete_warning": global_tui_state.get("disable_file_delete_warning", False),
 								"vice_support": bool(global_tui_state.get("vice_support", False)),
 								"vice_path": str(global_tui_state.get("vice_path", "")).strip(),
+								"petscii_pro_font": PetsciiPicker.uses_pro_font(),
 							})
 							for key_v in ("vice_support", "vice_path", "_settings_fields", "_settings_form"): # Read again the next time, as text mode can change them too
 								global_tui_state.pop(key_v, None)
@@ -6698,6 +6881,11 @@ class PygameVisualEngine:
 								target_side = "left" if m_idx == 0 else "right"
 								global_tui_state["menu_mode"] = "PANELS"
 								pg_rename_disk_wizard(target_side)
+								continue
+							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Reorder Files" in items[i_idx]:
+								global_tui_state["menu_mode"] = "PANELS"
+								order = DirectoryOrder(global_tui_state["left" if m_idx == 0 else "right"])
+								global_tui_state["command_buffer"] = order.run_pygame(screen, font_obj, char_w, char_h, letter_w, pg_confirm_delete)
 								continue
 							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Format Disk" in items[i_idx]:
 								global_tui_state["menu_mode"] = "PANELS"
@@ -7316,6 +7504,15 @@ class TextField:
 				self._chars.insert(self.at, char)
 				self.at += 1
 
+	def insert_code(self, code):
+		"""Inserts any PETSCII character. Returns False if there is no room."""
+		if len(self._chars) >= self.limit:
+			return False
+		char = PetsciiName.char(code)
+		self._chars.insert(self.at, self.change(char) if self.change else char)
+		self.at += 1
+		return True
+
 	def press(self, key):
 		"""Moves the cursor or deletes a character."""
 		if key == "LEFT":
@@ -7384,6 +7581,8 @@ class TextField:
 class FieldForm:
 	"""Remembers where the lines of a pop-up are, so that they can be clicked. Both screen modes use it.
 	Columns and rows are counted in characters in text mode, and in pixels in Pygame."""
+	c64_font = None # The built-in C64 font, once Pygame has started
+
 	def __init__(self):
 		self.start(0, 0)
 
@@ -7393,7 +7592,12 @@ class FieldForm:
 
 	def put_text(self, stdscr, row, x, y, text, attr, field=None, active=False):
 		"""Draws a line in text mode. row: what a click on it gives, or None. A field is shown behind "[ "."""
+		special = [(at, PetsciiName.code_of(char)) for at, char in enumerate(text) if field and PetsciiName.code_of(char) is not None]
+		for at, _ in special:
+			text = text[:at] + " " + text[at + 1 :]
 		stdscr.addstr(y, x, text, attr)
+		for at, code in special:
+			PetsciiName.draw_text(stdscr, y, x + at, [code], attr)
 		start = text.index("[ ") + 2 if field else 0
 		if row is not None:
 			self.lines.append((row, x, y, text, field, start))
@@ -7401,10 +7605,17 @@ class FieldForm:
 			at = start + field.at - field.top
 			if at < len(text):
 				stdscr.addstr(y, x + at, text[at], curses.color_pair(4) | curses.A_BOLD)
+				if at in dict(special):
+					PetsciiName.draw_text(stdscr, y, x + at, [dict(special)[at]], curses.color_pair(4) | curses.A_BOLD)
 
 	def put_pygame(self, screen, font, row, x, y, text, color, letter_w, char_h, field=None, active=False):
 		"""Draws a line in Pygame."""
+		special = [(at, PetsciiName.code_of(char)) for at, char in enumerate(text) if field and PetsciiName.code_of(char) is not None]
+		for at, _ in special:
+			text = text[:at] + " " + text[at + 1 :]
 		screen.blit(font.render(text, True, color), (x, y))
+		for at, code in special:
+			PetsciiName.draw_pygame(screen, x + at * letter_w, y, [code], color, letter_w)
 		start = text.index("[ ") + 2 if field else 0
 		if row is not None:
 			self.lines.append((row, x, y, text, field, start))
@@ -7413,6 +7624,8 @@ class FieldForm:
 			if at < len(text):
 				pygame.draw.rect(screen, (0, 0, 170), (x + at * letter_w, y, letter_w, char_h))
 				screen.blit(font.render(text[at], True, (255, 255, 255)), (x + at * letter_w, y))
+				if at in dict(special):
+					PetsciiName.draw_pygame(screen, x + at * letter_w, y, [dict(special)[at]], (255, 255, 255), letter_w)
 
 	def footer(self, x, y, text):
 		self.foot = (x, y, text)
@@ -7447,15 +7660,316 @@ class FieldForm:
 		if not place:
 			return -1, None
 		row, label = self.click(*place)
-		return {"ESC": 27, "ENTER": 10, "TAB": 9, "LEFT": curses.KEY_LEFT, "RIGHT": curses.KEY_RIGHT}.get(label, -1), row
+		return {"ESC": 27, "ENTER": 10, "TAB": 9, "F2": curses.KEY_F0 + 2, "LEFT": curses.KEY_LEFT, "RIGHT": curses.KEY_RIGHT}.get(label, -1), row
 
 	def read_pygame(self, event, letter_w, char_h):
 		"""Turns a click into a key event if it means one. Returns (event, clicked row or None)."""
 		if event.type != pygame.MOUSEBUTTONDOWN or event.button != 1:
 			return event, None
 		row, label = self.click(*event.pos, letter_w, char_h)
-		key = {"ESC": pygame.K_ESCAPE, "ENTER": pygame.K_RETURN, "TAB": pygame.K_TAB, "LEFT": pygame.K_LEFT, "RIGHT": pygame.K_RIGHT}.get(label)
+		key = {"ESC": pygame.K_ESCAPE, "ENTER": pygame.K_RETURN, "TAB": pygame.K_TAB, "F2": pygame.K_F2, "LEFT": pygame.K_LEFT, "RIGHT": pygame.K_RIGHT}.get(label)
 		return (pygame.event.Event(pygame.KEYDOWN, key=key, unicode="", mod=0) if key else event), row
+
+# ----------------------------------------------------------------------------
+# MODULE: src/01_core/04_textpetscii.py
+# ----------------------------------------------------------------------------
+
+class PetsciiName:
+	"""Names with any PETSCII character in them, while they are typed or changed.
+
+	Characters that a keyboard has are kept as they are. All others are kept as one private character per code,
+	from U+E000 on, so that a name keeps its exact bytes.
+	"""
+	FIRST = 0xE000
+
+	@classmethod
+	def code_of(cls, char):
+		"""Returns the PETSCII code of a private character, or None for an ordinary one."""
+		code = ord(char) - cls.FIRST if len(char) == 1 else -1
+		return code if 0 <= code <= 0xFF else None
+
+	@classmethod
+	def char(cls, code):
+		if 0x41 <= code <= 0x5A:
+			return chr(code + 32)
+		return chr(code) if 0x21 <= code <= 0x5B or code == 0x5D else chr(cls.FIRST + code)
+
+	@classmethod
+	def from_bytes(cls, raw):
+		"""Turns a stored name into text. Spaces at both ends are kept as private characters, as typed ones are cut off."""
+		raw = bytes(raw).rstrip(b"\xa0\x00")
+		first, last = len(raw) - len(raw.lstrip(b" ")), len(raw.rstrip(b" "))
+		return "".join(" " if code == 0x20 and first <= at < last else cls.char(code) for at, code in enumerate(raw))
+
+	@classmethod
+	def to_bytes(cls, text, length=16):
+		"""Turns text into the bytes to store, padded with $A0."""
+		out = bytearray()
+		for char in str(text or "").upper()[:length]:
+			code = cls.code_of(char)
+			out.append(code if code is not None else ord(char) if 32 <= ord(char) <= 126 else 0x3F)
+		return bytes(out).ljust(length, b"\xa0")
+
+	@classmethod
+	def plain(cls, text):
+		"""For messages: shows the special characters the way the panels do."""
+		return "".join(char if cls.code_of(char) is None else PETSCIIDecoder.decode_name([cls.code_of(char)]) or "_" for char in text)
+
+	@staticmethod
+	def look(code):
+		"""Returns (printed code, reversed). Between quotes the C64 shows control codes as reversed characters."""
+		return (code + 0x40, True) if code & 0x7F < 0x20 else (code, False)
+
+	@classmethod
+	def pygame_char(cls, code):
+		"""The character of the built-in C64 font."""
+		printed, reverse = cls.look(code)
+		return chr((0xE100 if PetsciiPicker.lowercase else 0xE000) + (0x200 if reverse else 0) + printed)
+
+	@classmethod
+	def text_cell(cls, code):
+		"""Returns (character, colors swapped) for text mode."""
+		if PetsciiPicker.uses_pro_font():
+			return cls.pygame_char(code), False
+		printed, reverse = cls.look(code)
+		char, swapped = PETSCIIAnsiMap.cells(printed, PetsciiPicker.lowercase, reverse)[0]
+		return (PETSCIIAnsiMap.plain(char) if PETSCIIAnsiMap.needs_plain() else char), swapped
+
+	@classmethod
+	def draw_text(cls, stdscr, y, x, codes, attr):
+		for at, code in enumerate(codes):
+			char, swapped = cls.text_cell(code)
+			stdscr.addstr(y, x + at, char, attr ^ curses.A_REVERSE if swapped else attr)
+
+	@classmethod
+	def draw_pygame(cls, screen, x, y, codes, color, width=16):
+		for at, code in enumerate(codes):
+			glyph = FieldForm.c64_font.render(cls.pygame_char(code), True, color)
+			screen.blit(pygame.transform.smoothscale(glyph, (width, 16)) if width != 16 else glyph, (x + at * width, y))
+
+
+class PetsciiPicker:
+	"""A window with all PETSCII characters to choose from, like an on-screen keyboard. Both screen modes use it."""
+	ROWS = (0x20, 0x40, 0xA0, 0xC0, 0x00, 0x80) # The first code of each row of 32. The other codes only repeat these
+	BLOCKED = {
+		0x00: "ends the line in a directory", 0x0D: "starts a new line in a directory", 0x14: "deletes a character in a directory",
+		0x22: "ends the name in a directory", 0x8D: "starts a new line in a directory", 0xA0: "ends the name on the disk",
+	}
+	WIDTH, HEIGHT = 74, 17
+	lowercase = False # The character set that is shown: the C64 starts with uppercase and graphics
+	_pro_font = None
+
+	def __init__(self, field, title):
+		self.field, self.title = field, title
+		self.row, self.column, self.notice = 0, 1, ""
+		self.form, self.grid = FieldForm(), (0, 0, 1, 1)
+
+	@classmethod
+	def uses_pro_font(cls):
+		"""Text mode only: tells if the user said that the terminal uses the C64 Pro Mono font."""
+		if cls._pro_font is None:
+			cls._pro_font = bool(ConfigurationManager.load_application_settings().get("petscii_pro_font", False))
+		return cls._pro_font
+
+	@classmethod
+	def switch_pro_font(cls):
+		cls._pro_font = not cls.uses_pro_font()
+		config = ConfigurationManager.load_application_settings()
+		config["petscii_pro_font"] = cls._pro_font
+		ConfigurationManager.save_application_settings(config)
+
+	@property
+	def code(self):
+		return self.ROWS[self.row] + self.column
+
+	def heading(self):
+		return f"PETSCII CHARACTERS - {'Lowercase and uppercase' if PetsciiPicker.lowercase else 'Uppercase and graphics'}"
+
+	def footer(self, text_mode):
+		other = "Uppercase Set" if PetsciiPicker.lowercase else "Lowercase Set"
+		font = f" | [F3] {'Normal Font' if self.uses_pro_font() else 'Pro Mono Font'}" if text_mode else ""
+		return f" [ENTER] Add | [TAB] {other}{font} | [ESC] Done "
+
+	def note(self):
+		"""One line about the chosen character."""
+		code = self.code
+		text = f"${code:02X} ({code})"
+		if code in self.BLOCKED:
+			return f"{text}  Cannot be used: it {self.BLOCKED[code]}"
+		if code == 0x20:
+			return f"{text}  Space"
+		if code in b"*?:,=":
+			return f"{text}  Hard to load: it has a special meaning to the drive"
+		return text + ("  Control code, shown reversed in a directory" if self.look_reversed(code) else "")
+
+	@staticmethod
+	def look_reversed(code):
+		return PetsciiName.look(code)[1]
+
+	def add(self):
+		if self.code in self.BLOCKED:
+			self.notice = "This character cannot be used in a name."
+		elif not self.field.insert_code(self.code):
+			self.notice = f"The name is full ({self.field.limit} characters)."
+
+	def click(self, x, y):
+		"""Adds the character at this place. Returns False if there is none."""
+		left, top, cell_w, cell_h = self.grid
+		column, row = (x - left) // cell_w, (y - top) // cell_h
+		if not (0 <= column < 32 and 0 <= row < len(self.ROWS)):
+			return False
+		self.row, self.column, self.notice = int(row), int(column), ""
+		self.add()
+		return True
+
+	def press(self, name):
+		"""Handles a key by name. Returns True when the window is to close."""
+		self.notice = ""
+		if name == "ESC":
+			return True
+		if name == "TAB":
+			PetsciiPicker.lowercase = not PetsciiPicker.lowercase
+		elif name == "ENTER":
+			self.add()
+		elif name in ("LEFT", "RIGHT"):
+			self.column = (self.column + (1 if name == "RIGHT" else -1)) % 32
+		elif name in ("UP", "DOWN"):
+			self.row = (self.row + (1 if name == "DOWN" else -1)) % len(self.ROWS)
+		return False
+
+	def run_text(self, stdscr):
+		"""Shows the window in text mode."""
+		keys = {
+			27: "ESC", 9: "TAB", 10: "ENTER", 13: "ENTER", curses.KEY_ENTER: "ENTER", curses.KEY_LEFT: "LEFT",
+			curses.KEY_RIGHT: "RIGHT", curses.KEY_UP: "UP", curses.KEY_DOWN: "DOWN",
+		}
+		while True:
+			max_y, max_x = stdscr.getmaxyx()
+			left, top = max(0, (max_x - self.WIDTH) // 2), max(0, (max_y - self.HEIGHT) // 2)
+			base, bright = curses.color_pair(4), curses.color_pair(4) | curses.A_BOLD
+			self.form.start(left, left + self.WIDTH)
+			for row in range(self.HEIGHT):
+				edge = row in (0, self.HEIGHT - 1)
+				stdscr.addstr(top + row, left, ("+" + "-" * (self.WIDTH - 2) + "+") if edge else ("|" + " " * (self.WIDTH - 2) + "|"), base)
+			stdscr.addstr(top + 1, left + 3, self.heading(), bright)
+			stdscr.addstr(top + 2, left + 2, "-" * (self.WIDTH - 4), base)
+			self.grid = (left + 7, top + 3, 2, 1)
+			for row, first in enumerate(self.ROWS):
+				stdscr.addstr(top + 3 + row, left + 2, f"${first:02X}", base)
+				for column in range(32):
+					if first + column not in self.BLOCKED:
+						PetsciiName.draw_text(stdscr, top + 3 + row, left + 7 + column * 2, [first + column], bright)
+			at_y, at_x = top + 3 + self.row, left + 7 + self.column * 2
+			if self.code in self.BLOCKED:
+				stdscr.addstr(at_y, at_x, " ", curses.color_pair(3))
+			else:
+				PetsciiName.draw_text(stdscr, at_y, at_x, [self.code], curses.color_pair(3))
+			stdscr.addstr(top + 10, left + 3, self.note(), base)
+			self.form.put_text(stdscr, 0, left + 3, top + 12, f" {self.title:<10} : [ {self.field.show(self.field.limit)}] ", curses.color_pair(3), self.field, True)
+			self.draw_preview_text(stdscr, top + 13, left + 3, self.field, base)
+			if self.notice:
+				stdscr.addstr(top + 14, left + 3, self.notice, curses.color_pair(2) | curses.A_BOLD)
+			foot = self.footer(True)
+			foot_x = left + (self.WIDTH - len(foot)) // 2
+			stdscr.addstr(top + 15, foot_x, foot, curses.A_REVERSE)
+			self.form.footer(foot_x, top + 15, foot)
+			stdscr.refresh()
+
+			key = EditorMouse.text_getch(stdscr)
+			if key == getattr(curses, "KEY_MOUSE", 409):
+				place = EditorMouse.text_click()
+				if not place or self.click(*place):
+					continue
+				_, label = self.form.click(*place)
+				key = {"ESC": 27, "ENTER": 10, "TAB": 9, "F3": curses.KEY_F0 + 3}.get(label, -1)
+			if key < 0:
+				continue
+			if key == curses.KEY_F0 + 3:
+				self.switch_pro_font()
+			elif key in keys:
+				if self.press(keys[key]):
+					return
+			elif key == 32: # Also kept at both ends of the name, where a typed one is cut off
+				self.notice = "" if self.field.insert_code(0x20) else f"The name is full ({self.field.limit} characters)."
+			else:
+				self.notice = ""
+				self.field.text_key(key)
+
+	def run_pygame(self, screen, font, char_w, char_h, letter_w):
+		"""Shows the window in Pygame. Returns False if the program is to close."""
+		behind = screen.copy()
+		keys = {
+			pygame.K_ESCAPE: "ESC", pygame.K_TAB: "TAB", pygame.K_RETURN: "ENTER", pygame.K_KP_ENTER: "ENTER", pygame.K_LEFT: "LEFT",
+			pygame.K_RIGHT: "RIGHT", pygame.K_UP: "UP", pygame.K_DOWN: "DOWN",
+		}
+		width, height = self.WIDTH * char_w, self.HEIGHT * char_h
+		left, top = char_w * 3, char_h * 7
+		white, pale = (255, 255, 255), (170, 255, 238)
+		while True:
+			self.form.start(left, left + width)
+			pygame.draw.rect(screen, (0, 0, 170), (left, top, width, height))
+			pygame.draw.rect(screen, white, (left, top, width, height), 2)
+			screen.blit(font.render(f" {self.heading()}", True, (255, 255, 85)), (left + char_w * 2, top + char_h // 2))
+			screen.blit(font.render("-" * ((width - char_w * 4) // letter_w), True, pale), (left + char_w * 2, top + char_h * 3 // 2))
+			self.grid = (left + char_w * 7, top + char_h * 5 // 2, char_w * 2, char_h + 2)
+			grid_x, grid_y, cell_w, cell_h = self.grid
+			for row, first in enumerate(self.ROWS):
+				screen.blit(font.render(f"${first:02X}", True, pale), (left + char_w * 2, grid_y + row * cell_h))
+				for column in range(32):
+					chosen = (row, column) == (self.row, self.column)
+					if chosen:
+						pygame.draw.rect(screen, white, (grid_x + column * cell_w, grid_y + row * cell_h, cell_w, cell_h))
+					if first + column not in self.BLOCKED:
+						PetsciiName.draw_pygame(screen, grid_x + column * cell_w + 2, grid_y + row * cell_h + 1, [first + column], (0, 0, 170) if chosen else white)
+			screen.blit(font.render(f" {self.note()}", True, pale), (left + char_w * 2, top + char_h * 10))
+			field_y = top + char_h * 12
+			pygame.draw.rect(screen, white, (left + char_w * 2, field_y, width - char_w * 4, char_h))
+			self.form.put_pygame(screen, font, 0, left + char_w * 2, field_y, f" {self.title:<10} : [ {self.field.show(self.field.limit)}] ", (0, 0, 0), letter_w, char_h, self.field, True)
+			self.draw_preview_pygame(screen, font, left + char_w * 2, top + char_h * 13 + 4, self.field, letter_w)
+			if self.notice:
+				screen.blit(font.render(f" {self.notice}", True, (255, 119, 119)), (left + char_w * 2, top + char_h * 14 + 6))
+			foot = self.footer(False)
+			foot_x = left + (width - len(foot) * letter_w) // 2
+			screen.blit(font.render(foot, True, (170, 255, 255)), (foot_x, top + char_h * 15 + 8))
+			self.form.footer(foot_x, top + char_h * 15 + 8, foot)
+			pygame.display.flip()
+			for event in pygame.event.get():
+				if event.type == pygame.QUIT:
+					pygame.event.post(event)
+					return False
+				if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1 and self.click(*event.pos):
+					continue
+				event, _ = self.form.read_pygame(event, letter_w, char_h)
+				if event.type != pygame.KEYDOWN:
+					continue
+				if event.key in keys:
+					if self.press(keys[event.key]):
+						screen.blit(behind, (0, 0))
+						return True
+				elif event.key == pygame.K_SPACE:
+					self.notice = "" if self.field.insert_code(0x20) else f"The name is full ({self.field.limit} characters)."
+				else:
+					self.notice = ""
+					self.field.pygame_key(event)
+			pygame.time.wait(15)
+
+	# --- How the name looks on a C64 ---
+	@staticmethod
+	def _shown(field):
+		return PetsciiName.to_bytes(field.text.strip(), field.limit).rstrip(b"\xa0")
+
+	@classmethod
+	def draw_preview_text(cls, stdscr, y, x, field, attr):
+		label = ' On the C64 :   "'
+		codes = cls._shown(field)
+		stdscr.addstr(y, x, label + " " * len(codes) + '"', attr)
+		PetsciiName.draw_text(stdscr, y, x + len(label), codes, attr | curses.A_BOLD)
+
+	@classmethod
+	def draw_preview_pygame(cls, screen, font, x, y, field, letter_w):
+		label = " On the C64 : "
+		screen.blit(font.render(label, True, (170, 255, 238)), (x, y))
+		PetsciiName.draw_pygame(screen, x + len(label) * letter_w, y, b'"' + cls._shown(field) + b'"', (255, 255, 255))
 
 # ----------------------------------------------------------------------------
 # MODULE: src/01_core/04_tuibameditorrenderer.py
@@ -7704,6 +8218,27 @@ class TUIController:
 					panel_dict["top_visible_row"] = panel_dict["highlight_index"] - (max_rows - 1) + 1
 
 	@staticmethod
+	def forget_old_anchor(*panels):
+		"""Forgets where a range selection starts once the panel shows another list, as the row number no longer fits."""
+		for panel in panels:
+			if panel.get("_sel_list") is not panel.get("file_list"):
+				panel["_sel_list"] = panel.get("file_list")
+				panel.pop("_sel_anchor", None)
+
+	@staticmethod
+	def select_range_to(panel, clicked_idx):
+		"""Right-click: selects from the last clicked file to this one. Like Shift+click, which many terminals keep for themselves."""
+		files = panel.get("file_list", [])
+		if not 0 <= clicked_idx < len(files):
+			return
+		anchor = panel.setdefault("_sel_anchor", panel.get("highlight_index", 0))
+		first, last = min(anchor, clicked_idx), max(anchor, clicked_idx)
+		for row, item in enumerate(files):
+			if item.get("name") not in ("..", "SYSTEM"):
+				item["selected"] = first <= row <= last
+		panel["highlight_index"] = clicked_idx
+
+	@staticmethod
 	def check_target_for_duplicate_filename(target_file_list, source_filename):
 		"""Automated name collision gatekeeper scanning target directories and virtual container 
 		disk images to intercept identical filename strings and prevent silent data overwrites.
@@ -7824,6 +8359,8 @@ class TUIDropDownMenu:
 				menu_items.append(" Validate Disk ")
 			if RenameEngine.can_rename_disk_header(true_panel):
 				menu_items.append(" Rename Disk / ID ")
+			if DirectoryOrder.can_reorder(true_panel):
+				menu_items.append(" Reorder Files ")
 			if ImageCreatorEngine.can_format_disk(true_panel):
 				menu_items.append(" Format Disk ")
 			if ViceEngine.enabled() and ViceEngine.mounted_disk(true_panel):
@@ -8065,6 +8602,7 @@ class TUIDropDownMenu:
 					"disable_file_delete_warning": curr_disable_del_warn,
 					"vice_support": curr_vice,
 					"vice_path": vice_path.strip(),
+					"petscii_pro_font": PetsciiPicker.uses_pro_font(),
 				}
 				ConfigurationManager.save_application_settings(saved_payload)
 				break
@@ -8848,6 +9386,8 @@ class D64FileSystemPlugin(BaseVFSHandler):
 			bam_mgr = BAMManager(self)
 			cur_t = int(vfs_meta_node.get("track", 0))
 			cur_s = int(vfs_meta_node.get("sector", 0))
+			if DirectoryLine.starts_in_system(self, vfs_meta_node): # A divider: there is nothing to free
+				cur_t = 0
 			GEOSEngine.free_linked_chains(self, bam_mgr, vfs_meta_node.get("raw_slot"))
 			visited = set()
 
@@ -9639,6 +10179,8 @@ class G64FileSystemPlugin(BaseVFSHandler):
 		bam_mgr = BAMManager(self)
 		cur_t = int(vfs_meta_node.get("track", 0))
 		cur_s = int(vfs_meta_node.get("sector", 0))
+		if DirectoryLine.starts_in_system(self, vfs_meta_node): # A divider: there is nothing to free
+			cur_t = 0
 		GEOSEngine.free_linked_chains(self, bam_mgr, vfs_meta_node.get("raw_slot"))
 		visited = set()
 
@@ -10225,6 +10767,8 @@ class D71FileSystemPlugin(BaseVFSHandler):
 		bam_mgr = BAMManager(self)
 		cur_t = int(vfs_meta_node.get("track", 0))
 		cur_s = int(vfs_meta_node.get("sector", 0))
+		if DirectoryLine.starts_in_system(self, vfs_meta_node): # A divider: there is nothing to free
+			cur_t = 0
 		GEOSEngine.free_linked_chains(self, bam_mgr, vfs_meta_node.get("raw_slot"))
 		visited = set()
 
@@ -11120,6 +11664,8 @@ class D81FileSystemPlugin(BaseVFSHandler):
 		bam_mgr = BAMManager(self, bam_track=dir_t)
 		cur_t = int(vfs_meta_node.get("track", 0))
 		cur_s = int(vfs_meta_node.get("sector", 0))
+		if DirectoryLine.starts_in_system(self, vfs_meta_node): # A divider: there is nothing to free
+			cur_t = 0
 		raw_slot = vfs_meta_node.get("raw_slot") or b""
 		is_cbm_part = bool(vfs_meta_node.get("is_1581_partition")) or (len(raw_slot) >= 1 and (raw_slot[0] & 0x0F) == 0x05)
 
@@ -14631,6 +15177,8 @@ class DNPFileSystemPlugin(BaseVFSHandler):
 		bam_mgr = BAMManager(self)
 		cur_t = int(vfs_meta_node.get("track", 0))
 		cur_s = int(vfs_meta_node.get("sector", 0))
+		if DirectoryLine.starts_in_system(self, vfs_meta_node): # A divider: there is nothing to free
+			cur_t = 0
 		GEOSEngine.free_linked_chains(self, bam_mgr, vfs_meta_node.get("raw_slot"))
 		visited = set()
 
@@ -15048,7 +15596,7 @@ class DNPNativeHandler(BaseContainerHandler):
 					t_lbl = "DIR"
 					s_lbl = "SUB-DIR"
 				else:
-					t_lbl = "PRG" if act_t == 0x02 else "SEQ" if act_t == 0x01 else "USR" if act_t == 0x03 else "REL" if act_t == 0x04 else "???"
+					t_lbl = "PRG" if act_t == 0x02 else "SEQ" if act_t == 0x01 else "USR" if act_t == 0x03 else "REL" if act_t == 0x04 else "DEL" if act_t == 0x00 else "???"
 					t_lbl = GEOSEngine.file_label(self, slot) or t_lbl
 					s_lbl = f"{b_cnt}B"
 					
@@ -16168,9 +16716,10 @@ def tui_rename_item_wizard(stdscr, app_state, target_side):
 
 	is_vfs = bool(panel.get("is_in_container") and panel.get("vfs_handler")) and not getattr(panel["vfs_handler"], "has_pc_names", False)
 	max_len = 16 if is_vfs else 48
+	raw_nm = RenameEngine.stored_name(panel) if is_vfs else None
 	form = FieldForm()
 	name_field = TextField(
-		(old_nm.replace("_", " ").lower() if is_vfs else old_nm)[:max_len], max_len, str.lower if is_vfs else None,
+		(old_nm if not is_vfs else PetsciiName.from_bytes(raw_nm) if raw_nm else old_nm.replace("_", " ").lower())[:max_len], max_len, str.lower if is_vfs else None,
 		lambda char: char not in '\\/:*?"<>|', wide=not is_vfs,
 	)
 	err_msg = ""
@@ -16194,7 +16743,9 @@ def tui_rename_item_wizard(stdscr, app_state, target_side):
 		form.put_text(stdscr, 0, sx + 3, sy + 4, f" New Name : [ {name_field.show(36)}] ", curses.color_pair(3), name_field, True)
 		if err_msg:
 			stdscr.addstr(sy + 6, sx + 3, f"{err_msg:<{box_w - 6}}"[:box_w - 6], curses.color_pair(2) | curses.A_BOLD)
-		footer = " [ENTER] Rename | [ESC] Cancel "
+		if is_vfs:
+			PetsciiPicker.draw_preview_text(stdscr, sy + 5, sx + 3, name_field, curses.color_pair(4))
+		footer = " [ENTER] Rename | [F2] PETSCII | [ESC] Cancel " if is_vfs else " [ENTER] Rename | [ESC] Cancel "
 		stdscr.addstr(sy + 8, sx + max(2, (box_w - len(footer)) // 2), footer, curses.A_REVERSE)
 		form.footer(sx + max(2, (box_w - len(footer)) // 2), sy + 8, footer)
 		stdscr.attroff(curses.color_pair(4))
@@ -16214,6 +16765,10 @@ def tui_rename_item_wizard(stdscr, app_state, target_side):
 				continue
 			app_state["command_buffer"] = msg
 			return True
+		elif k == curses.KEY_F0 + 2:
+			if is_vfs:
+				PetsciiPicker(name_field, "New Name").run_text(stdscr)
+				TUIRenderer.paint_complete_screen(stdscr, app_state)
 		else:
 			name_field.text_key(k)
 
@@ -16225,24 +16780,7 @@ def tui_rename_disk_wizard(stdscr, app_state, target_side, do_format=False):
 		return False
 	h = panel["vfs_handler"]
 	fmt = getattr(h, "format_type", "D64")
-	cur_lbl, cur_id = "DISK LABEL", ("81" if fmt == "D81" else "2A")
-	try:
-		if fmt in ("D64", "G64", "D71"):
-			hdr = h.read_virtual_sector(18, 0)
-			cur_lbl = PETSCIIDecoder.decode_name(hdr[144:160]).replace("_", " ").rstrip()
-			cur_id = PETSCIIDecoder.decode_name(hdr[162:164]).strip().upper() or "2A"
-		elif fmt == "D81":
-			hdr = h.read_virtual_sector(int(getattr(h, "current_dir_track", 40)), 0)
-			cur_lbl = PETSCIIDecoder.decode_name(hdr[4:20]).replace("_", " ").rstrip()
-			cur_id = PETSCIIDecoder.decode_name(hdr[22:24]).strip().upper() or "81"
-		elif fmt == "DNP":
-			inner = getattr(h, "dnp_h", h)
-			hdr = h.read_virtual_sector(int(getattr(inner, "current_track", 1)), int(getattr(inner, "current_sector", 1)))
-			cur_lbl = PETSCIIDecoder.decode_name(hdr[4:20]).replace("_", " ").rstrip()
-			cur_id = PETSCIIDecoder.decode_name(hdr[22:24]).strip().upper() or "1H"
-	except Exception:
-		pass
-
+	cur_lbl, cur_id = RenameEngine.stored_header(h)
 	form = FieldForm()
 	fields = (TextField(cur_lbl[:16], 16, str.lower), TextField(cur_id[:2], 2, str.upper))
 	fld = 0
@@ -16265,7 +16803,8 @@ def tui_rename_disk_wizard(stdscr, app_state, target_side, do_format=False):
 		r1 = f" Disk ID    (2 max) : [ {fields[1].show(2)}] "
 		form.put_text(stdscr, 0, sx + 3, sy + 4, r0, curses.color_pair(3) if fld == 0 else curses.color_pair(4), fields[0], fld == 0)
 		form.put_text(stdscr, 1, sx + 3, sy + 6, r1, curses.color_pair(3) if fld == 1 else curses.color_pair(4), fields[1], fld == 1)
-		footer = f" [UP/DN] Field | [ENTER] {'Format' if do_format else 'Save'} | [ESC] Cancel "
+		PetsciiPicker.draw_preview_text(stdscr, sy + 8, sx + 3, fields[fld], curses.color_pair(4))
+		footer = f" [UP/DN] Field | [ENTER] {'Format' if do_format else 'Save'} | [F2] PETSCII | [ESC] Cancel "
 		stdscr.addstr(sy + 10, sx + max(2, (box_w - len(footer)) // 2), footer, curses.A_REVERSE)
 		form.footer(sx + max(2, (box_w - len(footer)) // 2), sy + 10, footer)
 		stdscr.attroff(curses.color_pair(4))
@@ -16279,6 +16818,9 @@ def tui_rename_disk_wizard(stdscr, app_state, target_side, do_format=False):
 		if k == 27:
 			app_state["command_buffer"] = "Format Disk cancelled." if do_format else "Disk header rename cancelled."
 			return False
+		elif k == curses.KEY_F0 + 2:
+			PetsciiPicker(fields[fld], ("Disk Label", "Disk ID")[fld]).run_text(stdscr)
+			TUIRenderer.paint_complete_screen(stdscr, app_state)
 		elif k in (curses.KEY_UP, curses.KEY_DOWN, 9):
 			fld = 1 - fld
 		elif k in (10, 13):
@@ -16940,6 +17482,7 @@ def main_orchestration_loop(stdscr):
 				stdscr.timeout(-1)
 			else:
 				stdscr.timeout(100)
+		TUIController.forget_old_anchor(app_state["left"], app_state["right"])
 		win_shift_click = None
 		if os.name == "nt" and app_state.get("menu_mode") == "PANELS":
 			try:
@@ -17052,6 +17595,20 @@ def main_orchestration_loop(stdscr):
 						for _ in range(3):
 							TUIController.process_scrolling_movement(app_state[wheel_side], direction, (max_r, max_c))
 						continue
+
+					# Right-click selects a range of files
+					right_click_mask = 0
+					for button_name in ("BUTTON3_PRESSED", "BUTTON3_CLICKED", "BUTTON3_DOUBLE_CLICKED"):
+						right_click_mask |= getattr(curses, button_name, 0)
+					if bstate & right_click_mask:
+						if app_state.get("menu_mode") == "PANELS" and 4 <= my < max_r - 4:
+							clicked_side = "left" if mx < mid_c else "right"
+							app_state["active_side"] = clicked_side
+							p_dict = app_state[clicked_side]
+							start_y = 5 if (p_dict["current_path"].startswith("VFS://") and p_dict.get("disk_label_msg")) else 4
+							if my >= start_y:
+								TUIController.select_range_to(p_dict, p_dict.get("top_visible_row", 0) + my - start_y)
+						continue
 					left_click_mask = (
 						getattr(curses, "BUTTON1_PRESSED", 0x0002)
 						| getattr(curses, "BUTTON1_CLICKED", 0x0004)
@@ -17076,7 +17633,7 @@ def main_orchestration_loop(stdscr):
 						m_hdr = app_state.get("active_menu_header_idx", 0)
 						menu_cols = {0: 2, 1: 10, 2: 18, 3: 29, 4: 40}
 						sx = menu_cols.get(m_hdr, 2)
-						if sx <= mx <= sx + 54 and 2 <= my <= 14:
+						if sx <= mx <= sx + 54 and 2 <= my < 2 + len(TUIDropDownMenu.build_menu_items(m_hdr, app_state)):
 							app_state["active_menu_item_idx"] = my - 2
 							key_stroke = 10	 # Trigger Enter on the clicked dropdown item
 						else:
@@ -17779,6 +18336,11 @@ def main_orchestration_loop(stdscr):
 						target_side = "left" if m_idx == 0 else "right"
 						app_state["menu_mode"] = "PANELS"
 						tui_rename_disk_wizard(stdscr, app_state, target_side)
+						continue
+					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Reorder Files" in items[i_idx]:
+						app_state["menu_mode"] = "PANELS"
+						order = DirectoryOrder(app_state["left" if m_idx == 0 else "right"])
+						app_state["command_buffer"] = order.run_text(stdscr, lambda text: tui_confirm_delete(stdscr, text))
 						continue
 					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Format Disk" in items[i_idx]:
 						app_state["menu_mode"] = "PANELS"
@@ -18760,7 +19322,7 @@ class FileCopyEngine:
 		return False
 
 	@staticmethod
-	def _replacement_fits(handler, name, data, as_geos):
+	def _replacement_fits(handler, name, data, as_geos, old_meta=None):
 		"""True if data fits on the disk once the file with that name is gone. Checked before deleting the old one."""
 		blocks = lambda size: max(1, (size + 253) // 254)
 		needed = RELEngine.blocks_needed(handler, data) if isinstance(data, RELData) else blocks(len(data))
@@ -18770,7 +19332,7 @@ class FileCopyEngine:
 			needed = 1 + (1 + sum(blocks(len(rec)) for _, rec in payload if rec is not None) if is_vlir else blocks(len(payload)))
 		old = 0
 		for item in handler.file_list:
-			if item.get("name", "").replace("_", " ").rstrip().upper() == name.replace("_", " ").rstrip().upper():
+			if item.get("vfs_meta") == old_meta if old_meta else item.get("name", "").replace("_", " ").rstrip().upper() == name.replace("_", " ").rstrip().upper():
 				old = int(re.sub(r"\D", "", str(item.get("size_display", ""))) or 0)
 				break
 		bam = BAMManager(handler, bam_track=getattr(handler, "current_dir_track", getattr(handler, "default_dir_track", 18)))
@@ -18795,6 +19357,8 @@ class FileCopyEngine:
 		blocked, reason = FileCopyEngine.is_unsupported_file(item)
 		if blocked:
 			return None, None, f"SKIPPED '{name}': {reason}"
+		if DirectoryLine.is_item(handler, item):
+			return None, None, f"SKIPPED '{name}': it is only a line in the directory."
 		geos_label = FileCopyEngine.get_geos_label(handler, item)
 		try:
 			if geos_label and not vfs_meta.get("is_geos"):
@@ -18948,6 +19512,12 @@ class FileCopyEngine:
 
 			vfs_meta = item.get("vfs_meta") or {}
 			src_full_path = os.path.join(src_panel.get("current_path", ""), item_name)
+			if src_is_vfs and dst_is_vfs and DirectoryLine.is_item(src_handler, item):
+				ok, last_status = DirectoryLine.copy_to(dst_handler, bytes(vfs_meta["raw_slot"]))
+				copied_count += ok
+				if not ok and last_status.startswith("ERROR"):
+					break
+				continue
 			raw_bytes, src_ftype, problem = FileCopyEngine._read_source(src_panel, item, default_type, damaged)
 			if raw_bytes is None:
 				last_status = problem or last_status
@@ -18965,7 +19535,12 @@ class FileCopyEngine:
 				else:
 					cbm_name, cbm_type = FileCopyEngine.sanitize_for_cbm_vfs(item_name, respect_ext, default_type)
 
-				dup_check = dst_handler.check_target_for_duplicate_filename(cbm_name, force_replace=False)
+				# From disk to disk a name keeps its exact bytes. GEOS files keep theirs by themselves
+				exact = None
+				if src_ftype not in ("GSEQ", "VLIR") and all(getattr(disk, "format_type", "") in DirectoryLine.FORMATS for disk in (src_handler, dst_handler)):
+					exact = bytes(vfs_meta.get("raw_slot") or b"")[3:19]
+					exact = exact if len(exact) == 16 and exact.strip(b"\x00\x20\xA0") else None
+				dup_check = dst_handler.check_target_for_duplicate_filename(cbm_name, force_replace=False, raw_name=exact)
 				if dup_check.get("is_directory"):
 					last_status = f"SKIPPED '{cbm_name}': a directory with that name already exists."
 					continue
@@ -18982,10 +19557,11 @@ class FileCopyEngine:
 						if problem:
 							last_status = f"ERROR: {problem} The old file was kept."
 							break
-						if not FileCopyEngine._replacement_fits(dst_handler, cbm_name, raw_bytes, src_ftype in ("GSEQ", "VLIR")):
+						if not FileCopyEngine._replacement_fits(dst_handler, cbm_name, raw_bytes, src_ftype in ("GSEQ", "VLIR"), dup_check.get("meta")):
 							last_status = f"ERROR: Not enough room to replace '{cbm_name}'. The old file was kept."
 							break
-						dst_handler.check_target_for_duplicate_filename(cbm_name, force_replace=True)
+						dst_handler.check_target_for_duplicate_filename(cbm_name, force_replace=True, raw_name=exact)
+				used = DirectoryLine.places(dst_handler, True) if exact else []
 
 				if src_ftype in ("GSEQ", "VLIR") and hasattr(dst_handler, "write_geos_file"):
 					do_conv = (geos_convert_choice == "CONVERT")
@@ -18997,6 +19573,8 @@ class FileCopyEngine:
 				last_status = msg
 				if ok:
 					copied_count += 1
+					if exact:
+						DirectoryLine.set_name(dst_handler, used, exact)
 				else:
 					break
 			else:
@@ -19340,12 +19918,8 @@ class ImageCreatorEngine:
 
 	@staticmethod
 	def _petscii_pad(text, length=16, pad_byte=0xA0):
-		clean = str(text or "").upper()[:length]
-		out = bytearray([pad_byte] * length)
-		for i, ch in enumerate(clean):
-			code = ord(ch)
-			out[i] = code if 32 <= code <= 126 else 0x3F
-		return out
+		text = str(text or "").upper()[:length]
+		return bytearray(PetsciiName.to_bytes(text, len(text)).ljust(length, bytes([pad_byte])))
 
 	@classmethod
 	def can_format_disk(cls, panel):
@@ -19377,7 +19951,7 @@ class ImageCreatorEngine:
 			new_bytes = {"D64": cls.build_d64_bytes, "G64": cls.build_g64_bytes, "D71": cls.build_d71_bytes, "D81": cls.build_d81_bytes}[fmt](lbl, did)
 		if DiskCopyEngine._commit_and_reload_target(h, panel, new_bytes) is False:
 			return False, "ERROR: The formatted disk could not be saved."
-		return True, f"SUCCESS: Formatted {fmt} disk '{lbl}' (ID: {did})."
+		return True, f"SUCCESS: Formatted {fmt} disk '{PetsciiName.plain(lbl)}' (ID: {PetsciiName.plain(did)})."
 
 	@staticmethod
 	def _d64_sector_offset(track, sector):
@@ -20646,7 +21220,9 @@ class FileInfoEngine:
 				and int(vfs_meta.get("dir_offset", -1)) >= 2
 			)
 
-			if not is_dir and handler:
+			if handler and DirectoryLine.is_item(handler, item):
+				can_trace_chain = False # A divider has no data of its own
+			elif not is_dir and handler:
 				try:
 					raw_bytes = handler.extract_file_bytes(vfs_meta) or b""
 					byte_size = len(raw_bytes)
@@ -22268,21 +22844,56 @@ class RenameEngine:
 
 	@staticmethod
 	def _encode_petscii_16(text_str):
-		clean = str(text_str or "").strip().upper()[:16]
-		out = bytearray([0xA0] * 16)
-		for i, ch in enumerate(clean):
-			c = ord(ch)
-			out[i] = c if 32 <= c <= 126 else 0x3F
-		return bytes(out)
+		return PetsciiName.to_bytes(str(text_str or "").strip())
 
 	@staticmethod
 	def _encode_petscii_2(id_str, fallback="2A"):
-		clean = (str(id_str or "").strip().upper() or fallback)[:2]
-		out = bytearray([0xA0, 0xA0])
-		for i, ch in enumerate(clean):
-			c = ord(ch)
-			out[i] = c if 32 <= c <= 126 else 0x3F
-		return bytes(out)
+		return PetsciiName.to_bytes(str(id_str or "").strip() or fallback, 2)
+
+	@staticmethod
+	def _partition_slot(h, part_info):
+		"""Returns where the entry of a CMD partition is in the partition table, or -1."""
+		pt_base, max_secs, _, _ = CMDPartitionManager._get_table_geometry(h)
+		target_lba = int(part_info.get("start_lba", -1))
+		for slot in range(1, max_secs * 8): # Slot 0 is the SYSTEM partition
+			off = pt_base + slot * 32
+			if off + 32 <= len(h.payload) and h.payload[off + 2] != 0x00 and int.from_bytes(h.payload[off + 21 : off + 24], "big") == target_lba:
+				return off
+		return -1
+
+	@classmethod
+	def stored_name(cls, panel):
+		"""Returns the exact bytes of the highlighted name on a Commodore disk, or None."""
+		h, item = panel.get("vfs_handler"), panel["file_list"][panel.get("highlight_index", 0)]
+		try:
+			if getattr(h, "format_type", "") in ("D2M", "D4M", "DHD"):
+				off = cls._partition_slot(h, h.partitions_registry[int(item.get("sector", -1))])
+				return bytes(h.payload[off + 5 : off + 21]) if off >= 0 else None
+			meta = item.get("vfs_meta") or {}
+			d_t, d_off = int(meta.get("dir_track", 0)), int(meta.get("dir_offset", -1))
+			if d_t and d_off >= 2:
+				raw = bytes(h.read_virtual_sector(d_t, int(meta.get("dir_sector", 0))))[d_off + 3 : d_off + 19]
+				return raw if len(raw) == 16 else None
+		except Exception:
+			pass
+		return None
+
+	@classmethod
+	def stored_header(cls, h):
+		"""Returns (disk name, ID) as text that keeps their exact bytes."""
+		fmt = getattr(h, "format_type", "D64")
+		try:
+			if fmt == "D81":
+				hdr, at = h.read_virtual_sector(int(getattr(h, "current_dir_track", 40)), 0), 4
+			elif fmt == "DNP":
+				inner = getattr(h, "dnp_h", h)
+				hdr, at = h.read_virtual_sector(int(getattr(inner, "current_track", 1)), int(getattr(inner, "current_sector", 1))), 4
+			else:
+				hdr, at = h.read_virtual_sector(18, 0), 144
+			label, disk_id = PetsciiName.from_bytes(hdr[at : at + 16]), PetsciiName.from_bytes(hdr[at + 18 : at + 20]).upper()
+		except Exception:
+			label, disk_id = "disk label", ""
+		return label, disk_id or {"D81": "81", "DNP": "1H"}.get(fmt, "2A")
 
 	@classmethod
 	def rename_selected_item(cls, panel, new_name_raw):
@@ -22327,7 +22938,7 @@ class RenameEngine:
 			FileCopyEngine._refresh_panel_view(panel)
 			return result
 		pet16 = cls._encode_petscii_16(new_clean)
-		disp_new = new_clean.upper()[:16]
+		disp_new = PetsciiName.plain(new_clean.upper()[:16])
 
 		# --- CASE A: CMD Partition Table Entry (D2M / D4M / DHD) ---
 		if fmt in ("D2M", "D4M", "DHD"):
@@ -22338,27 +22949,9 @@ class RenameEngine:
 			if part_info.get("type_flag") == 0xFF or part_info.get("name") == "SYSTEM":
 				return False, "LOCKOUT: Cannot rename the SYSTEM partition."
 
-			pt_base, max_secs, _, _ = CMDPartitionManager._get_table_geometry(h)
 			if isinstance(h.payload, bytes):
 				h.payload = bytearray(h.payload)
-
-			target_lba = int(part_info.get("start_lba", -1))
-			found_off = -1
-			for sec_i in range(max_secs):
-				for slot_i in range(8):
-					if sec_i == 0 and slot_i == 0:
-						continue
-					off = pt_base + (sec_i * 256) + (slot_i * 32)
-					if off + 32 > len(h.payload):
-						continue
-					p_type = h.payload[off + 2]
-					s_lba = (h.payload[off + 21] << 16) | (h.payload[off + 22] << 8) | h.payload[off + 23]
-					if p_type != 0x00 and s_lba == target_lba:
-						found_off = off
-						break
-				if found_off != -1:
-					break
-
+			found_off = cls._partition_slot(h, part_info)
 			if found_off == -1:
 				return False, f"ERROR: Could not locate '{old_name}' in partition table."
 
@@ -22457,7 +23050,7 @@ class RenameEngine:
 			h.mount()
 		FileCopyEngine._refresh_panel_view(panel)
 		panel["disk_label_msg"] = getattr(h, "disk_label_msg", panel.get("disk_label_msg", ""))
-		return True, f"SUCCESS: Updated {fmt} header to '{str(new_label).strip().upper()[:16]}' (ID: {str(new_id).strip().upper()[:2]})."
+		return True, f"SUCCESS: Updated {fmt} header to '{PetsciiName.plain(str(new_label).strip().upper()[:16])}' (ID: {PetsciiName.plain(str(new_id).strip().upper()[:2])})."
 
 # ----------------------------------------------------------------------------
 # MODULE: src/07_app_runtime/11_archive_create_engine.py
@@ -22640,6 +23233,8 @@ class ArchiveCreateEngine:
 			name = item.get("name", "")
 			if progress_fn:
 				progress_fn(index + 1, len(items), name)
+			if handler and DirectoryLine.is_item(handler, item):
+				continue
 			geos = FileCopyEngine.get_geos_label(handler, item) if handler else None
 			try:
 				if handler is None:
@@ -22683,6 +23278,8 @@ class ArchiveCreateEngine:
 				raise ValueError(f"Two files would both be named '{PETSCIIDecoder.decode_name(raw_name)}' in the archive. Rename one first.")
 			seen.add(raw_name)
 			out.append((raw_name, letter, data if letter == "R" else bytes(data)))
+		if items and not out:
+			raise ValueError("Only dividing lines are selected. There is no file to pack.")
 		return out
 
 	# ------------------------------------------------------------------ packing methods
@@ -26185,6 +26782,388 @@ def tui_recovery_dialog(stdscr, app_state, side):
 		elif k in names or 32 <= k < 127:
 			dialog.press(names.get(k) or chr(k).upper())
 	stdscr.erase()
+
+# ----------------------------------------------------------------------------
+# MODULE: src/07_app_runtime/16_directory_order.py
+# ----------------------------------------------------------------------------
+
+class DirectoryOrder:
+	"""Changes the order of the files in a directory. Both screen modes use it.
+
+	The disk is only written when the user saves. The entries then trade places, and nothing else on the disk moves.
+	Dividers can be added and removed as well. See DirectoryLine for what they are.
+	"""
+	TYPES = {0: "DEL", 1: "SEQ", 2: "PRG", 3: "USR", 4: "REL", 5: "CBM", 6: "DIR"}
+	WIDTH = 74
+
+	def __init__(self, panel):
+		self.panel, self.handler = panel, panel["vfs_handler"]
+		self.places, self.entries = DirectoryLine.places(self.handler, True), []
+		for track, sector, offset in self.places:
+			self.entries.append(self._sector(track, sector)[offset : offset + 30])
+		self.before = list(self.entries)
+		self.system, self.capacity = DirectoryLine.system_sectors(self.handler), DirectoryLine.capacity(self.handler)
+		self.at = self.top = 0
+		names = [item.get("vfs_meta") or {} for item in panel["file_list"][panel.get("highlight_index", 0) :][:1]]
+		if names and names[0].get("dir_offset") is not None:
+			here = (names[0].get("dir_track"), names[0].get("dir_sector"), names[0].get("dir_offset"))
+			self.at = self.places.index(here) if here in self.places else 0
+		self.carried = self.dragging = False
+		self.notice = ""
+		self.area, self.feet, self.visible = (0, 0, 1, 1), [], 10
+
+	# --- The directory on the disk ---
+	def _sector(self, track, sector):
+		return bytes(self.handler.read_virtual_sector(track, sector))
+
+	@classmethod
+	def can_reorder(cls, panel):
+		if not RenameEngine.can_rename_disk_header(panel) or getattr(panel["vfs_handler"], "format_type", "") not in DirectoryLine.FORMATS:
+			return False
+		return sum((item.get("vfs_meta") or {}).get("dir_offset") is not None for item in panel.get("file_list", [])) > 0
+
+	@property
+	def changed(self):
+		return self.entries != self.before
+
+	def save(self):
+		"""Writes the new order. Returns (done, message)."""
+		if DiskValidatorEngine.is_cut_short(self.handler):
+			return False, "ERROR: This image is cut short. Nothing was changed."
+		now = [self._sector(track, sector)[offset : offset + 30] for track, sector, offset in DirectoryLine.places(self.handler, True)]
+		if now != self.before:
+			return False, "ERROR: The directory changed in the meantime. Nothing was changed."
+		try:
+			done, message = DirectoryLine.saving_once(self.handler, self._write)
+		finally:
+			FileCopyEngine._refresh_panel_view(self.panel)
+		if done:
+			self.before, self.capacity = list(self.entries), DirectoryLine.capacity(self.handler)
+			self.system = DirectoryLine.system_sectors(self.handler)
+		return done, message
+
+	def _write(self):
+		handler, sectors = self.handler, {}
+		extra = len(self.entries) - len(self.places)
+		while len(DirectoryLine.places(handler, False)) < extra:
+			if not DirectoryLine.grow(handler):
+				return False, "ERROR: Max file names reached. The new order was not saved."
+		# New entries use places that are free. Those that are left over after removing some are emptied
+		taken = set(self.places) | set(DirectoryLine.places(handler, False)[: max(0, extra)])
+		chain = DirectoryLine.chain(handler)
+		places = sorted(taken, key=lambda place: (chain.index(place[:2]), place[2]))
+		for at, (track, sector, offset) in enumerate(places):
+			data = sectors.setdefault((track, sector), bytearray(self._sector(track, sector)))
+			data[offset : offset + 30] = self.entries[at] if at < len(self.entries) else bytes(30)
+		# A folder on a native partition notes where its own entry is
+		if getattr(handler, "format_type", "") == "DNP":
+			old_places = {}
+			for place, entry in zip(self.places, self.before):
+				old_places.setdefault(entry, []).append(place)
+			for place, entry in zip(places, self.entries):
+				if entry[0] & 0x0F != 6:
+					continue
+				old_place = old_places[entry].pop(0)
+				if place == old_place:
+					continue
+				head = (entry[1], entry[2])
+				data = sectors.setdefault(head, bytearray(self._sector(*head)))
+				if tuple(data[36:39]) == old_place:
+					data[36:39] = bytes(place)
+		for (track, sector), data in sectors.items():
+			if bytes(data) != self._sector(track, sector) and handler.write_virtual_sector(track, sector, bytes(data)) is False:
+				return False, f"ERROR: Track {track}, sector {sector} could not be written."
+		self.places = places[: len(self.entries)]
+		return True, "SUCCESS: The new order of the files was saved."
+
+	# --- Changing the order ---
+	def move_to(self, index):
+		"""Moves the chosen file to this place."""
+		index = max(0, min(len(self.entries) - 1, index))
+		self.entries.insert(index, self.entries.pop(self.at))
+		self.at = index
+
+	@staticmethod
+	def sort_key(entry):
+		"""Alphabetical, without regard to upper and lower case. Digits come before letters, graphics after them."""
+		name = entry[3:19].split(b"\xa0")[0]
+		return bytes(code - 0x80 if 0xC1 <= code <= 0xDA else code - 0x20 if 0x61 <= code <= 0x7A else code for code in name)
+
+	def is_divider(self, entry):
+		return DirectoryLine.is_line(entry, self.system)
+
+	def sort(self, backwards=False):
+		"""Dividers stay where they are, and the files between two of them are sorted on their own."""
+		chosen, out, group = self.entries[self.at], [], []
+		for entry in self.entries:
+			if self.is_divider(entry):
+				out += sorted(group, key=self.sort_key, reverse=backwards) + [entry]
+				group = []
+			else:
+				group.append(entry)
+		self.entries = out + sorted(group, key=self.sort_key, reverse=backwards)
+		self.at = next(at for at, entry in enumerate(self.entries) if entry is chosen)
+
+	def add_divider(self, name=DirectoryLine.DASHES):
+		"""Puts a line above the chosen file."""
+		self.carried = False
+		if len(self.entries) >= self.capacity:
+			self.notice = f"The directory is full ({self.capacity} entries)."
+			return
+		self.entries.insert(self.at, DirectoryLine.make(self.handler, name))
+		self.notice = "Divider added. Move it like a file. Not saved yet."
+
+	def remove_divider(self):
+		self.carried = False
+		if not self.is_divider(self.entries[self.at]):
+			self.notice = "This is a file. Only dividers can be removed here."
+		elif len(self.entries) == 1:
+			self.notice = "The last entry cannot be removed here."
+		else:
+			del self.entries[self.at]
+			self.at = min(self.at, len(self.entries) - 1)
+			self.notice = "Divider removed. Not saved yet."
+
+	def own_divider(self, show):
+		"""Asks for the text of a divider. show(picker) opens the window."""
+		if len(self.entries) >= self.capacity:
+			self.add_divider()
+			return
+		field = TextField("", 16)
+		picker = PetsciiPicker(field, "Divider")
+		picker.notice = "One character fills the whole line. You can also type a text."
+		show(picker)
+		name = PetsciiName.to_bytes(field.text, 16).rstrip(b"\xa0")
+		if name:
+			self.add_divider(name * 16 if len(name) == 1 else name)
+
+	def press(self, name):
+		"""Handles a key by name. Returns SAVE or EXIT when the caller has to do something."""
+		self.notice, last = "", len(self.entries) - 1
+		go = {"UP": self.at - 1, "DOWN": self.at + 1, "PGUP": self.at - self.visible, "PGDN": self.at + self.visible, "HOME": 0, "END": last}
+		if name in go:
+			if self.carried:
+				self.move_to(go[name])
+			else:
+				self.at = max(0, min(last, go[name]))
+		elif name in ("SPACE", "ENTER"):
+			self.carried = not self.carried
+		elif name in ("U", "N"):
+			self.move_to(self.at + (1 if name == "N" else -1))
+		elif name == "D":
+			self.add_divider()
+		elif name == "X":
+			self.remove_divider()
+		elif name in ("S", "Z"):
+			self.carried = False
+			self.sort(name == "Z")
+			groups = " between the dividers" if any(map(self.is_divider, self.entries)) else ""
+			self.notice = f"Sorted from {'Z to A' if name == 'Z' else 'A to Z'}{groups}. Not saved yet."
+		elif name == "R":
+			self.entries, self.carried = list(self.before), False
+			self.at = min(self.at, len(self.entries) - 1)
+			self.notice = "Back to the order on the disk."
+		elif name == "TAB":
+			PetsciiPicker.lowercase = not PetsciiPicker.lowercase
+		elif name == "W":
+			self.carried = False
+			return "SAVE"
+		elif name in ("ESC", "Q"):
+			if self.carried:
+				self.carried = False
+			else:
+				return "EXIT"
+		return None
+
+	def row_at(self, x, y, clamp=False):
+		"""Returns the entry at a place on the screen. With clamp also just above or below the list, to scroll."""
+		left, top, width, height = self.area
+		row = int((y - top) // height)
+		if clamp:
+			return max(0, min(len(self.entries) - 1, self.top + max(-1, min(self.visible, row))))
+		inside = left <= x < left + width and 0 <= row < min(self.visible, len(self.entries) - self.top)
+		return self.top + row if inside else None
+
+	def mouse(self, kind, x, y):
+		"""Dragging moves a file, the wheel scrolls. Returns the key named in a clicked option, or None."""
+		if kind in ("wheel_up", "wheel_down"):
+			for _ in range(3):
+				self.press("UP" if kind == "wheel_up" else "DOWN")
+		elif kind == "press":
+			row = self.row_at(x, y)
+			if row is not None:
+				self.notice = ""
+				if self.carried:
+					self.move_to(row)
+					self.carried = False
+				else:
+					self.at, self.dragging = row, True
+				return None
+			for left, top, text, letter_w, char_h in self.feet:
+				if top <= y < top + char_h:
+					return EditorMouse.label_key(text, (x - left) // letter_w)
+		elif self.dragging:
+			self.move_to(self.row_at(x, y, True))
+			if kind == "release":
+				self.dragging = False
+		return None
+
+	# --- What is shown ---
+	def scroll(self, visible):
+		self.visible = visible
+		self.top = max(self.at - visible + 1, min(self.top, self.at))
+		self.top = max(0, min(self.top, len(self.entries) - visible))
+
+	def heading(self):
+		return f"REORDER FILES - {self.at + 1} of {len(self.entries)}{' - not saved yet' if self.changed else ''}"
+
+	def footers(self, text_mode):
+		charset = "Uppercase" if PetsciiPicker.lowercase else "Lowercase"
+		font = f" | [F3] {'Normal Font' if PetsciiPicker.uses_pro_font() else 'Pro Mono Font'}" if text_mode else ""
+		return (
+			f" [SPACE] {'Drop' if self.carried else 'Pick Up'} | [U] Up | [N] Down | [S] Sort A-Z | [Z] Sort Z-A ",
+			" [D] Divider | [SHIFT+D] Own Divider | [X] Remove Divider ",
+			f" [W] Save | [R] Reset | [TAB] {charset}{font} | [ESC] Exit ",
+		)
+
+	def status(self):
+		if self.notice:
+			return self.notice
+		return "Arrows move this file. SPACE puts it down." if self.carried else "Drag a file with the mouse, or pick it up and move it."
+
+	def row_parts(self, index):
+		"""Returns (text before the name, name as PETSCII codes, text behind it)."""
+		entry = self.entries[index]
+		kind = GEOSEngine.file_label(self.handler, entry) or self.TYPES.get(entry[0] & 0x0F, "???")
+		kind = ("" if entry[0] & 0x80 else "*") + kind + ("<" if entry[0] & 0x40 else "")
+		blocks = int.from_bytes(entry[28:30], "little")
+		mark = ">" if index == self.at and self.carried else " "
+		return f" {mark}{index + 1:>4}  {blocks:>5}  \"", entry[3:19].rstrip(b"\xa0"), f'"{kind:>24}'
+
+	def run_text(self, stdscr, ask):
+		"""Shows the mode in text mode until the user leaves it. ask(text) returns True for Yes. Returns a message."""
+		keys = {
+			27: "ESC", 9: "TAB", 10: "ENTER", 13: "ENTER", 32: "SPACE", curses.KEY_ENTER: "ENTER", curses.KEY_UP: "UP", curses.KEY_DOWN: "DOWN",
+			curses.KEY_PPAGE: "PGUP", curses.KEY_NPAGE: "PGDN", curses.KEY_HOME: "HOME", curses.KEY_END: "END", curses.KEY_F0 + 3: "F3",
+		}
+		message = "The order of the files was not changed."
+		EditorMouse.set_text_mouse(True)
+		try:
+			while True:
+				max_y, max_x = stdscr.getmaxyx()
+				left, height = max(0, (max_x - self.WIDTH) // 2), max_y - 2
+				base, bright = curses.color_pair(4), curses.color_pair(4) | curses.A_BOLD
+				self.scroll(max(1, height - 9))
+				self.area, self.feet = (left + 1, 4, self.WIDTH - 2, 1), []
+				for row in range(height):
+					edge = row in (0, height - 1)
+					stdscr.addstr(1 + row, left, ("+" + "-" * (self.WIDTH - 2) + "+") if edge else ("|" + " " * (self.WIDTH - 2) + "|"), base)
+				stdscr.addstr(2, left + 3, self.heading(), bright)
+				stdscr.addstr(3, left + 2, "-" * (self.WIDTH - 4), base)
+				for row, index in enumerate(range(self.top, min(len(self.entries), self.top + self.visible))):
+					before, codes, behind = self.row_parts(index)
+					look = curses.color_pair(3) | (curses.A_BOLD if self.carried else 0) if index == self.at else base
+					stdscr.addstr(4 + row, left + 2, f"{before}{' ' * len(codes)}{behind[:1]}{' ' * (16 - len(codes))}{behind[1:]}".ljust(self.WIDTH - 4), look)
+					PetsciiName.draw_text(stdscr, 4 + row, left + 2 + len(before), codes, look)
+				stdscr.addstr(height - 4, left + 3, self.status()[: self.WIDTH - 6], bright)
+				for row, foot in enumerate(self.footers(True)):
+					foot_x = left + (self.WIDTH - len(foot)) // 2
+					stdscr.addstr(height - 3 + row, foot_x, foot, curses.A_REVERSE)
+					self.feet.append((foot_x, height - 3 + row, foot, 1, 1))
+				stdscr.refresh()
+
+				key, name = EditorMouse.text_getch(stdscr), None
+				if key == getattr(curses, "KEY_MOUSE", 409):
+					try:
+						_, x, y, _, state = curses.getmouse()
+					except Exception:
+						continue
+					for kind in EditorMouse.text_kinds(state):
+						name = self.mouse(kind, x, y) or name
+				elif key in keys:
+					name = keys[key]
+				elif 32 < key < 127:
+					name = "SHIFT+D" if key == ord("D") else chr(key).upper()
+				if name == "F3":
+					PetsciiPicker.switch_pro_font()
+				elif name == "SHIFT+D":
+					self.own_divider(lambda picker: picker.run_text(stdscr))
+				what = self.press(name) if name else None
+				if what == "SAVE" and self.changed:
+					done, message = self.save()
+					self.notice = message
+				elif what == "SAVE":
+					self.notice = "There is nothing to save."
+				elif what == "EXIT" and (not self.changed or ask("Warning: the new order is not saved yet. Leave without saving it?")):
+					return message
+		finally:
+			EditorMouse.set_text_mouse(False)
+
+	def run_pygame(self, screen, font, char_w, char_h, letter_w, ask):
+		"""The same in Pygame."""
+		keys = {
+			pygame.K_ESCAPE: "ESC", pygame.K_TAB: "TAB", pygame.K_RETURN: "ENTER", pygame.K_KP_ENTER: "ENTER", pygame.K_SPACE: "SPACE", pygame.K_UP: "UP",
+			pygame.K_DOWN: "DOWN", pygame.K_PAGEUP: "PGUP", pygame.K_PAGEDOWN: "PGDN", pygame.K_HOME: "HOME", pygame.K_END: "END",
+		}
+		message = "The order of the files was not changed."
+		left, top, width, height = char_w * 3, char_h * 4, self.WIDTH * char_w, char_h * 26
+		white, pale, blue = (255, 255, 255), (170, 255, 238), (0, 0, 170)
+		while True:
+			self.scroll(18)
+			self.area, self.feet = (left, top + char_h * 5 // 2, width, char_h), []
+			pygame.draw.rect(screen, blue, (left, top, width, height))
+			pygame.draw.rect(screen, white, (left, top, width, height), 2)
+			screen.blit(font.render(f" {self.heading()}", True, (255, 255, 85)), (left + char_w * 2, top + char_h // 2))
+			screen.blit(font.render("-" * ((width - char_w * 4) // letter_w), True, pale), (left + char_w * 2, top + char_h * 3 // 2))
+			for row, index in enumerate(range(self.top, min(len(self.entries), self.top + self.visible))):
+				before, codes, behind = self.row_parts(index)
+				y, x, color = self.area[1] + row * char_h, left + char_w * 2, white
+				if index == self.at:
+					pygame.draw.rect(screen, (255, 255, 85) if self.carried or self.dragging else white, (x, y, width - char_w * 4, char_h))
+					color = blue
+				screen.blit(font.render(before[:-1], True, color), (x, y))
+				x += (len(before) - 1) * letter_w
+				PetsciiName.draw_pygame(screen, x, y, b'"' + codes + b'"', color)
+				screen.blit(font.render(behind[1:], True, color), (x + 18 * 16, y))
+			screen.blit(font.render(f" {self.status()}", True, pale), (left + char_w * 2, top + char_h * 21))
+			for row, foot in enumerate(self.footers(False)):
+				foot_x, foot_y = left + (width - len(foot) * letter_w) // 2, top + char_h * 45 // 2 + row * char_h
+				screen.blit(font.render(foot, True, (170, 255, 255)), (foot_x, foot_y))
+				self.feet.append((foot_x, foot_y, foot, letter_w, char_h))
+			pygame.display.flip()
+			for event in pygame.event.get():
+				name = None
+				if event.type == pygame.QUIT:
+					if self.changed and not ask("Warning: the new order is not saved yet. Leave without saving it?"):
+						continue
+					pygame.event.post(event)
+					return message
+				if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+					name = self.mouse("press", *event.pos)
+				elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
+					self.mouse("release", *event.pos)
+				elif event.type == pygame.MOUSEMOTION and event.buttons[0]:
+					self.mouse("move", *event.pos)
+				elif event.type == pygame.MOUSEWHEEL and event.y:
+					self.mouse("wheel_up" if event.y > 0 else "wheel_down", 0, 0)
+				elif event.type == pygame.KEYDOWN:
+					name = keys.get(event.key) or (event.unicode or "").upper()
+					if name == "D" and event.unicode == "D":
+						name = "SHIFT+D"
+				if name == "SHIFT+D":
+					self.own_divider(lambda picker: picker.run_pygame(screen, font, char_w, char_h, letter_w))
+				self.scroll(18)
+				what = self.press(name) if name else None
+				self.scroll(18)
+				if what == "SAVE" and self.changed:
+					done, message = self.save()
+					self.notice = message
+				elif what == "SAVE":
+					self.notice = "There is nothing to save."
+				elif what == "EXIT" and (not self.changed or ask("Warning: the new order is not saved yet. Leave without saving it?")):
+					pygame.event.clear()
+					return message
+			pygame.time.wait(15)
 
 # ----------------------------------------------------------------------------
 # MODULE: src/07_app_runtime/99_main_entry.py

@@ -71,6 +71,7 @@ class PygameVisualEngine:
 		# The font a Mac gives for "monospace" has no line characters. Courier New has, and is what Windows gives
 		font_obj = pygame.font.SysFont("couriernew,menlo" if sys.platform == "darwin" else "monospace", 14, bold=True)
 		# How far apart the letters are drawn. The size of a single letter can be larger than that
+		FieldForm.c64_font = c64_font_obj
 		letter_w = max(1, round((font_obj.size("0" * 20)[0] - font_obj.size("0" * 10)[0]) / 10))
 		clock = pygame.time.Clock()
 		
@@ -1307,9 +1308,10 @@ class PygameVisualEngine:
 
 			is_vfs = bool(panel.get("is_in_container") and panel.get("vfs_handler")) and not getattr(panel["vfs_handler"], "has_pc_names", False)
 			max_len = 16 if is_vfs else 48
+			raw_nm = RenameEngine.stored_name(panel) if is_vfs else None
 			form = FieldForm()
 			name_field = TextField(
-				(old_nm.replace("_", " ").lower() if is_vfs else old_nm)[:max_len], max_len, str.lower if is_vfs else None,
+				(old_nm if not is_vfs else PetsciiName.from_bytes(raw_nm) if raw_nm else old_nm.replace("_", " ").lower())[:max_len], max_len, str.lower if is_vfs else None,
 				lambda char: char not in '\\/:*?"<>|',
 			)
 			err_msg = ""
@@ -1324,9 +1326,13 @@ class PygameVisualEngine:
 				pygame.draw.rect(screen, (255, 255, 255), (px + char_w * 2, ry, pw - char_w * 4, char_h))
 				form.put_pygame(screen, font_obj, 0, px + char_w * 2, ry, f" New Name : [ {name_field.show(36)}] ", (0, 0, 0), letter_w, char_h, name_field, True)
 				if err_msg:
-					screen.blit(font_obj.render(f" {err_msg[:56]}", True, (255, 119, 119)), (px + char_w * 2, py + char_h * 6))
-				screen.blit(font_obj.render(" [ENTER] Rename | [ESC] Cancel ", True, (170, 255, 255)), (px + char_w * 15, py + char_h * 8))
-				form.footer(px + char_w * 15, py + char_h * 8, " [ENTER] Rename | [ESC] Cancel ")
+					screen.blit(font_obj.render(f" {err_msg[:56]}", True, (255, 119, 119)), (px + char_w * 2, py + char_h * 7))
+				if is_vfs:
+					PetsciiPicker.draw_preview_pygame(screen, font_obj, px + char_w * 2, py + char_h * 5 + 4, name_field, letter_w)
+				footer = " [ENTER] Rename | [F2] PETSCII | [ESC] Cancel " if is_vfs else " [ENTER] Rename | [ESC] Cancel "
+				foot_x = px + (pw - len(footer) * letter_w) // 2
+				screen.blit(font_obj.render(footer, True, (170, 255, 255)), (foot_x, py + char_h * 9))
+				form.footer(foot_x, py + char_h * 9, footer)
 				pygame.display.flip()
 				for ev in pygame.event.get():
 					if ev.type == pygame.QUIT:
@@ -1346,6 +1352,9 @@ class PygameVisualEngine:
 							global_tui_state["command_buffer"] = msg
 							pygame.event.clear()
 							return True
+						elif ev.key == pygame.K_F2:
+							if is_vfs:
+								PetsciiPicker(name_field, "New Name").run_pygame(screen, font_obj, char_w, char_h, letter_w)
 						else:
 							name_field.pygame_key(ev)
 
@@ -1356,24 +1365,7 @@ class PygameVisualEngine:
 				return False
 			h = panel["vfs_handler"]
 			fmt = getattr(h, "format_type", "D64")
-			cur_lbl, cur_id = "DISK LABEL", ("81" if fmt == "D81" else "2A")
-			try:
-				if fmt in ("D64", "G64", "D71"):
-					hdr = h.read_virtual_sector(18, 0)
-					cur_lbl = PETSCIIDecoder.decode_name(hdr[144:160]).replace("_", " ").rstrip()
-					cur_id = PETSCIIDecoder.decode_name(hdr[162:164]).strip().upper() or "2A"
-				elif fmt == "D81":
-					hdr = h.read_virtual_sector(int(getattr(h, "current_dir_track", 40)), 0)
-					cur_lbl = PETSCIIDecoder.decode_name(hdr[4:20]).replace("_", " ").rstrip()
-					cur_id = PETSCIIDecoder.decode_name(hdr[22:24]).strip().upper() or "81"
-				elif fmt == "DNP":
-					inner = getattr(h, "dnp_h", h)
-					hdr = h.read_virtual_sector(int(getattr(inner, "current_track", 1)), int(getattr(inner, "current_sector", 1)))
-					cur_lbl = PETSCIIDecoder.decode_name(hdr[4:20]).replace("_", " ").rstrip()
-					cur_id = PETSCIIDecoder.decode_name(hdr[22:24]).strip().upper() or "1H"
-			except Exception:
-				pass
-
+			cur_lbl, cur_id = RenameEngine.stored_header(h)
 			form = FieldForm()
 			fields = (TextField(cur_lbl[:16], 16, str.lower), TextField(cur_id[:2], 2, str.upper))
 			fld = 0
@@ -1395,9 +1387,11 @@ class PygameVisualEngine:
 						form.put_pygame(screen, font_obj, fid, px + char_w * 2, ry, ftxt, (0, 0, 0), letter_w, char_h, fields[fid], True)
 					else:
 						form.put_pygame(screen, font_obj, fid, px + char_w * 2, ry, ftxt, (255, 255, 255), letter_w, char_h, fields[fid])
-				footer = f" [UP/DN] Field | [ENTER] {'Format' if do_format else 'Save'} | [ESC] Cancel "
-				screen.blit(font_obj.render(footer, True, (170, 255, 255)), (px + char_w * 10, py + char_h * 9))
-				form.footer(px + char_w * 10, py + char_h * 9, footer)
+				PetsciiPicker.draw_preview_pygame(screen, font_obj, px + char_w * 2, py + char_h * 8, fields[fld], letter_w)
+				footer = f" [UP/DN] Field | [ENTER] {'Format' if do_format else 'Save'} | [F2] PETSCII | [ESC] Cancel "
+				foot_x = px + (pw - len(footer) * letter_w) // 2
+				screen.blit(font_obj.render(footer, True, (170, 255, 255)), (foot_x, py + char_h * 11))
+				form.footer(foot_x, py + char_h * 11, footer)
 				pygame.display.flip()
 				for ev in pygame.event.get():
 					if ev.type == pygame.QUIT:
@@ -1412,6 +1406,8 @@ class PygameVisualEngine:
 							return False
 						elif ev.key in (pygame.K_UP, pygame.K_DOWN, pygame.K_TAB):
 							fld = 1 - fld
+						elif ev.key == pygame.K_F2:
+							PetsciiPicker(fields[fld], ("Disk Label", "Disk ID")[fld]).run_pygame(screen, font_obj, char_w, char_h, letter_w)
 						elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
 							if do_format and not pg_confirm_delete("Warning: formatting erases everything on this disk image. This cannot be undone. Format it?"):
 								msg = "Format Disk cancelled."
@@ -1969,9 +1965,19 @@ class PygameVisualEngine:
 
 			pygame.display.flip()
 			# --- HARDWARE EVENT ROUTERS AND KEYBOARD MAPS INTERCEPT LOOP ---
+			TUIController.forget_old_anchor(global_tui_state["left"], global_tui_state["right"])
 			for event in pygame.event.get():
 				if event.type == pygame.QUIT:
 					running_mirror = False
+				elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 3: # Right-click selects a range of files
+					col_c, row_c = event.pos[0] // char_w, event.pos[1] // char_h
+					clicked_side = "left" if 2 <= col_c < 39 else "right" if 41 <= col_c < 78 else None
+					if clicked_side and 8 <= row_c < 24 and global_tui_state.get("menu_mode", "PANELS") in ("PANELS", "PYGAME_PANELS", "NORMAL"):
+						global_tui_state["active_side"] = clicked_side
+						p_dict = global_tui_state[clicked_side]
+						row_start_c = 9 if (p_dict.get("is_in_container") and p_dict.get("disk_label_msg")) else 8
+						if row_c >= row_start_c:
+							TUIController.select_range_to(p_dict, p_dict.get("top_visible_row", 0) + row_c - row_start_c)
 				elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
 						mx_px, my_px = event.pos
 						col_c = mx_px // char_w
@@ -2373,6 +2379,7 @@ class PygameVisualEngine:
 								"disable_file_delete_warning": global_tui_state.get("disable_file_delete_warning", False),
 								"vice_support": bool(global_tui_state.get("vice_support", False)),
 								"vice_path": str(global_tui_state.get("vice_path", "")).strip(),
+								"petscii_pro_font": PetsciiPicker.uses_pro_font(),
 							})
 							for key_v in ("vice_support", "vice_path", "_settings_fields", "_settings_form"): # Read again the next time, as text mode can change them too
 								global_tui_state.pop(key_v, None)
@@ -2675,6 +2682,11 @@ class PygameVisualEngine:
 								target_side = "left" if m_idx == 0 else "right"
 								global_tui_state["menu_mode"] = "PANELS"
 								pg_rename_disk_wizard(target_side)
+								continue
+							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Reorder Files" in items[i_idx]:
+								global_tui_state["menu_mode"] = "PANELS"
+								order = DirectoryOrder(global_tui_state["left" if m_idx == 0 else "right"])
+								global_tui_state["command_buffer"] = order.run_pygame(screen, font_obj, char_w, char_h, letter_w, pg_confirm_delete)
 								continue
 							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Format Disk" in items[i_idx]:
 								global_tui_state["menu_mode"] = "PANELS"

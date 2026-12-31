@@ -173,6 +173,8 @@ class DNPFileSystemPlugin(BaseVFSHandler):
 		bam_mgr = BAMManager(self)
 		cur_t = int(vfs_meta_node.get("track", 0))
 		cur_s = int(vfs_meta_node.get("sector", 0))
+		if DirectoryLine.starts_in_system(self, vfs_meta_node): # A divider: there is nothing to free
+			cur_t = 0
 		GEOSEngine.free_linked_chains(self, bam_mgr, vfs_meta_node.get("raw_slot"))
 		visited = set()
 
@@ -590,7 +592,7 @@ class DNPNativeHandler(BaseContainerHandler):
 					t_lbl = "DIR"
 					s_lbl = "SUB-DIR"
 				else:
-					t_lbl = "PRG" if act_t == 0x02 else "SEQ" if act_t == 0x01 else "USR" if act_t == 0x03 else "REL" if act_t == 0x04 else "???"
+					t_lbl = "PRG" if act_t == 0x02 else "SEQ" if act_t == 0x01 else "USR" if act_t == 0x03 else "REL" if act_t == 0x04 else "DEL" if act_t == 0x00 else "???"
 					t_lbl = GEOSEngine.file_label(self, slot) or t_lbl
 					s_lbl = f"{b_cnt}B"
 					

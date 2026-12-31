@@ -704,6 +704,8 @@ class D81FileSystemPlugin(BaseVFSHandler):
 		bam_mgr = BAMManager(self, bam_track=dir_t)
 		cur_t = int(vfs_meta_node.get("track", 0))
 		cur_s = int(vfs_meta_node.get("sector", 0))
+		if DirectoryLine.starts_in_system(self, vfs_meta_node): # A divider: there is nothing to free
+			cur_t = 0
 		raw_slot = vfs_meta_node.get("raw_slot") or b""
 		is_cbm_part = bool(vfs_meta_node.get("is_1581_partition")) or (len(raw_slot) >= 1 and (raw_slot[0] & 0x0F) == 0x05)
 

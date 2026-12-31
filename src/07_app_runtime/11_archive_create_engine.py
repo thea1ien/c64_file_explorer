@@ -178,6 +178,8 @@ class ArchiveCreateEngine:
 			name = item.get("name", "")
 			if progress_fn:
 				progress_fn(index + 1, len(items), name)
+			if handler and DirectoryLine.is_item(handler, item):
+				continue
 			geos = FileCopyEngine.get_geos_label(handler, item) if handler else None
 			try:
 				if handler is None:
@@ -221,6 +223,8 @@ class ArchiveCreateEngine:
 				raise ValueError(f"Two files would both be named '{PETSCIIDecoder.decode_name(raw_name)}' in the archive. Rename one first.")
 			seen.add(raw_name)
 			out.append((raw_name, letter, data if letter == "R" else bytes(data)))
+		if items and not out:
+			raise ValueError("Only dividing lines are selected. There is no file to pack.")
 		return out
 
 	# ------------------------------------------------------------------ packing methods

@@ -319,7 +319,7 @@ class FileCopyEngine:
 		return False
 
 	@staticmethod
-	def _replacement_fits(handler, name, data, as_geos):
+	def _replacement_fits(handler, name, data, as_geos, old_meta=None):
 		"""True if data fits on the disk once the file with that name is gone. Checked before deleting the old one."""
 		blocks = lambda size: max(1, (size + 253) // 254)
 		needed = RELEngine.blocks_needed(handler, data) if isinstance(data, RELData) else blocks(len(data))
@@ -329,7 +329,7 @@ class FileCopyEngine:
 			needed = 1 + (1 + sum(blocks(len(rec)) for _, rec in payload if rec is not None) if is_vlir else blocks(len(payload)))
 		old = 0
 		for item in handler.file_list:
-			if item.get("name", "").replace("_", " ").rstrip().upper() == name.replace("_", " ").rstrip().upper():
+			if item.get("vfs_meta") == old_meta if old_meta else item.get("name", "").replace("_", " ").rstrip().upper() == name.replace("_", " ").rstrip().upper():
 				old = int(re.sub(r"\D", "", str(item.get("size_display", ""))) or 0)
 				break
 		bam = BAMManager(handler, bam_track=getattr(handler, "current_dir_track", getattr(handler, "default_dir_track", 18)))
@@ -354,6 +354,8 @@ class FileCopyEngine:
 		blocked, reason = FileCopyEngine.is_unsupported_file(item)
 		if blocked:
 			return None, None, f"SKIPPED '{name}': {reason}"
+		if DirectoryLine.is_item(handler, item):
+			return None, None, f"SKIPPED '{name}': it is only a line in the directory."
 		geos_label = FileCopyEngine.get_geos_label(handler, item)
 		try:
 			if geos_label and not vfs_meta.get("is_geos"):
@@ -507,6 +509,12 @@ class FileCopyEngine:
 
 			vfs_meta = item.get("vfs_meta") or {}
 			src_full_path = os.path.join(src_panel.get("current_path", ""), item_name)
+			if src_is_vfs and dst_is_vfs and DirectoryLine.is_item(src_handler, item):
+				ok, last_status = DirectoryLine.copy_to(dst_handler, bytes(vfs_meta["raw_slot"]))
+				copied_count += ok
+				if not ok and last_status.startswith("ERROR"):
+					break
+				continue
 			raw_bytes, src_ftype, problem = FileCopyEngine._read_source(src_panel, item, default_type, damaged)
 			if raw_bytes is None:
 				last_status = problem or last_status
@@ -524,7 +532,12 @@ class FileCopyEngine:
 				else:
 					cbm_name, cbm_type = FileCopyEngine.sanitize_for_cbm_vfs(item_name, respect_ext, default_type)
 
-				dup_check = dst_handler.check_target_for_duplicate_filename(cbm_name, force_replace=False)
+				# From disk to disk a name keeps its exact bytes. GEOS files keep theirs by themselves
+				exact = None
+				if src_ftype not in ("GSEQ", "VLIR") and all(getattr(disk, "format_type", "") in DirectoryLine.FORMATS for disk in (src_handler, dst_handler)):
+					exact = bytes(vfs_meta.get("raw_slot") or b"")[3:19]
+					exact = exact if len(exact) == 16 and exact.strip(b"\x00\x20\xA0") else None
+				dup_check = dst_handler.check_target_for_duplicate_filename(cbm_name, force_replace=False, raw_name=exact)
 				if dup_check.get("is_directory"):
 					last_status = f"SKIPPED '{cbm_name}': a directory with that name already exists."
 					continue
@@ -541,10 +554,11 @@ class FileCopyEngine:
 						if problem:
 							last_status = f"ERROR: {problem} The old file was kept."
 							break
-						if not FileCopyEngine._replacement_fits(dst_handler, cbm_name, raw_bytes, src_ftype in ("GSEQ", "VLIR")):
+						if not FileCopyEngine._replacement_fits(dst_handler, cbm_name, raw_bytes, src_ftype in ("GSEQ", "VLIR"), dup_check.get("meta")):
 							last_status = f"ERROR: Not enough room to replace '{cbm_name}'. The old file was kept."
 							break
-						dst_handler.check_target_for_duplicate_filename(cbm_name, force_replace=True)
+						dst_handler.check_target_for_duplicate_filename(cbm_name, force_replace=True, raw_name=exact)
+				used = DirectoryLine.places(dst_handler, True) if exact else []
 
 				if src_ftype in ("GSEQ", "VLIR") and hasattr(dst_handler, "write_geos_file"):
 					do_conv = (geos_convert_choice == "CONVERT")
@@ -556,6 +570,8 @@ class FileCopyEngine:
 				last_status = msg
 				if ok:
 					copied_count += 1
+					if exact:
+						DirectoryLine.set_name(dst_handler, used, exact)
 				else:
 					break
 			else:

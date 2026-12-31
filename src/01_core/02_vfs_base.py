@@ -480,10 +480,11 @@ class BaseVFSHandler:
 	def list_directory(self):
 		return self.file_list
 		
-	def check_target_for_duplicate_filename(self, target_name, force_replace=False):
+	def check_target_for_duplicate_filename(self, target_name, force_replace=False, raw_name=None):
 		"""Scans the active directory blocks for a matching filename.
 		Supports automated save-with-replace mode (force_replace=True) for nested image 
 		saving, and standard verification reporting flags for the file copier loops.
+		With raw_name (the bytes on another disk) only a name with the same bytes counts, as on a C64.
 		"""
 		# Listings show spaces as underscores, so both count as the same character here. Leading ones matter.
 		def name_key(name):
@@ -494,6 +495,12 @@ class BaseVFSHandler:
 			item for item in (getattr(self, "file_list", None) or [])
 			if item.get("name") != ".." and name_key(item.get("name", "")) == target_key
 		]
+		if raw_name is not None:
+			stored = lambda item: bytes(((item.get("vfs_meta") or {}).get("raw_slot") or b"")[3:19]).rstrip(b"\xA0\x00")
+			matches = [
+				item for item in (getattr(self, "file_list", None) or [])
+				if item.get("name") != ".." and stored(item) == bytes(raw_name).rstrip(b"\xA0\x00")
+			]
 		if not matches:
 			return {"exists": False, "meta": None, "cleared": False}
 
@@ -502,7 +509,7 @@ class BaseVFSHandler:
 			raw_slot = (item.get("vfs_meta") or {}).get("raw_slot") or b""
 			return bytes(raw_slot[3:19]).rstrip(b"\xA0\x00") == str(target_name).upper().encode("ascii", "replace")
 
-		item = next((entry for entry in matches if is_exact(entry)), matches[0])
+		item = matches[0] if raw_name is not None else next((entry for entry in matches if is_exact(entry)), matches[0])
 		result = {
 			"exists": True, "meta": item.get("vfs_meta", item.get("raw_meta")),
 			"is_directory": bool(item.get("is_directory")), "cleared": False,

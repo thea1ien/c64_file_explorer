@@ -19,21 +19,56 @@ class RenameEngine:
 
 	@staticmethod
 	def _encode_petscii_16(text_str):
-		clean = str(text_str or "").strip().upper()[:16]
-		out = bytearray([0xA0] * 16)
-		for i, ch in enumerate(clean):
-			c = ord(ch)
-			out[i] = c if 32 <= c <= 126 else 0x3F
-		return bytes(out)
+		return PetsciiName.to_bytes(str(text_str or "").strip())
 
 	@staticmethod
 	def _encode_petscii_2(id_str, fallback="2A"):
-		clean = (str(id_str or "").strip().upper() or fallback)[:2]
-		out = bytearray([0xA0, 0xA0])
-		for i, ch in enumerate(clean):
-			c = ord(ch)
-			out[i] = c if 32 <= c <= 126 else 0x3F
-		return bytes(out)
+		return PetsciiName.to_bytes(str(id_str or "").strip() or fallback, 2)
+
+	@staticmethod
+	def _partition_slot(h, part_info):
+		"""Returns where the entry of a CMD partition is in the partition table, or -1."""
+		pt_base, max_secs, _, _ = CMDPartitionManager._get_table_geometry(h)
+		target_lba = int(part_info.get("start_lba", -1))
+		for slot in range(1, max_secs * 8): # Slot 0 is the SYSTEM partition
+			off = pt_base + slot * 32
+			if off + 32 <= len(h.payload) and h.payload[off + 2] != 0x00 and int.from_bytes(h.payload[off + 21 : off + 24], "big") == target_lba:
+				return off
+		return -1
+
+	@classmethod
+	def stored_name(cls, panel):
+		"""Returns the exact bytes of the highlighted name on a Commodore disk, or None."""
+		h, item = panel.get("vfs_handler"), panel["file_list"][panel.get("highlight_index", 0)]
+		try:
+			if getattr(h, "format_type", "") in ("D2M", "D4M", "DHD"):
+				off = cls._partition_slot(h, h.partitions_registry[int(item.get("sector", -1))])
+				return bytes(h.payload[off + 5 : off + 21]) if off >= 0 else None
+			meta = item.get("vfs_meta") or {}
+			d_t, d_off = int(meta.get("dir_track", 0)), int(meta.get("dir_offset", -1))
+			if d_t and d_off >= 2:
+				raw = bytes(h.read_virtual_sector(d_t, int(meta.get("dir_sector", 0))))[d_off + 3 : d_off + 19]
+				return raw if len(raw) == 16 else None
+		except Exception:
+			pass
+		return None
+
+	@classmethod
+	def stored_header(cls, h):
+		"""Returns (disk name, ID) as text that keeps their exact bytes."""
+		fmt = getattr(h, "format_type", "D64")
+		try:
+			if fmt == "D81":
+				hdr, at = h.read_virtual_sector(int(getattr(h, "current_dir_track", 40)), 0), 4
+			elif fmt == "DNP":
+				inner = getattr(h, "dnp_h", h)
+				hdr, at = h.read_virtual_sector(int(getattr(inner, "current_track", 1)), int(getattr(inner, "current_sector", 1))), 4
+			else:
+				hdr, at = h.read_virtual_sector(18, 0), 144
+			label, disk_id = PetsciiName.from_bytes(hdr[at : at + 16]), PetsciiName.from_bytes(hdr[at + 18 : at + 20]).upper()
+		except Exception:
+			label, disk_id = "disk label", ""
+		return label, disk_id or {"D81": "81", "DNP": "1H"}.get(fmt, "2A")
 
 	@classmethod
 	def rename_selected_item(cls, panel, new_name_raw):
@@ -78,7 +113,7 @@ class RenameEngine:
 			FileCopyEngine._refresh_panel_view(panel)
 			return result
 		pet16 = cls._encode_petscii_16(new_clean)
-		disp_new = new_clean.upper()[:16]
+		disp_new = PetsciiName.plain(new_clean.upper()[:16])
 
 		# --- CASE A: CMD Partition Table Entry (D2M / D4M / DHD) ---
 		if fmt in ("D2M", "D4M", "DHD"):
@@ -89,27 +124,9 @@ class RenameEngine:
 			if part_info.get("type_flag") == 0xFF or part_info.get("name") == "SYSTEM":
 				return False, "LOCKOUT: Cannot rename the SYSTEM partition."
 
-			pt_base, max_secs, _, _ = CMDPartitionManager._get_table_geometry(h)
 			if isinstance(h.payload, bytes):
 				h.payload = bytearray(h.payload)
-
-			target_lba = int(part_info.get("start_lba", -1))
-			found_off = -1
-			for sec_i in range(max_secs):
-				for slot_i in range(8):
-					if sec_i == 0 and slot_i == 0:
-						continue
-					off = pt_base + (sec_i * 256) + (slot_i * 32)
-					if off + 32 > len(h.payload):
-						continue
-					p_type = h.payload[off + 2]
-					s_lba = (h.payload[off + 21] << 16) | (h.payload[off + 22] << 8) | h.payload[off + 23]
-					if p_type != 0x00 and s_lba == target_lba:
-						found_off = off
-						break
-				if found_off != -1:
-					break
-
+			found_off = cls._partition_slot(h, part_info)
 			if found_off == -1:
 				return False, f"ERROR: Could not locate '{old_name}' in partition table."
 
@@ -208,4 +225,4 @@ class RenameEngine:
 			h.mount()
 		FileCopyEngine._refresh_panel_view(panel)
 		panel["disk_label_msg"] = getattr(h, "disk_label_msg", panel.get("disk_label_msg", ""))
-		return True, f"SUCCESS: Updated {fmt} header to '{str(new_label).strip().upper()[:16]}' (ID: {str(new_id).strip().upper()[:2]})."
+		return True, f"SUCCESS: Updated {fmt} header to '{PetsciiName.plain(str(new_label).strip().upper()[:16])}' (ID: {PetsciiName.plain(str(new_id).strip().upper()[:2])})."

@@ -1,4 +1,4 @@
-C64_File_Explorer - A Python program to perform various functions on C64 disk images and files! (v2.2.1)
+C64_File_Explorer - A Python program to perform various functions on C64 disk images and files! (v2.3.0)
 
 Users may now download and run a standalone executable instead of installing Python.
 Check out the releases page on the right side of the main repo page for executables for Windows x64, Linux x64, macOS Intel and macOS Silicon
@@ -192,6 +192,18 @@ Currently working functions:
 	without needing to install the C64 Mono Pro.ttf font
 	
 	Users can use Home and End keys to quickly move to the top or bottom of lists. File selection also is available via Space Bar, CTRL, and SHIFT keys (currently for multiple file copying)
+	To select a range of files with the mouse, click the first file and then right-click the last one. Shift+click does the same,
+	but Windows Terminal and some other terminals use Shift+click for selecting text and don't pass it on.
+	
+	PETSCII characters in names: press F2 while renaming a file, a CMD partition or a disk (or while formatting one) to choose from all PETSCII
+	characters, like an on-screen keyboard. This allows names such as those used for directory artwork. A preview shows how the name looks on
+	the C64, in uppercase/graphics or lowercase. In text mode, F3 switches between look-alike characters and the C64 Pro Mono font. 
+	Renaming keeps the exact characters of the old name that you don't change, and so does copying from one disk to another.
+	
+	Reorder Files (in the Left and Right menus, for .d64, .g64, .d71, .d81 and .dnp images and CMD partitions): move files up and down
+	the directory with the keys or by dragging them with the mouse, or sort them from A to Z or Z to A. Nothing is written to the disk until you save.
+	D adds a dividing line (a DEL entry with 0 blocks, stored like Maverick's Directory Editor does it), Shift+D one made of any PETSCII
+	character or text, and X removes one. Sorting keeps the dividers in place and sorts the files between them.
 	
 	 Import/Export CMD partitions (1541,1571, 1581, and Native) to/from .d64/.g64, .d71, .d81 and .dnp images
 	(NOTE: CMD 1541 partitions only support tracks 1-35 with standard sector data. Some .d64/.g64 can contain extended track 36-40 data

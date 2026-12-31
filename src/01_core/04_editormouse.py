@@ -224,7 +224,7 @@ class EditorMouse:
 		start = 0
 		for part in re.split(r"[│|]", text):
 			if start <= column < start + len(part):
-				label = re.search(r"\[(ESC|ENTER|TAB|[A-Z0-9])\]", part)
+				label = re.search(r"\[(ESC|ENTER|SPACE|TAB|F[23]|SHIFT\+D|[A-Z0-9])\]", part)
 				return label.group(1) if label else None
 			start += len(part) + 1
 		return None

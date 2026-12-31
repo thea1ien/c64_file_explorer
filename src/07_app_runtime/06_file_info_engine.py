@@ -158,7 +158,9 @@ class FileInfoEngine:
 				and int(vfs_meta.get("dir_offset", -1)) >= 2
 			)
 
-			if not is_dir and handler:
+			if handler and DirectoryLine.is_item(handler, item):
+				can_trace_chain = False # A divider has no data of its own
+			elif not is_dir and handler:
 				try:
 					raw_bytes = handler.extract_file_bytes(vfs_meta) or b""
 					byte_size = len(raw_bytes)

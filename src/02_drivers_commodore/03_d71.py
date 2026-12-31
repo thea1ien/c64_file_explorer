@@ -396,6 +396,8 @@ class D71FileSystemPlugin(BaseVFSHandler):
 		bam_mgr = BAMManager(self)
 		cur_t = int(vfs_meta_node.get("track", 0))
 		cur_s = int(vfs_meta_node.get("sector", 0))
+		if DirectoryLine.starts_in_system(self, vfs_meta_node): # A divider: there is nothing to free
+			cur_t = 0
 		GEOSEngine.free_linked_chains(self, bam_mgr, vfs_meta_node.get("raw_slot"))
 		visited = set()
 

@@ -2717,7 +2717,7 @@ class BasicProgram:
 
 class ConfigurationManager:
 	"""Handles robust JSON configuration file operations with version matrix matching."""
-	VERSION = "2.3.0" # Added PETSCII picker for names, reordering/sorting files and adding dividers in directories, and right-click to select a range of files
+	VERSION = "2.3.1" # Fixed G64 sectors that were wrongly read as empty, safer writing to G64 images, and warnings about unreadable sectors
 	FILE_NAME = "c64_file_explorer_config.json"
 	DEFAULT_CONFIG = {
 		"version": VERSION,
@@ -5894,7 +5894,12 @@ class PygameVisualEngine:
 				c_off = ctx.get("cursor_offset", 0)
 				ed_hdr = f" DISK SECTOR EDITOR │ {ctx.get('format_type', 'D64')} MODE │ TRACK: {ctx.get('track', 1):<3} │ SECTOR: {ctx.get('sector', 0):<3}"
 				screen.blit(font_obj.render(ed_hdr, True, PygameVisualEngine.C64_PALETTE[1]), (4 * char_w, 5 * char_h))
-				screen.blit(font_obj.render("─" * 72, True, PygameVisualEngine.C64_PALETTE[3]), (4 * char_w, 6 * char_h))
+				check = getattr(ctx.get("vfs_handler"), "sector_problem", None)
+				problem = check(ctx.get("track", 1), ctx.get("sector", 0)) if check else ""
+				if problem:
+					screen.blit(font_obj.render(f"WARNING: {problem}"[:74], True, PygameVisualEngine.C64_PALETTE[7]), (4 * char_w, 6 * char_h))
+				else:
+					screen.blit(font_obj.render("─" * 72, True, PygameVisualEngine.C64_PALETTE[3]), (4 * char_w, 6 * char_h))
 				screen.blit(font_obj.render("Offset", True, PygameVisualEngine.C64_PALETTE[1]), (2 * char_w, 7 * char_h))
 				for col_idx in range(16):
 					screen.blit(font_obj.render(f"{col_idx:02X}", True, PygameVisualEngine.C64_PALETTE[1]), ((11 + (col_idx * 3)) * char_w, 7 * char_h))
@@ -7111,14 +7116,18 @@ class PygameVisualEngine:
 										try:
 											if target_panel.get("is_in_container") and target_panel.get("vfs_handler") and "vfs_meta" in sel_file:
 												vfs_node = sel_file["vfs_meta"]
+												FileCopyEngine.take_read_problems(target_panel["vfs_handler"])
 												payload = target_panel["vfs_handler"].extract_file_bytes(vfs_node)
+												problem = FileCopyEngine.take_read_problems(target_panel["vfs_handler"])
 											else:
 												full_host_p = os.path.join(target_panel.get("current_path", ""), sel_file["name"])
+												problem = ""
 												with open(full_host_p, "rb") as f_host:
 													payload = f_host.read()
 											global_tui_state["viewer_runtime_context"] = {
 												"file_name": sel_file["name"],
 												"payload": payload,
+												"notice": f"WARNING: {problem}" if problem else "",
 												"display_mode": "PROMPT",
 												"scroll_row": 0,
 												"lowercase_toggle": True,
@@ -9077,6 +9086,10 @@ class TUISectorEditorRenderer:
 		coord_line = f"VIEWING LOCATIONS -> TRACK: {editor_state['track']:02d} │ SECTOR: {editor_state['sector']:02d} │ BLOCK LIMITS: 1-{editor_state['max_track']}"
 		stdscr.addstr(3, 2, coord_line, curses.A_BOLD)
 		stdscr.addstr(4, 0, "├" + "─" * (max_cols - 2) + "┤")
+		check = getattr(editor_state.get("vfs_handler"), "sector_problem", None)
+		problem = check(editor_state["track"], editor_state["sector"]) if check else ""
+		if problem:
+			stdscr.addstr(4, 2, f" WARNING: {problem} "[:max_cols - 4], curses.color_pair(5) | curses.A_BOLD)
 		stdscr.addstr(5, 7, "00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F │ ASCII / PETSCII CHARACTER VIEW")
 		stdscr.addstr(6, 2, "── ─────────────────────────────────────────────── ┼ ────────────────────────────────")
 
@@ -9659,6 +9672,8 @@ class G64FileSystemPlugin(BaseVFSHandler):
 		0xC: 0x0D, 0xD: 0x1D, 0xE: 0x1E, 0xF: 0x15
 	}
 
+	_GCR_BYTES = {} # Ten bits as text -> byte, filled on first use
+
 	def encode_bytes_to_gcr_bits(self, raw_payload_bytes):
 		"""Computes the 1541 data sector XOR checksum, frames the 260-byte block,
 		maps every nybble to a 5-bit GCR code, and returns exactly 3,250 bits [1.1].
@@ -9716,7 +9731,9 @@ class G64FileSystemPlugin(BaseVFSHandler):
 		# FIXED REQUIREMENT: Initialize the permanent track geometry bit map cache!
 		# Maps (track, sector) -> absolute bit offset of the 0x07 data block ID
 		self.track_geometry_offset_map = {}
-
+		self.sector_reports = {} # (track, sector) -> (error code of a D64, text). Code 1 is a good sector
+		self.sector_header_ids = {} # (track, sector) -> the two disk ID bytes in the sector's header
+		self.problem_reads = set() # Unreadable sectors that were used, until take_read_problems() reports them
 		
 		# FIXED: Expanded physical track limits from 35 straight up to 42 max track!
 		self.default_dir_track = 18
@@ -9790,6 +9807,8 @@ class G64FileSystemPlugin(BaseVFSHandler):
 		if cache_key not in self.virtual_sector_cache_pool:
 			self.demodulate_track_gcr_to_cache(int(track))
 			
+		if self.sector_error(track, sector)[0] != 1:
+			self.problem_reads.add(cache_key)
 		return self.virtual_sector_cache_pool.get(cache_key, b"\x00" * 256)
 
 	def write_virtual_sector(self, track, sector, raw_bytes):
@@ -9848,7 +9867,8 @@ class G64FileSystemPlugin(BaseVFSHandler):
 					
 			total_track_bits = len(track_bits_array)
 			
-			for i in range(2600):
+			# The two filler bytes at the end are left out: on some disks the next sync mark begins there
+			for i in range(2580):
 				write_coord_idx = (target_bit_offset + i) % total_track_bits
 				track_bits_array[write_coord_idx] = mutated_gcr_bits[i]
 		except Exception:
@@ -9870,6 +9890,8 @@ class G64FileSystemPlugin(BaseVFSHandler):
 
 		# === STEP 7: UPDATE LOCALIZED RAM CACHE POOLS ===
 		self.virtual_sector_cache_pool[local_cache_key] = bytes(raw_bytes)
+		if self.sector_reports.get(local_cache_key, (1, ""))[0] in (4, 5):
+			self.sector_reports[local_cache_key] = (1, "") # The data block is complete and correct now
 		if getattr(self, "_defer_disk_flush", False):
 			return True
 
@@ -9898,140 +9920,108 @@ class G64FileSystemPlugin(BaseVFSHandler):
 		return True
 
 
-	def decode_gcr_bits_to_bytes(self, bit_list):
-		"""Groups a sequence of bit integers into 5-bit GCR chunks and decodes them."""
-		gcr_blocks = []
-		for i in range(0, len(bit_list) - 4, 5):
-			val = 0
-			for b_idx in range(5):
-				val = (val << 1) | bit_list[i + b_idx]
-			gcr_blocks.append(val)
-		nybbles = []
-		for block in gcr_blocks:
-			nybbles.append(G64FileSystemPlugin.GCR_TO_NYBBLE.get(block, 0))
-		standard_bytes = []
-		for idx in range(0, len(nybbles) - 1, 2):
-			standard_bytes.append((nybbles[idx] << 4) | nybbles[idx + 1])
-		return standard_bytes
+	@classmethod
+	def _decode_gcr_text(cls, bits):
+		"""Decodes a string of 0s and 1s. A byte that isn't valid GCR becomes None."""
+		if not cls._GCR_BYTES:
+			codes = {value: format(code, "05b") for value, code in cls.NYBBLE_TO_GCR.items()}
+			cls._GCR_BYTES.update({codes[value >> 4] + codes[value & 15]: value for value in range(256)})
+		return [cls._GCR_BYTES.get(bits[at : at + 10]) for at in range(0, len(bits) - 9, 10)]
+
+	@staticmethod
+	def _find_blocks(bits):
+		"""Finds what follows each sync mark (ten or more 1 bits) of a track, which is a closed loop.
+		Returns [(first bit, the bits up to the next sync mark, at most 2600), ...]."""
+		total, ring = len(bits), bits * 3
+		syncs = [found.span() for found in re.finditer("1{10,}", bits * 2) if found.start() < total]
+		if syncs and syncs[0][0] == 0 and bits[-1] == "1":
+			syncs.pop(0) # Only the rest of the sync mark at the end of the track
+		if not syncs or syncs[0][1] - syncs[0][0] >= total:
+			return []
+		ends = [start for start, _ in syncs[1:]] + [syncs[0][0] + total]
+		return [(end % total, ring[end % total : end % total + min(2600, next_sync - end)]) for (_, end), next_sync in zip(syncs, ends)]
 
 	def demodulate_track_gcr_to_cache(self, logical_track):
-		"""🚨 HARDWARE-REPLICATING LOOK-AHEAD GCR DEMODULATOR 🚨
-		Parses raw bitstreams natively using a precise 10-bit shift register window. 
-		Identifies sector frames by executing direct 100-bit header and 3250-bit data 
-		look-ahead captures, matching our verified diagnostic tool perfectly.
-		"""
-		gcr_bytes, speed_zone = self.get_raw_gcr_track_stream(logical_track)
+		"""Reads all sectors of a track the way a 1541 does: a block starts only after a sync mark.
+		What a drive would complain about is kept in sector_reports as (error code of a D64, text)."""
+		gcr_bytes, _ = self.get_raw_gcr_track_stream(logical_track)
 		if not gcr_bytes:
 			return
+		track = int(logical_track)
+		blocks = self._find_blocks("".join(format(byte, "08b") for byte in gcr_bytes))
+		found = {}
 
-		# Convert raw track bytes into a continuous list array of binary integers
-		base_bit_list = []
-		for b in gcr_bytes:
-			for bit_pos in range(7, -1, -1):
-				base_bit_list.append((b >> bit_pos) & 1)
-				
-		# Replicate rotating floppy disk by multi-passing the stream list 4 times back-to-back
-		bit_stream = base_bit_list * 4
-		stream_len = len(bit_stream)
+		def offer(sector, code, text, ids, data=None, start=None):
+			# The first good copy of a sector counts, otherwise the first one with data
+			old = found.get(sector)
+			if old is None or (code == 1 and old[0] != 1) or (old[3] is None and data is not None):
+				found[sector] = (code, text, ids, data, start)
 
-		# FIXED: Defined the total track bits variable early so State 1 can read it!
-		total_track_bits = len(base_bit_list)
+		header = None
+		for start, bits in blocks * 2: # Twice, because the first data block can belong to the last header
+			mark = self._decode_gcr_text(bits[:80])
+			if mark[:1] == [0x08]:
+				if header:
+					offer(header[0], 4, "its data block is missing", header[3])
+				header = None
+				if len(mark) < 6 or mark[2] is None:
+					continue
+				code, text = 1, ""
+				if None in mark[1:6] or mark[1] ^ mark[2] ^ mark[3] ^ mark[4] ^ mark[5]:
+					code, text = 9, "its header is damaged"
+				elif mark[3] != track:
+					code, text = 2, f"its header says track {mark[3]}"
+				header = (mark[2], code, text, (mark[5], mark[4]))
+			elif mark[:1] in ([0x07], [0xF1]) and header:
+				sector, code, text, ids = header
+				header = None
+				block = self._decode_gcr_text(bits)
+				if len(block) < 257:
+					offer(sector, 4, "its data block is cut short", ids)
+					continue
+				bad = block[:258].count(None)
+				if code == 1:
+					checksum = 0
+					for byte in block[1:257]:
+						checksum ^= byte or 0
+					if bad:
+						code, text = 4, f"{bad} of its bytes can't be read"
+					elif mark[0] != 0x07:
+						code, text = 4, "its data block has a wrong mark"
+					elif len(block) < 258 or checksum != block[257]:
+						code, text = 5, "its checksum is wrong"
+				offer(sector, code, text, ids, bytes(byte or 0 for byte in block[1:257]), start if len(block) >= 258 else None)
 
-		# State registers
-		shift_reg = 0
-		seeking_sync = True
-		collected_bits = []
-		last_header_sector = None
+		for sector, (code, text, ids, data, start) in found.items():
+			cache_key = (track, sector)
+			self.sector_reports[cache_key] = (code, text)
+			self.sector_header_ids[cache_key] = ids
+			if data is not None:
+				self.virtual_sector_cache_pool.setdefault(cache_key, data)
+			# Only a complete block can be written, or the next sync mark would be damaged
+			if start is not None:
+				self.track_geometry_offset_map[cache_key] = start
 
-		# ADD THESE TWO LINES FOR STATE MANAGEMENT:
-		decoding_mode = "SEEK_SYNC"	 # Modes: "SEEK_SYNC", "COLLECT_ID", "HEADER", "DATA"
-		expected_bytes = 0
+	def sector_error(self, track, sector):
+		"""Returns (error code as in a D64, what is wrong). (1, "") means that the sector is fine."""
+		cache_key = (int(track), int(sector))
+		if cache_key not in self.sector_reports:
+			self.demodulate_track_gcr_to_cache(cache_key[0])
+		return self.sector_reports.get(cache_key, (2, "it was not found on the disk"))
 
+	def sector_problem(self, track, sector):
+		"""Returns a warning if a sector can't be read correctly, or an empty text."""
+		code, text = self.sector_error(track, sector)
+		return "" if code == 1 else f"Track {track} Sector {sector} is unreadable: {text}."
 
-		bit_idx = 0
-		# We scan through the first full revolution plus our spillover lookahead room
-		max_scan_len = len(base_bit_list) + 12000
-		if max_scan_len > stream_len:
-			max_scan_len = stream_len
-
-		while bit_idx < max_scan_len:
-			bit = bit_stream[bit_idx]
-			bit_idx += 1
-			shift_reg = ((shift_reg << 1) | bit) & 0x3FF
-
-			# If ten 1s hit, a hardware sync IMMEDIATELY interrupts any active frame processing
-			if shift_reg == 0x3FF:
-				decoding_mode = "SEEK_SYNC"
-				seeking_sync = True
-				collected_bits = []
-				# (Leave your existing track-wrap loop counters below this intact!)
-
-
-			if seeking_sync:
-				if bit == 0:
-					seeking_sync = False
-					shift_reg = 0
-					collected_bits = [bit]
-					decoding_mode = "COLLECT_ID"
-				continue
-
-			# Collect bits for the current active frame mode
-			collected_bits.append(bit)
-			
-			# --- STATE 1: DECODE INDEPENDENT BLOCK IDENTIFIER (10 bits gathered) ---
-			if decoding_mode == "COLLECT_ID" and len(collected_bits) == 10:
-				decoded_id = self.decode_gcr_bits_to_bytes(collected_bits)
-				if decoded_id and len(decoded_id) > 0:
-					if decoded_id[0] == 0x08:	 # HEADER TOKEN MATCHED
-						decoding_mode = "HEADER"
-						expected_bytes = 5
-					elif decoded_id[0] in (0x07, 0xF1):	 # DATA TOKEN MATCHED
-						decoding_mode = "DATA"
-						expected_bytes = 260
-						
-						# FIXED REQUIREMENT: Log the dynamic bit offset of the data identifier! [1.10]
-						if last_header_sector is not None:
-							# Calculate the true starting coordinate index on the primary track rotation
-							# We offset backward by 9 bits to align perfectly on the absolute start of the data block ID cell
-							absolute_start_bit = (bit_idx - 10) % total_track_bits
-							geometry_key = (int(logical_track), int(last_header_sector))
-							
-							# Commit the coordinate directly to our driver state mapping tracking records
-							self.track_geometry_offset_map[geometry_key] = absolute_start_bit
-					else:
-						decoding_mode = "SEEK_SYNC"
-						seeking_sync = True
-				else:
-					decoding_mode = "SEEK_SYNC"
-					seeking_sync = True
-
-			# --- STATE 2: PROCESS ACTIVE DATA CHUNKS BY BYTE SIZE LIMITS ---
-			elif decoding_mode in ("HEADER", "DATA"):
-				# Every standard CBM byte requires exactly 10 raw GCR bits
-				if len(collected_bits) == (expected_bytes * 10):
-					full_frame_bytes = self.decode_gcr_bits_to_bytes(collected_bits)
-					
-					if decoding_mode == "HEADER" and len(full_frame_bytes) >= 3:
-						# Byte 2 extracts Sector # natively out of the decoded byte array [1.28]
-						last_header_sector = full_frame_bytes[2]
-						
-						# ============================================
-						
-					elif decoding_mode == "DATA" and last_header_sector is not None and len(full_frame_bytes) >= 257:
-						cache_key = (int(logical_track), int(last_header_sector))
-						if cache_key not in self.virtual_sector_cache_pool:
-							# Store the standard 256 bytes data payload seamlessly
-							self.virtual_sector_cache_pool[cache_key] = bytes(full_frame_bytes[1:257])
-							last_header_sector = None
-							# ==================================================
-							
-						last_header_sector = None
-						
-					# Clear frame parameters and return cleanly to master sync search loop [1.28]
-					decoding_mode = "SEEK_SYNC"
-					seeking_sync = True
-					collected_bits = []
-
+	def take_read_problems(self):
+		"""Returns a warning about the unreadable sectors that were used since the last call, or an empty text."""
+		places, self.problem_reads = sorted(self.problem_reads), set()
+		if not places:
+			return ""
+		if len(places) == 1:
+			return self.sector_problem(*places[0])
+		return f"{len(places)} sectors are unreadable, such as track {places[0][0]} sector {places[0][1]}: {self.sector_error(*places[0])[1]}."
 
 	def mount(self):
 		"""Extracts high-level Disk Name and IDs from the cached Track 18, Sector 0 buffer [1.1]."""
@@ -18751,9 +18741,12 @@ def main_orchestration_loop(stdscr):
 								try:
 									if panel_obj.get("is_in_container") and panel_obj.get("vfs_handler"):
 										vfs_node = sel_file["vfs_meta"]
+										FileCopyEngine.take_read_problems(panel_obj["vfs_handler"])
 										payload = panel_obj["vfs_handler"].extract_file_bytes(vfs_node)
+										problem = FileCopyEngine.take_read_problems(panel_obj["vfs_handler"])
 									else:
 										# Stream straight off your local hard drive file!
+										problem = ""
 										full_host_file_path = os.path.join(panel_obj["current_path"], sel_file["name"])
 										with open(full_host_file_path, 'rb') as host_file_stream:
 											payload = host_file_stream.read()
@@ -18761,6 +18754,7 @@ def main_orchestration_loop(stdscr):
 									app_state["viewer_runtime_context"] = {
 										"file_name": sel_file["name"], 
 										"payload": payload, 
+										"notice": f"WARNING: {problem}" if problem else "",
 										"display_mode": "PROMPT", 
 										"scroll_row": 0, 
 										"lowercase_toggle": True
@@ -19301,6 +19295,12 @@ class FileCopyEngine:
 		return "CONVERT"
 
 	@staticmethod
+	def take_read_problems(handler):
+		"""Returns a warning about unreadable sectors a disk image was read from since the last call, or an empty text."""
+		take = getattr(handler, "take_read_problems", None)
+		return take() if take else ""
+
+	@staticmethod
 	def is_damaged_on_disk(handler, vfs_meta):
 		"""True if a file's chain of sectors on a disk image is broken, so that only part of it can be read."""
 		fmt = getattr(handler, "format_type", "")
@@ -19360,6 +19360,7 @@ class FileCopyEngine:
 		if DirectoryLine.is_item(handler, item):
 			return None, None, f"SKIPPED '{name}': it is only a line in the directory."
 		geos_label = FileCopyEngine.get_geos_label(handler, item)
+		FileCopyEngine.take_read_problems(handler)
 		try:
 			if geos_label and not vfs_meta.get("is_geos"):
 				raw_bytes = GEOSEngine.read_file(handler, vfs_meta["raw_slot"])
@@ -19367,6 +19368,8 @@ class FileCopyEngine:
 				raw_bytes = handler.extract_file_bytes(vfs_meta)
 				if not geos_label and FileCopyEngine.is_damaged_on_disk(handler, vfs_meta):
 					damaged.append(name)
+			if FileCopyEngine.take_read_problems(handler) and name not in damaged:
+				damaged.append(name)
 		except Exception as err:
 			return None, None, f"READ ERROR '{name}': {err}"
 		if RELEngine.is_rel(item):
@@ -19440,7 +19443,7 @@ class FileCopyEngine:
 		last = next((note for note in reversed(notes) if note), "Nothing to copy.")
 		message = last if len(items) == 1 else f"Copied {copied}/{len(items)} file(s). {last}"
 		if damaged and copied:
-			message = f"WARNING: {len(damaged)} damaged on the source disk and may be incomplete, such as '{damaged[0]}'. {message}"
+			message = f"WARNING: {len(damaged)} damaged on the source disk and may be incomplete or wrong, such as '{damaged[0]}'. {message}"
 		app_state["command_buffer"] = message
 		return copied > 0
 
@@ -19611,7 +19614,7 @@ class FileCopyEngine:
 		app_state["command_buffer"] = last_status if len(selected_items) == 1 else f"Copied {copied_count}/{len(selected_items)} file(s). {last_status}"
 		if damaged and copied_count:
 			names = f"'{damaged[0]}' is" if len(damaged) == 1 else f"'{damaged[0]}' and {len(damaged) - 1} more are"
-			app_state["command_buffer"] = f"WARNING: {names} damaged on the source disk and may be incomplete. {app_state['command_buffer']}"
+			app_state["command_buffer"] = f"WARNING: {names} damaged on the source disk and may be incomplete or wrong. {app_state['command_buffer']}"
 		return copied_count > 0
 
 
@@ -21921,87 +21924,16 @@ class DiskCopyEngine:
 
 	@classmethod
 	def _extract_g64_sector_with_error(cls, g64_handler, track, sector):
-		"""Extracts (256_byte_payload, d64_error_code) from a G64 track stream (Maverick best-effort mode)."""
-		raw = bytes(getattr(g64_handler, "payload", b""))
-		if len(raw) < 0x0C + 84 * 4:
-			return b"\x00" * 256, 0x02
+		"""Returns (256 bytes, D64 error code) of a sector, as a 1541 would read it."""
+		code, _ = g64_handler.sector_error(track, sector)
+		data = bytes(g64_handler.read_virtual_sector(track, sector))
+		if code == 1:
+			disk_id = bytes(g64_handler.read_virtual_sector(18, 0)[0xA2:0xA4])
+			if any(disk_id) and bytes(g64_handler.sector_header_ids[(track, sector)]) != disk_id:
+				code = 0x0B
+		g64_handler.take_read_problems() # The caller counts and reports the errors
+		return data, code
 
-		ht_idx = (int(track) - 1) * 2
-		off_pos = 0x0C + (ht_idx * 4)
-		if off_pos + 4 > len(raw):
-			return b"\x00" * 256, 0x02
-
-		trk_off = int.from_bytes(raw[off_pos : off_pos + 4], "little")
-		if trk_off == 0 or trk_off + 2 > len(raw):
-			return b"\x00" * 256, 0x02
-
-		trk_len = int.from_bytes(raw[trk_off : trk_off + 2], "little")
-		trk_data = raw[trk_off + 2 : trk_off + 2 + trk_len]
-		if len(trk_data) < 20 or b"\xFF\xFF" not in trk_data:
-			return b"\x00" * 256, 0x02
-
-		master_id1, master_id2 = None, None
-		if hasattr(g64_handler, "read_virtual_sector"):
-			try:
-				t18 = g64_handler.read_virtual_sector(18, 0)
-				if t18 and len(t18) >= 0xA4 and (t18[0xA2] != 0 or t18[0xA3] != 0):
-					master_id1, master_id2 = int(t18[0xA2]), int(t18[0xA3])
-			except Exception:
-				pass
-
-		pos = 0
-		n_len = len(trk_data)
-		found_hdr_err = None
-
-		while pos < n_len - 12:
-			if trk_data[pos] == 0xFF and trk_data[pos + 1] == 0xFF:
-				while pos < n_len and trk_data[pos] == 0xFF:
-					pos += 1
-				if pos + 10 > n_len:
-					break
-				hdr8, hdr_gcr_ok = cls._decode_gcr_slice(trk_data[pos : pos + 10])
-				if len(hdr8) >= 6:
-					h_desc, h_chk, h_sec, h_trk, h_id2, h_id1 = hdr8[0], hdr8[1], hdr8[2], hdr8[3], hdr8[4], hdr8[5]
-					if h_sec == sector and h_trk == track:
-						err_code = 0x01
-						if h_desc != 0x08 or not hdr_gcr_ok:
-							err_code = 0x03
-						elif (h_chk ^ h_sec ^ h_trk ^ h_id2 ^ h_id1) != 0:
-							err_code = 0x09
-						elif master_id1 is not None and (h_id1 != master_id1 or h_id2 != master_id2):
-							err_code = 0x0B
-
-						d_pos = pos + 10
-						while d_pos < n_len - 1 and not (trk_data[d_pos] == 0xFF and trk_data[d_pos + 1] == 0xFF):
-							d_pos += 1
-						while d_pos < n_len and trk_data[d_pos] == 0xFF:
-							d_pos += 1
-						if d_pos + 325 <= n_len:
-							dat260, dat_gcr_ok = cls._decode_gcr_slice(trk_data[d_pos : d_pos + 325])
-							if len(dat260) >= 258:
-								payload256 = dat260[1:257]
-								d_desc = dat260[0]
-								d_chk = dat260[257]
-								calc_chk = 0
-								for bv in payload256:
-									calc_chk ^= bv
-								if err_code == 0x01:
-									if d_desc != 0x07 or not dat_gcr_ok:
-										err_code = 0x04
-									elif d_chk != calc_chk:
-										err_code = 0x05
-								return payload256, err_code
-						found_hdr_err = err_code if err_code != 0x01 else 0x04
-			pos += 1
-
-		if hasattr(g64_handler, "read_virtual_sector"):
-			try:
-				sec_b = g64_handler.read_virtual_sector(track, sector)
-				if sec_b and len(sec_b) >= 256:
-					return bytes(sec_b[:256]), (found_hdr_err or 0x01)
-			except Exception:
-				pass
-		return b"\x00" * 256, (found_hdr_err or 0x02)
 	@staticmethod
 	def _flush_target_container(dst_handler, dst_panel=None):
 		"""Persists modified target D64/G64 payload back to Host OS file, CMD partition, or parent archive."""
@@ -22657,6 +22589,24 @@ class DiskValidatorEngine:
 				handler.write_virtual_sector(1, sec_no, bytes(new))
 
 	@classmethod
+	def _find_unreadable_link(cls, handler, max_t, fmt):
+		"""Follows the directory and all files without changing anything. Returns a warning if a sector on the way is
+		unreadable: the rest of that chain would be marked as free."""
+		FileCopyEngine.take_read_problems(handler)
+		if not hasattr(handler, "take_read_problems"):
+			return ""
+		handler.read_virtual_sector(18, 0)
+		seen, place = set(), (18, 1)
+		while place[0] and place not in seen and place[0] <= max_t and place[1] < ImageGeometryRegistry.get_sectors_in_track(fmt, place[0]):
+			seen.add(place)
+			sector = bytes(handler.read_virtual_sector(*place))
+			for offset in range(2, 256, 32):
+				if sector[offset] & 0x80:
+					cls._walk_file_and_aux_chains(handler, sector[offset : offset + 32], max_t, fmt, set())
+			place = (sector[0], sector[1])
+		return FileCopyEngine.take_read_problems(handler)
+
+	@classmethod
 	def validate_disk(cls, panel):
 		"""Validates active mounted CBM disk/partition, removes splat files, and rebuilds accurate BAM."""
 		if not cls.can_validate_panel(panel):
@@ -22758,6 +22708,9 @@ class DiskValidatorEngine:
 		else:
 			bam_mgr = BAMManager(h)
 			max_t = bam_mgr.params["max_tracks"]
+			problem = cls._find_unreadable_link(h, max_t, fmt)
+			if problem:
+				return False, f"ERROR: Nothing was changed, because files could get lost. {problem}"
 			allocated.add((18, 0))
 			if fmt == "D71":
 				allocated.update((53, s) for s in range(19)) # A 1571 keeps this whole track for its second BAM
@@ -23221,9 +23174,10 @@ class ArchiveCreateEngine:
 		return bytes(ord(c) - 32 if "a" <= c <= "z" else ord(c) + 128 if "A" <= c <= "Z" else ord(c) if 32 <= ord(c) <= 126 else 63 for c in text)
 
 	@classmethod
-	def _load_files(cls, panel, items, progress_fn=None, native_geos=False):
+	def _load_files(cls, panel, items, progress_fn=None, native_geos=False, damaged=None):
 		"""Returns [(PETSCII name, type letter, data), ...]. Raises ValueError with a message for the user.
-		With native_geos, GEOS files (and .cvt files in a PC folder) get the letter G and keep their GEOS name."""
+		With native_geos, GEOS files (and .cvt files in a PC folder) get the letter G and keep their GEOS name.
+		Names of files with unreadable sectors are added to damaged."""
 		cfg = ConfigurationManager.load_application_settings()
 		respect_ext, default_type = cfg.get("respect_cbm_extensions", True), cfg.get("default_cbm_filetype", "PRG")
 		handler = panel.get("vfs_handler") if panel.get("is_in_container") else None
@@ -23236,6 +23190,7 @@ class ArchiveCreateEngine:
 			if handler and DirectoryLine.is_item(handler, item):
 				continue
 			geos = FileCopyEngine.get_geos_label(handler, item) if handler else None
+			FileCopyEngine.take_read_problems(handler)
 			try:
 				if handler is None:
 					with open(os.path.join(panel["current_path"], name), "rb") as f_in:
@@ -23246,6 +23201,8 @@ class ArchiveCreateEngine:
 					data = handler.extract_file_bytes(item.get("vfs_meta") or {})
 			except Exception as err:
 				raise ValueError(f"Could not read '{name}': {err}") from None
+			if FileCopyEngine.take_read_problems(handler) and damaged is not None:
+				damaged.append(name)
 			if not data:
 				raise ValueError(f"'{name}' is empty. Commodore archives can't hold empty files.")
 
@@ -23905,7 +23862,7 @@ class ArchiveCreateEngine:
 		if not row["enabled"]:
 			return False, f"ERROR: {row['note']}"
 
-		note = ""
+		note, damaged = "", []
 		try:
 			if key in cls.ZIPCODE_PREFIX:
 				if progress_fn:
@@ -23923,7 +23880,7 @@ class ArchiveCreateEngine:
 					respect = ConfigurationManager.load_application_settings().get("respect_cbm_extensions", True)
 					outputs = [(FileCopyEngine.sanitize_for_host_os(out_name, "PRG", respect), part) for out_name, part in outputs]
 			else:
-				files = cls._load_files(source, cls.get_source_items(app_state, target_side), progress_fn, native_geos=key == "WR3")
+				files = cls._load_files(source, cls.get_source_items(app_state, target_side), progress_fn, native_geos=key == "WR3", damaged=damaged)
 				if key == "LNX":
 					data = cls.build_lnx(files)
 				elif key == "LBR":
@@ -23941,6 +23898,9 @@ class ArchiveCreateEngine:
 		for item in source.get("file_list", []):
 			item.pop("selected", None)
 		FileCopyEngine.refresh_after_host_change(app_state, target_side)
+		if damaged:
+			more = f" and {len(damaged) - 1} more" if len(damaged) > 1 else ""
+			message = f"WARNING: '{damaged[0]}'{more} damaged on the source disk and may be wrong in the archive. {message}"
 		return True, message + note
 
 # ----------------------------------------------------------------------------

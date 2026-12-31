@@ -141,6 +141,24 @@ class DiskValidatorEngine:
 				handler.write_virtual_sector(1, sec_no, bytes(new))
 
 	@classmethod
+	def _find_unreadable_link(cls, handler, max_t, fmt):
+		"""Follows the directory and all files without changing anything. Returns a warning if a sector on the way is
+		unreadable: the rest of that chain would be marked as free."""
+		FileCopyEngine.take_read_problems(handler)
+		if not hasattr(handler, "take_read_problems"):
+			return ""
+		handler.read_virtual_sector(18, 0)
+		seen, place = set(), (18, 1)
+		while place[0] and place not in seen and place[0] <= max_t and place[1] < ImageGeometryRegistry.get_sectors_in_track(fmt, place[0]):
+			seen.add(place)
+			sector = bytes(handler.read_virtual_sector(*place))
+			for offset in range(2, 256, 32):
+				if sector[offset] & 0x80:
+					cls._walk_file_and_aux_chains(handler, sector[offset : offset + 32], max_t, fmt, set())
+			place = (sector[0], sector[1])
+		return FileCopyEngine.take_read_problems(handler)
+
+	@classmethod
 	def validate_disk(cls, panel):
 		"""Validates active mounted CBM disk/partition, removes splat files, and rebuilds accurate BAM."""
 		if not cls.can_validate_panel(panel):
@@ -242,6 +260,9 @@ class DiskValidatorEngine:
 		else:
 			bam_mgr = BAMManager(h)
 			max_t = bam_mgr.params["max_tracks"]
+			problem = cls._find_unreadable_link(h, max_t, fmt)
+			if problem:
+				return False, f"ERROR: Nothing was changed, because files could get lost. {problem}"
 			allocated.add((18, 0))
 			if fmt == "D71":
 				allocated.update((53, s) for s in range(19)) # A 1571 keeps this whole track for its second BAM

@@ -1,6 +1,6 @@
 class ConfigurationManager:
 	"""Handles robust JSON configuration file operations with version matrix matching."""
-	VERSION = "2.3.0" # Added PETSCII picker for names, reordering/sorting files and adding dividers in directories, and right-click to select a range of files
+	VERSION = "2.3.1" # Fixed G64 sectors that were wrongly read as empty, safer writing to G64 images, and warnings about unreadable sectors
 	FILE_NAME = "c64_file_explorer_config.json"
 	DEFAULT_CONFIG = {
 		"version": VERSION,

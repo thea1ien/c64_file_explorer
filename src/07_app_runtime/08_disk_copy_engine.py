@@ -106,87 +106,16 @@ class DiskCopyEngine:
 
 	@classmethod
 	def _extract_g64_sector_with_error(cls, g64_handler, track, sector):
-		"""Extracts (256_byte_payload, d64_error_code) from a G64 track stream (Maverick best-effort mode)."""
-		raw = bytes(getattr(g64_handler, "payload", b""))
-		if len(raw) < 0x0C + 84 * 4:
-			return b"\x00" * 256, 0x02
+		"""Returns (256 bytes, D64 error code) of a sector, as a 1541 would read it."""
+		code, _ = g64_handler.sector_error(track, sector)
+		data = bytes(g64_handler.read_virtual_sector(track, sector))
+		if code == 1:
+			disk_id = bytes(g64_handler.read_virtual_sector(18, 0)[0xA2:0xA4])
+			if any(disk_id) and bytes(g64_handler.sector_header_ids[(track, sector)]) != disk_id:
+				code = 0x0B
+		g64_handler.take_read_problems() # The caller counts and reports the errors
+		return data, code
 
-		ht_idx = (int(track) - 1) * 2
-		off_pos = 0x0C + (ht_idx * 4)
-		if off_pos + 4 > len(raw):
-			return b"\x00" * 256, 0x02
-
-		trk_off = int.from_bytes(raw[off_pos : off_pos + 4], "little")
-		if trk_off == 0 or trk_off + 2 > len(raw):
-			return b"\x00" * 256, 0x02
-
-		trk_len = int.from_bytes(raw[trk_off : trk_off + 2], "little")
-		trk_data = raw[trk_off + 2 : trk_off + 2 + trk_len]
-		if len(trk_data) < 20 or b"\xFF\xFF" not in trk_data:
-			return b"\x00" * 256, 0x02
-
-		master_id1, master_id2 = None, None
-		if hasattr(g64_handler, "read_virtual_sector"):
-			try:
-				t18 = g64_handler.read_virtual_sector(18, 0)
-				if t18 and len(t18) >= 0xA4 and (t18[0xA2] != 0 or t18[0xA3] != 0):
-					master_id1, master_id2 = int(t18[0xA2]), int(t18[0xA3])
-			except Exception:
-				pass
-
-		pos = 0
-		n_len = len(trk_data)
-		found_hdr_err = None
-
-		while pos < n_len - 12:
-			if trk_data[pos] == 0xFF and trk_data[pos + 1] == 0xFF:
-				while pos < n_len and trk_data[pos] == 0xFF:
-					pos += 1
-				if pos + 10 > n_len:
-					break
-				hdr8, hdr_gcr_ok = cls._decode_gcr_slice(trk_data[pos : pos + 10])
-				if len(hdr8) >= 6:
-					h_desc, h_chk, h_sec, h_trk, h_id2, h_id1 = hdr8[0], hdr8[1], hdr8[2], hdr8[3], hdr8[4], hdr8[5]
-					if h_sec == sector and h_trk == track:
-						err_code = 0x01
-						if h_desc != 0x08 or not hdr_gcr_ok:
-							err_code = 0x03
-						elif (h_chk ^ h_sec ^ h_trk ^ h_id2 ^ h_id1) != 0:
-							err_code = 0x09
-						elif master_id1 is not None and (h_id1 != master_id1 or h_id2 != master_id2):
-							err_code = 0x0B
-
-						d_pos = pos + 10
-						while d_pos < n_len - 1 and not (trk_data[d_pos] == 0xFF and trk_data[d_pos + 1] == 0xFF):
-							d_pos += 1
-						while d_pos < n_len and trk_data[d_pos] == 0xFF:
-							d_pos += 1
-						if d_pos + 325 <= n_len:
-							dat260, dat_gcr_ok = cls._decode_gcr_slice(trk_data[d_pos : d_pos + 325])
-							if len(dat260) >= 258:
-								payload256 = dat260[1:257]
-								d_desc = dat260[0]
-								d_chk = dat260[257]
-								calc_chk = 0
-								for bv in payload256:
-									calc_chk ^= bv
-								if err_code == 0x01:
-									if d_desc != 0x07 or not dat_gcr_ok:
-										err_code = 0x04
-									elif d_chk != calc_chk:
-										err_code = 0x05
-								return payload256, err_code
-						found_hdr_err = err_code if err_code != 0x01 else 0x04
-			pos += 1
-
-		if hasattr(g64_handler, "read_virtual_sector"):
-			try:
-				sec_b = g64_handler.read_virtual_sector(track, sector)
-				if sec_b and len(sec_b) >= 256:
-					return bytes(sec_b[:256]), (found_hdr_err or 0x01)
-			except Exception:
-				pass
-		return b"\x00" * 256, (found_hdr_err or 0x02)
 	@staticmethod
 	def _flush_target_container(dst_handler, dst_panel=None):
 		"""Persists modified target D64/G64 payload back to Host OS file, CMD partition, or parent archive."""

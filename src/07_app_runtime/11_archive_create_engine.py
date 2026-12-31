@@ -166,9 +166,10 @@ class ArchiveCreateEngine:
 		return bytes(ord(c) - 32 if "a" <= c <= "z" else ord(c) + 128 if "A" <= c <= "Z" else ord(c) if 32 <= ord(c) <= 126 else 63 for c in text)
 
 	@classmethod
-	def _load_files(cls, panel, items, progress_fn=None, native_geos=False):
+	def _load_files(cls, panel, items, progress_fn=None, native_geos=False, damaged=None):
 		"""Returns [(PETSCII name, type letter, data), ...]. Raises ValueError with a message for the user.
-		With native_geos, GEOS files (and .cvt files in a PC folder) get the letter G and keep their GEOS name."""
+		With native_geos, GEOS files (and .cvt files in a PC folder) get the letter G and keep their GEOS name.
+		Names of files with unreadable sectors are added to damaged."""
 		cfg = ConfigurationManager.load_application_settings()
 		respect_ext, default_type = cfg.get("respect_cbm_extensions", True), cfg.get("default_cbm_filetype", "PRG")
 		handler = panel.get("vfs_handler") if panel.get("is_in_container") else None
@@ -181,6 +182,7 @@ class ArchiveCreateEngine:
 			if handler and DirectoryLine.is_item(handler, item):
 				continue
 			geos = FileCopyEngine.get_geos_label(handler, item) if handler else None
+			FileCopyEngine.take_read_problems(handler)
 			try:
 				if handler is None:
 					with open(os.path.join(panel["current_path"], name), "rb") as f_in:
@@ -191,6 +193,8 @@ class ArchiveCreateEngine:
 					data = handler.extract_file_bytes(item.get("vfs_meta") or {})
 			except Exception as err:
 				raise ValueError(f"Could not read '{name}': {err}") from None
+			if FileCopyEngine.take_read_problems(handler) and damaged is not None:
+				damaged.append(name)
 			if not data:
 				raise ValueError(f"'{name}' is empty. Commodore archives can't hold empty files.")
 
@@ -850,7 +854,7 @@ class ArchiveCreateEngine:
 		if not row["enabled"]:
 			return False, f"ERROR: {row['note']}"
 
-		note = ""
+		note, damaged = "", []
 		try:
 			if key in cls.ZIPCODE_PREFIX:
 				if progress_fn:
@@ -868,7 +872,7 @@ class ArchiveCreateEngine:
 					respect = ConfigurationManager.load_application_settings().get("respect_cbm_extensions", True)
 					outputs = [(FileCopyEngine.sanitize_for_host_os(out_name, "PRG", respect), part) for out_name, part in outputs]
 			else:
-				files = cls._load_files(source, cls.get_source_items(app_state, target_side), progress_fn, native_geos=key == "WR3")
+				files = cls._load_files(source, cls.get_source_items(app_state, target_side), progress_fn, native_geos=key == "WR3", damaged=damaged)
 				if key == "LNX":
 					data = cls.build_lnx(files)
 				elif key == "LBR":
@@ -886,4 +890,7 @@ class ArchiveCreateEngine:
 		for item in source.get("file_list", []):
 			item.pop("selected", None)
 		FileCopyEngine.refresh_after_host_change(app_state, target_side)
+		if damaged:
+			more = f" and {len(damaged) - 1} more" if len(damaged) > 1 else ""
+			message = f"WARNING: '{damaged[0]}'{more} damaged on the source disk and may be wrong in the archive. {message}"
 		return True, message + note

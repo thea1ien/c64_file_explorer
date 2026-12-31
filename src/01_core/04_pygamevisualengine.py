@@ -1695,7 +1695,12 @@ class PygameVisualEngine:
 				c_off = ctx.get("cursor_offset", 0)
 				ed_hdr = f" DISK SECTOR EDITOR │ {ctx.get('format_type', 'D64')} MODE │ TRACK: {ctx.get('track', 1):<3} │ SECTOR: {ctx.get('sector', 0):<3}"
 				screen.blit(font_obj.render(ed_hdr, True, PygameVisualEngine.C64_PALETTE[1]), (4 * char_w, 5 * char_h))
-				screen.blit(font_obj.render("─" * 72, True, PygameVisualEngine.C64_PALETTE[3]), (4 * char_w, 6 * char_h))
+				check = getattr(ctx.get("vfs_handler"), "sector_problem", None)
+				problem = check(ctx.get("track", 1), ctx.get("sector", 0)) if check else ""
+				if problem:
+					screen.blit(font_obj.render(f"WARNING: {problem}"[:74], True, PygameVisualEngine.C64_PALETTE[7]), (4 * char_w, 6 * char_h))
+				else:
+					screen.blit(font_obj.render("─" * 72, True, PygameVisualEngine.C64_PALETTE[3]), (4 * char_w, 6 * char_h))
 				screen.blit(font_obj.render("Offset", True, PygameVisualEngine.C64_PALETTE[1]), (2 * char_w, 7 * char_h))
 				for col_idx in range(16):
 					screen.blit(font_obj.render(f"{col_idx:02X}", True, PygameVisualEngine.C64_PALETTE[1]), ((11 + (col_idx * 3)) * char_w, 7 * char_h))
@@ -2912,14 +2917,18 @@ class PygameVisualEngine:
 										try:
 											if target_panel.get("is_in_container") and target_panel.get("vfs_handler") and "vfs_meta" in sel_file:
 												vfs_node = sel_file["vfs_meta"]
+												FileCopyEngine.take_read_problems(target_panel["vfs_handler"])
 												payload = target_panel["vfs_handler"].extract_file_bytes(vfs_node)
+												problem = FileCopyEngine.take_read_problems(target_panel["vfs_handler"])
 											else:
 												full_host_p = os.path.join(target_panel.get("current_path", ""), sel_file["name"])
+												problem = ""
 												with open(full_host_p, "rb") as f_host:
 													payload = f_host.read()
 											global_tui_state["viewer_runtime_context"] = {
 												"file_name": sel_file["name"],
 												"payload": payload,
+												"notice": f"WARNING: {problem}" if problem else "",
 												"display_mode": "PROMPT",
 												"scroll_row": 0,
 												"lowercase_toggle": True,

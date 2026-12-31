@@ -3092,9 +3092,12 @@ def main_orchestration_loop(stdscr):
 								try:
 									if panel_obj.get("is_in_container") and panel_obj.get("vfs_handler"):
 										vfs_node = sel_file["vfs_meta"]
+										FileCopyEngine.take_read_problems(panel_obj["vfs_handler"])
 										payload = panel_obj["vfs_handler"].extract_file_bytes(vfs_node)
+										problem = FileCopyEngine.take_read_problems(panel_obj["vfs_handler"])
 									else:
 										# Stream straight off your local hard drive file!
+										problem = ""
 										full_host_file_path = os.path.join(panel_obj["current_path"], sel_file["name"])
 										with open(full_host_file_path, 'rb') as host_file_stream:
 											payload = host_file_stream.read()
@@ -3102,6 +3105,7 @@ def main_orchestration_loop(stdscr):
 									app_state["viewer_runtime_context"] = {
 										"file_name": sel_file["name"], 
 										"payload": payload, 
+										"notice": f"WARNING: {problem}" if problem else "",
 										"display_mode": "PROMPT", 
 										"scroll_row": 0, 
 										"lowercase_toggle": True

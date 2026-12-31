@@ -21,6 +21,10 @@ class TUISectorEditorRenderer:
 		coord_line = f"VIEWING LOCATIONS -> TRACK: {editor_state['track']:02d} │ SECTOR: {editor_state['sector']:02d} │ BLOCK LIMITS: 1-{editor_state['max_track']}"
 		stdscr.addstr(3, 2, coord_line, curses.A_BOLD)
 		stdscr.addstr(4, 0, "├" + "─" * (max_cols - 2) + "┤")
+		check = getattr(editor_state.get("vfs_handler"), "sector_problem", None)
+		problem = check(editor_state["track"], editor_state["sector"]) if check else ""
+		if problem:
+			stdscr.addstr(4, 2, f" WARNING: {problem} "[:max_cols - 4], curses.color_pair(5) | curses.A_BOLD)
 		stdscr.addstr(5, 7, "00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F │ ASCII / PETSCII CHARACTER VIEW")
 		stdscr.addstr(6, 2, "── ─────────────────────────────────────────────── ┼ ────────────────────────────────")
 

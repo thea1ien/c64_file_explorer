@@ -298,6 +298,12 @@ class FileCopyEngine:
 		return "CONVERT"
 
 	@staticmethod
+	def take_read_problems(handler):
+		"""Returns a warning about unreadable sectors a disk image was read from since the last call, or an empty text."""
+		take = getattr(handler, "take_read_problems", None)
+		return take() if take else ""
+
+	@staticmethod
 	def is_damaged_on_disk(handler, vfs_meta):
 		"""True if a file's chain of sectors on a disk image is broken, so that only part of it can be read."""
 		fmt = getattr(handler, "format_type", "")
@@ -357,6 +363,7 @@ class FileCopyEngine:
 		if DirectoryLine.is_item(handler, item):
 			return None, None, f"SKIPPED '{name}': it is only a line in the directory."
 		geos_label = FileCopyEngine.get_geos_label(handler, item)
+		FileCopyEngine.take_read_problems(handler)
 		try:
 			if geos_label and not vfs_meta.get("is_geos"):
 				raw_bytes = GEOSEngine.read_file(handler, vfs_meta["raw_slot"])
@@ -364,6 +371,8 @@ class FileCopyEngine:
 				raw_bytes = handler.extract_file_bytes(vfs_meta)
 				if not geos_label and FileCopyEngine.is_damaged_on_disk(handler, vfs_meta):
 					damaged.append(name)
+			if FileCopyEngine.take_read_problems(handler) and name not in damaged:
+				damaged.append(name)
 		except Exception as err:
 			return None, None, f"READ ERROR '{name}': {err}"
 		if RELEngine.is_rel(item):
@@ -437,7 +446,7 @@ class FileCopyEngine:
 		last = next((note for note in reversed(notes) if note), "Nothing to copy.")
 		message = last if len(items) == 1 else f"Copied {copied}/{len(items)} file(s). {last}"
 		if damaged and copied:
-			message = f"WARNING: {len(damaged)} damaged on the source disk and may be incomplete, such as '{damaged[0]}'. {message}"
+			message = f"WARNING: {len(damaged)} damaged on the source disk and may be incomplete or wrong, such as '{damaged[0]}'. {message}"
 		app_state["command_buffer"] = message
 		return copied > 0
 
@@ -608,6 +617,6 @@ class FileCopyEngine:
 		app_state["command_buffer"] = last_status if len(selected_items) == 1 else f"Copied {copied_count}/{len(selected_items)} file(s). {last_status}"
 		if damaged and copied_count:
 			names = f"'{damaged[0]}' is" if len(damaged) == 1 else f"'{damaged[0]}' and {len(damaged) - 1} more are"
-			app_state["command_buffer"] = f"WARNING: {names} damaged on the source disk and may be incomplete. {app_state['command_buffer']}"
+			app_state["command_buffer"] = f"WARNING: {names} damaged on the source disk and may be incomplete or wrong. {app_state['command_buffer']}"
 		return copied_count > 0
 

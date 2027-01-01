@@ -1,4 +1,4 @@
-C64_File_Explorer - A Python program to perform various functions on C64 disk images and files! (v2.4.0)
+C64_File_Explorer - A Python program to perform various functions on C64 disk images and files! (v2.5.0)
 
 Users may now download and run a standalone executable instead of installing Python.
 Check out the releases page on the right side of the main repo page for executables for Windows x64, Linux x64, macOS Intel and macOS Silicon
@@ -81,14 +81,18 @@ Currently working functions:
 	I've also added a new option to reverse/inverse the current BAM. Any easy way to either mark a completely empty
 	BAM to being almost full, or if you accidently confused the USED and FREE sectors.
 	
-	A GCR viewer for .G64 images ("View GCR Stream" in the Left and Right menus) - Shows how the disk is really recorded. It only
-	looks at the image and never changes it.
+	A GCR editor for .G64 images ("View/Edit GCR Stream" in the Left and Right menus) - Shows how the disk is really recorded, and
+	can change it. Nothing is written to the image until you choose Write to Image, and every change can be undone.
 	Track overview: the density, length, sync marks and good or bad sectors of every track, with half-tracks and anything unusual
 	Blocks: everything between two sync marks, with its position and sync length in bits, the size of the gap after it, and if it
 	is the header or the data of a sector. A bad checksum or bad GCR can be deliberate, as part of a copy protection
 	Block: the GCR bytes next to what they decode to, or disassembled at a start address of your choice
 	Alignment map: where a sector starts on each track, and if the tracks are lined up with each other
 	Whole track: all bytes as they are stored in the image, with the sync marks
+	Edit: type over the GCR bytes, the decoded bytes or the text of a block, or over any byte of the whole track. A checksum is only
+	corrected if you ask for it, as a wrong one can be part of a copy protection. A track always keeps its length
+	Rotate: move the start of a track by bytes or degrees, or start it at a block. Line up: rotate all tracks so that a sector starts
+	at the same place on each of them, or a number of degrees after the track before
 	
 	If both panels show the same folder or the same disk image, a change made in one of them shows up in the other one too.
 	

@@ -1820,10 +1820,14 @@ class PygameVisualEngine:
 						if g_marked:
 							pygame.draw.rect(screen, palette[1], (3 * char_w, g_y, 74 * char_w, char_h))
 						screen.blit(font_obj.render(g_text[:g_room], True, palette[6 if g_marked else g_colors[g_color]]), (3 * char_w, g_y))
+					if g_view["cursor"]:
+						r_g, g_col = g_view["cursor"]
+						pygame.draw.rect(screen, palette[1], (3 * char_w + g_col * letter_w, (7 + r_g) * char_h, letter_w, char_h))
+						screen.blit(font_obj.render(g_view["rows"][r_g][0][g_col], True, palette[6]), (3 * char_w + g_col * letter_w, (7 + r_g) * char_h))
 					screen.blit(font_obj.render(g_view["status"], True, palette[7]), (3 * char_w, 25 * char_h))
 					for r_g, g_line in enumerate(g_view["footer"]):
-						screen.blit(font_obj.render(g_line, True, palette[1]), (3 * char_w, (27 + r_g) * char_h))
-					g_ctx["click_lines"] = [(27 + r_g, g_line) for r_g, g_line in enumerate(g_view["footer"])]
+						screen.blit(font_obj.render(g_line, True, palette[1]), (3 * char_w, (26 + r_g) * char_h))
+					g_ctx["click_lines"] = [(26 + r_g, g_line) for r_g, g_line in enumerate(g_view["footer"])]
 
 			# --- NATIVE GRAPHICAL TEXT REPRESENTATION FILE VIEWING HUD ---
 			elif global_tui_state.get("menu_mode") == "PYGAME_VIEWER":
@@ -2004,9 +2008,9 @@ class PygameVisualEngine:
 							clicked = next((GCRViewEngine.line_key(g_ctx, g_line, (mx_px - 3 * char_w) // letter_w) for g_row, g_line in g_ctx.get("click_lines", []) if g_row == row_c), "")
 							if clicked and not GCRViewEngine.key(g_ctx, clicked):
 								global_tui_state["menu_mode"] = "PANELS"
-								global_tui_state["command_buffer"] = "Returned from the GCR viewer."
+								global_tui_state["command_buffer"] = "Returned from the GCR editor."
 							elif 7 <= row_c < 24 and g_ctx:
-								GCRViewEngine.click(g_ctx, row_c - 7)
+								GCRViewEngine.click(g_ctx, row_c - 7, (mx_px - 3 * char_w) // letter_w)
 							continue
 						if cur_mm == "PYGAME_VIEWER":
 							for row_l, col_l, text_l in global_tui_state.get("viewer_runtime_context", {}).get("click_rows", []):
@@ -2522,12 +2526,12 @@ class PygameVisualEngine:
 						g_ctx = global_tui_state.get("gcr_viewer_state", {})
 						g_names = {
 							pygame.K_UP: "UP", pygame.K_DOWN: "DOWN", pygame.K_LEFT: "LEFT", pygame.K_RIGHT: "RIGHT", pygame.K_PAGEUP: "PGUP", pygame.K_PAGEDOWN: "PGDN",
-							pygame.K_HOME: "HOME", pygame.K_END: "END", pygame.K_RETURN: "ENTER", pygame.K_KP_ENTER: "ENTER", pygame.K_ESCAPE: "ESC", pygame.K_BACKSPACE: "BACK",
+							pygame.K_HOME: "HOME", pygame.K_END: "END", pygame.K_RETURN: "ENTER", pygame.K_KP_ENTER: "ENTER", pygame.K_ESCAPE: "ESC", pygame.K_BACKSPACE: "BACK", pygame.K_TAB: "TAB",
 						}
 						g_name = g_names.get(event.key) or event.unicode
 						if not g_ctx or (g_name and not GCRViewEngine.key(g_ctx, g_name)):
 							global_tui_state["menu_mode"] = "PANELS"
-							global_tui_state["command_buffer"] = "Returned from the GCR viewer."
+							global_tui_state["command_buffer"] = "Returned from the GCR editor."
 						continue
 
 					elif event.key == pygame.K_F1:
@@ -2651,12 +2655,12 @@ class PygameVisualEngine:
 									}
 									global_tui_state["menu_mode"] = "PYGAME_BAM"
 								continue
-							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "View GCR Stream" in items[i_idx]:
+							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "GCR Stream" in items[i_idx]:
 								target_side = "left" if m_idx == 0 else "right"
 								m_panel = global_tui_state[target_side]
 								h_inst = m_panel.get("vfs_handler")
 								if m_panel.get("is_in_container") and h_inst and getattr(h_inst, "format_type", "") == "G64":
-									global_tui_state["gcr_viewer_state"] = GCRViewEngine.open(h_inst, m_panel["current_path"].split("//")[-1])
+									global_tui_state["gcr_viewer_state"] = GCRViewEngine.open(m_panel)
 									global_tui_state["menu_mode"] = "PYGAME_GCR"
 								continue
 							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Create 1581 Partition" in items[i_idx]:

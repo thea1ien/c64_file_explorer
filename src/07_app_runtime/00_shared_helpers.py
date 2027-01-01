@@ -1916,7 +1916,7 @@ def main_orchestration_loop(stdscr):
 				clicked = TUIGCRViewerRenderer.mouse(app_state.get("gcr_viewer_state") or {}, mx, my, bstate)
 				if clicked and not GCRViewEngine.key(app_state["gcr_viewer_state"], clicked):
 					app_state["menu_mode"] = "PANELS"
-					app_state["command_buffer"] = "Returned from the GCR viewer."
+					app_state["command_buffer"] = "Returned from the GCR editor."
 					stdscr.clear()
 				continue
 			kinds = EditorMouse.text_kinds(bstate)
@@ -2403,13 +2403,13 @@ def main_orchestration_loop(stdscr):
 					stdscr.clear()
 				continue
 				
-		# --- GCR VIEWER: THE ENGINE HANDLES ALL KEYS ---
+		# --- GCR EDITOR: THE ENGINE HANDLES ALL KEYS ---
 		if app_state.get("menu_mode") == "GCR_VIEWER":
 			ctx = app_state.get("gcr_viewer_state")
 			name = TUIGCRViewerRenderer.key_name(key_stroke) if isinstance(key_stroke, int) and key_stroke > 0 else ""
 			if not ctx or (name and not GCRViewEngine.key(ctx, name)):
 				app_state["menu_mode"] = "PANELS"
-				app_state["command_buffer"] = "Returned from the GCR viewer."
+				app_state["command_buffer"] = "Returned from the GCR editor."
 				stdscr.clear()
 			continue
 
@@ -2534,13 +2534,13 @@ def main_orchestration_loop(stdscr):
 							}
 							app_state["menu_mode"] = "EDITOR"
 							continue
-					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "View GCR Stream" in items[i_idx]:
+					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "GCR Stream" in items[i_idx]:
 						target_side = "left" if m_idx == 0 else "right"
 						menu_panel = app_state[target_side]
 						handler_instance = menu_panel.get("vfs_handler")
 						
 						if menu_panel.get("is_in_container") and getattr(handler_instance, "format_type", "") == "G64":
-							app_state["gcr_viewer_state"] = GCRViewEngine.open(handler_instance, menu_panel["current_path"].split("//")[-1])
+							app_state["gcr_viewer_state"] = GCRViewEngine.open(menu_panel)
 							app_state["menu_mode"] = "GCR_VIEWER"
 							continue
 					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Create Image" in items[i_idx]:

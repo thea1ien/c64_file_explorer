@@ -55,7 +55,7 @@ class TUIDropDownMenu:
 				if fmt in DiskValidatorEngine.SUPPORTED_FORMATS: # Archives have no block map
 					menu_items.append(" View BAM Editor ")
 				if fmt == "G64":
-					menu_items.append(" View GCR Stream ")
+					menu_items.append(" View/Edit GCR Stream ")
 				if fmt == "D81":
 					menu_items.append(" Create 1581 Partition ")
 			else:

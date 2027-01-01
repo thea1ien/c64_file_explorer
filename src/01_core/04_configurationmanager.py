@@ -1,6 +1,6 @@
 class ConfigurationManager:
 	"""Handles robust JSON configuration file operations with version matrix matching."""
-	VERSION = "2.4.0" # New GCR viewer for G64 images, and both panels stay up to date when they show the same folder or disk image
+	VERSION = "2.5.0" # The GCR viewer for G64 images can now edit, rotate and line up tracks
 	FILE_NAME = "c64_file_explorer_config.json"
 	DEFAULT_CONFIG = {
 		"version": VERSION,

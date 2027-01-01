@@ -145,6 +145,16 @@ class G64FileSystemPlugin(BaseVFSHandler):
 			
 		return bytes(self.payload[track_file_offset + 2 : track_file_offset + 2 + track_len]), speed_zone_val
 
+	def replace_raw_gcr_track(self, logical_track, raw):
+		"""Puts other GCR bytes of the same length in the place of a track, in memory only. Returns False if it can't be done."""
+		old, _ = self.get_raw_gcr_track_stream(logical_track)
+		if not old or len(old) != len(raw):
+			return False
+		entry = 12 + int(round((float(logical_track) - 1.0) * 2)) * 4
+		start = struct.unpack("<I", self.payload[entry : entry + 4])[0] + 2
+		self.payload[start : start + len(raw)] = raw
+		return True
+
 	def read_virtual_sector(self, track, sector):
 		"""High-level sector fetch hook. Automatically demodulates the requested 
 		track on-demand if it hasn't been cached yet.

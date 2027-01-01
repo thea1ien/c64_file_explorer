@@ -1,5 +1,5 @@
 class TUIGCRViewerRenderer:
-	"""Draws the GCR viewer in text mode. GCRViewEngine decides what is shown."""
+	"""Draws the GCR editor in text mode. GCRViewEngine decides what is shown."""
 	LIST_TOP = 5
 
 	@staticmethod
@@ -9,7 +9,7 @@ class TUIGCRViewerRenderer:
 		stdscr.erase()
 		max_y, max_x = stdscr.getmaxyx()
 		if max_y < 16 or max_x < 80:
-			stdscr.addstr(0, 0, "The GCR viewer needs a window of at least 80x16 characters. [ESC] Exit"[: max_x - 1])
+			stdscr.addstr(0, 0, "The GCR editor needs a window of at least 80x16 characters. [ESC] Exit"[: max_x - 1])
 			stdscr.refresh()
 			return
 		colors = {
@@ -17,7 +17,7 @@ class TUIGCRViewerRenderer:
 			"good": curses.color_pair(7), "warn": curses.color_pair(8), "head": curses.color_pair(9),
 		}
 		top = TUIGCRViewerRenderer.LIST_TOP
-		view = GCRViewEngine.screen(ctx, max_y - top - 5)
+		view = GCRViewEngine.screen(ctx, max_y - top - 6)
 		room = max_x - 4
 		stdscr.addstr(0, 2, view["title"][:room], colors["text"] | curses.A_BOLD)
 		stdscr.addstr(1, 2, "-" * room, colors["dim"])
@@ -28,10 +28,13 @@ class TUIGCRViewerRenderer:
 				stdscr.addstr(top + index, 2, text[:room].ljust(room), curses.color_pair(3))
 			else:
 				stdscr.addstr(top + index, 2, text[:room], colors[color])
-		stdscr.addstr(max_y - 4, 2, view["status"][:room], colors["warn"])
+		if view["cursor"]:
+			row, column = view["cursor"]
+			stdscr.addstr(top + row, 2 + column, view["rows"][row][0][column], curses.color_pair(3))
+		stdscr.addstr(max_y - 5, 2, view["status"][:room], colors["warn"])
 		for index, line in enumerate(view["footer"]):
-			stdscr.addstr(max_y - 3 + index, 2, line[:room], colors["text"])
-		ctx["click_lines"] = [(max_y - 3 + index, line) for index, line in enumerate(view["footer"])]
+			stdscr.addstr(max_y - 4 + index, 2, line[:room], colors["text"])
+		ctx["click_lines"] = [(max_y - 4 + index, line) for index, line in enumerate(view["footer"])]
 		stdscr.refresh()
 
 	@staticmethod
@@ -39,9 +42,9 @@ class TUIGCRViewerRenderer:
 		"""The name GCRViewEngine uses for a key of curses, or an empty text."""
 		names = {
 			curses.KEY_UP: "UP", curses.KEY_DOWN: "DOWN", curses.KEY_LEFT: "LEFT", curses.KEY_RIGHT: "RIGHT", curses.KEY_PPAGE: "PGUP", curses.KEY_NPAGE: "PGDN",
-			curses.KEY_HOME: "HOME", curses.KEY_END: "END", curses.KEY_BACKSPACE: "BACK", 8: "BACK", 127: "BACK", 10: "ENTER", 13: "ENTER", 343: "ENTER", 27: "ESC",
+			curses.KEY_HOME: "HOME", curses.KEY_END: "END", curses.KEY_BACKSPACE: "BACK", 8: "BACK", 127: "BACK", 9: "TAB", 10: "ENTER", 13: "ENTER", 343: "ENTER", 27: "ESC",
 		}
-		return names.get(code) or (chr(code) if 32 < code < 127 else "")
+		return names.get(code) or (chr(code) if 32 <= code < 127 else "")
 
 	@staticmethod
 	def mouse(ctx, x, y, bstate):
@@ -54,5 +57,5 @@ class TUIGCRViewerRenderer:
 					if y == row:
 						return GCRViewEngine.line_key(ctx, line, x - 2)
 				if 0 <= y - TUIGCRViewerRenderer.LIST_TOP < ctx["rows"]:
-					GCRViewEngine.click(ctx, y - TUIGCRViewerRenderer.LIST_TOP)
+					GCRViewEngine.click(ctx, y - TUIGCRViewerRenderer.LIST_TOP, x - 2)
 		return ""

@@ -52,6 +52,9 @@ except ImportError:
 		def getch(self):
 			return self._parent.getch()
 
+		def getch_or_wheel(self, buttons=False):
+			return self._parent.getch_or_wheel(buttons)
+
 	class _MouseRecord(ctypes.Structure):
 		_fields_ = [("x", ctypes.c_short), ("y", ctypes.c_short), ("buttons", ctypes.c_uint32), ("control", ctypes.c_uint32), ("flags", ctypes.c_uint32)]
 
@@ -2717,7 +2720,7 @@ class BasicProgram:
 
 class ConfigurationManager:
 	"""Handles robust JSON configuration file operations with version matrix matching."""
-	VERSION = "2.3.2" # Fixed importing a .g64 image into a CMD 1541 partition, which failed in 2.3.1
+	VERSION = "2.4.0" # New GCR viewer for G64 images, and both panels stay up to date when they show the same folder or disk image
 	FILE_NAME = "c64_file_explorer_config.json"
 	DEFAULT_CONFIG = {
 		"version": VERSION,
@@ -3080,7 +3083,7 @@ class EditorMouse:
 	The code that draws an editor notes where things are, in the units the mouse is reported in
 	(text cells or pixels). The clicks are looked up there, so both always agree.
 	"""
-	EDITOR_MODES = ("EDITOR", "BAM_EDITOR")
+	EDITOR_MODES = ("EDITOR", "BAM_EDITOR", "GCR_VIEWER")
 	DOUBLE_CLICK = 0.5 # Most seconds between the two clicks
 	_normal_interval = None
 
@@ -3326,6 +3329,24 @@ class EditorMouse:
 		"""Like label_key, but gives the key as the number that curses uses."""
 		key = EditorMouse.label_key(line, x)
 		return {None: -1, "ESC": 27, "ENTER": 10, "TAB": 9}.get(key) or ord(key.lower())
+
+	@staticmethod
+	def choice_at(line, column):
+		"""Returns the key of the answer at a place in a line such as "[Y] Yes   [N / ESC] No", as the number that curses uses, or -1."""
+		for part in re.finditer(r"\[(\w+)[^\]]*\][^\[│|]*", line):
+			if part.start() <= column < part.start() + len(part.group().rstrip()):
+				key = part.group(1).lower()
+				return 27 if key == "esc" else ord(key[0])
+		return -1
+
+	@staticmethod
+	def text_choice(window, line, left, top):
+		"""Waits for a key in a question box. A click on an answer gives its key. The line with the answers is at this place on the screen."""
+		key = EditorMouse.text_getch(window)
+		if key != getattr(curses, "KEY_MOUSE", 409):
+			return key
+		x, y = EditorMouse.text_click() or (-1, -1)
+		return EditorMouse.choice_at(line, x - left) if y == top else -1
 
 	@staticmethod
 	def text_kinds(bstate):
@@ -5624,6 +5645,7 @@ class PygameVisualEngine:
 		running_mirror = True
 		while running_mirror:
 			clock.tick(30)
+			PanelSync.run(global_tui_state)
 			screen.fill(PygameVisualEngine.C64_PALETTE.get(14))
 			m_mode_track = global_tui_state.get("menu_mode")
 			if m_mode_track == "PYGAME_VIEWER":
@@ -6005,22 +6027,23 @@ class PygameVisualEngine:
 
 			elif global_tui_state.get("menu_mode") == "PYGAME_GCR":
 				g_ctx = global_tui_state.get("gcr_viewer_state", {})
-				raw_gcr = g_ctx.get("raw_stream", b"")
-				s_off = g_ctx.get("scroll_offset", 0)
-				g_trk = g_ctx.get("track", 18)
-				screen.blit(font_obj.render(f" G64 RAW GCR STREAM VIEWER | TRACK: {g_trk:.1f} | SIZE: {len(raw_gcr)} BYTES"[:76], True, PygameVisualEngine.C64_PALETTE[7]), (3 * char_w, 4 * char_h))
-				screen.blit(font_obj.render("-" * 74, True, PygameVisualEngine.C64_PALETTE[3]), (3 * char_w, 5 * char_h))
-				for r_g in range(18):
-					off_g = s_off + (r_g * 16)
-					if off_g >= len(raw_gcr):
-						break
-					chunk_g = raw_gcr[off_g : off_g + 16]
-					hex_g = " ".join(f"{b:02X}" for b in chunk_g)
-					sync_tag = " [SYNC]" if b"\xFF\xFF" in chunk_g else ""
-					row_g = f"${off_g:04X}: {hex_g:<48}{sync_tag}"
-					col_g = PygameVisualEngine.C64_PALETTE[13] if sync_tag else PygameVisualEngine.C64_PALETTE[1]
-					screen.blit(font_obj.render(row_g[:74], True, col_g), (3 * char_w, (6 + r_g) * char_h))
-				screen.blit(font_obj.render(" [UP/DN/PGUP/PGDN] Scroll | [+/-] Half-Track | [Q/ESC] Exit", True, PygameVisualEngine.C64_PALETTE[1]), (3 * char_w, 26 * char_h))
+				if g_ctx:
+					palette = PygameVisualEngine.C64_PALETTE
+					g_colors = {"text": 1, "dim": 14, "bad": 10, "good": 13, "warn": 7, "head": 3}
+					g_view = GCRViewEngine.screen(g_ctx, 17)
+					g_room = 74 * char_w // letter_w
+					screen.blit(font_obj.render(g_view["title"][:g_room], True, palette[7]), (3 * char_w, 4 * char_h))
+					screen.blit(font_obj.render(g_view["headings"][0][:g_room], True, palette[3]), (3 * char_w, 5 * char_h))
+					screen.blit(font_obj.render(g_view["headings"][1], True, palette[1]), (3 * char_w, 6 * char_h))
+					for r_g, (g_text, g_color, g_marked) in enumerate(g_view["rows"]):
+						g_y = (7 + r_g) * char_h
+						if g_marked:
+							pygame.draw.rect(screen, palette[1], (3 * char_w, g_y, 74 * char_w, char_h))
+						screen.blit(font_obj.render(g_text[:g_room], True, palette[6 if g_marked else g_colors[g_color]]), (3 * char_w, g_y))
+					screen.blit(font_obj.render(g_view["status"], True, palette[7]), (3 * char_w, 25 * char_h))
+					for r_g, g_line in enumerate(g_view["footer"]):
+						screen.blit(font_obj.render(g_line, True, palette[1]), (3 * char_w, (27 + r_g) * char_h))
+					g_ctx["click_lines"] = [(27 + r_g, g_line) for r_g, g_line in enumerate(g_view["footer"])]
 
 			# --- NATIVE GRAPHICAL TEXT REPRESENTATION FILE VIEWING HUD ---
 			elif global_tui_state.get("menu_mode") == "PYGAME_VIEWER":
@@ -6196,6 +6219,15 @@ class PygameVisualEngine:
 								option_key = {" ": pygame.K_SPACE, "r": pygame.K_r, "w": pygame.K_w, "\x1b": pygame.K_ESCAPE}[option]
 								pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=option_key, unicode=option))
 							continue
+						if cur_mm == "PYGAME_GCR":
+							g_ctx = global_tui_state.get("gcr_viewer_state", {})
+							clicked = next((GCRViewEngine.line_key(g_ctx, g_line, (mx_px - 3 * char_w) // letter_w) for g_row, g_line in g_ctx.get("click_lines", []) if g_row == row_c), "")
+							if clicked and not GCRViewEngine.key(g_ctx, clicked):
+								global_tui_state["menu_mode"] = "PANELS"
+								global_tui_state["command_buffer"] = "Returned from the GCR viewer."
+							elif 7 <= row_c < 24 and g_ctx:
+								GCRViewEngine.click(g_ctx, row_c - 7)
+							continue
 						if cur_mm == "PYGAME_VIEWER":
 							for row_l, col_l, text_l in global_tui_state.get("viewer_runtime_context", {}).get("click_rows", []):
 								label = EditorMouse.label_key(text_l, (mx_px - col_l * char_w) // letter_w) if row_c == row_l else None
@@ -6370,6 +6402,9 @@ class PygameVisualEngine:
 					elif global_tui_state.get("menu_mode") == "PYGAME_BAM":
 						if event.y:
 							EditorMouse.bam_event(global_tui_state.get("bam_editor_state", {}), "wheel_up" if event.y > 0 else "wheel_down", 0, 0)
+					elif global_tui_state.get("menu_mode") == "PYGAME_GCR":
+						if event.y and global_tui_state.get("gcr_viewer_state"):
+							GCRViewEngine.wheel(global_tui_state["gcr_viewer_state"], -event.y)
 					elif global_tui_state.get("menu_mode") == "PYGAME_VIEWER":
 						v_ctx = global_tui_state.get("viewer_runtime_context", {})
 						if v_ctx.get("display_mode", "PROMPT") != "PROMPT":
@@ -6705,31 +6740,14 @@ class PygameVisualEngine:
 
 					elif mm_mode == "PYGAME_GCR":
 						g_ctx = global_tui_state.get("gcr_viewer_state", {})
-						ah = g_ctx.get("vfs_handler")
-						g_trk = g_ctx.get("track", 18)
-						s_off = g_ctx.get("scroll_offset", 0)
-						r_len = len(g_ctx.get("raw_stream", b""))
-						if event.key in (pygame.K_ESCAPE, pygame.K_q):
+						g_names = {
+							pygame.K_UP: "UP", pygame.K_DOWN: "DOWN", pygame.K_LEFT: "LEFT", pygame.K_RIGHT: "RIGHT", pygame.K_PAGEUP: "PGUP", pygame.K_PAGEDOWN: "PGDN",
+							pygame.K_HOME: "HOME", pygame.K_END: "END", pygame.K_RETURN: "ENTER", pygame.K_KP_ENTER: "ENTER", pygame.K_ESCAPE: "ESC", pygame.K_BACKSPACE: "BACK",
+						}
+						g_name = g_names.get(event.key) or event.unicode
+						if not g_ctx or (g_name and not GCRViewEngine.key(g_ctx, g_name)):
 							global_tui_state["menu_mode"] = "PANELS"
-							global_tui_state["command_buffer"] = "Returned from GCR Stream Viewer."
-						elif event.key == pygame.K_DOWN and s_off + 16 < r_len:
-							g_ctx["scroll_offset"] = s_off + 16
-						elif event.key == pygame.K_UP and s_off >= 16:
-							g_ctx["scroll_offset"] = s_off - 16
-						elif event.key == pygame.K_PAGEDOWN and s_off + 288 < r_len:
-							g_ctx["scroll_offset"] = s_off + 288
-						elif event.key == pygame.K_PAGEUP:
-							g_ctx["scroll_offset"] = max(0, s_off - 288)
-						elif event.key in (pygame.K_PLUS, pygame.K_KP_PLUS, pygame.K_EQUALS) and g_trk < 42.5 and ah:
-							g_ctx["track"] = g_trk + 0.5
-							td, _ = ah.get_raw_gcr_track_stream(g_ctx["track"])
-							g_ctx["raw_stream"] = bytearray(td)
-							g_ctx["scroll_offset"] = 0
-						elif event.key in (pygame.K_MINUS, pygame.K_KP_MINUS) and g_trk > 1.0 and ah:
-							g_ctx["track"] = g_trk - 0.5
-							td, _ = ah.get_raw_gcr_track_stream(g_ctx["track"])
-							g_ctx["raw_stream"] = bytearray(td)
-							g_ctx["scroll_offset"] = 0
+							global_tui_state["command_buffer"] = "Returned from the GCR viewer."
 						continue
 
 					elif event.key == pygame.K_F1:
@@ -6858,14 +6876,7 @@ class PygameVisualEngine:
 								m_panel = global_tui_state[target_side]
 								h_inst = m_panel.get("vfs_handler")
 								if m_panel.get("is_in_container") and h_inst and getattr(h_inst, "format_type", "") == "G64":
-									td, _ = h_inst.get_raw_gcr_track_stream(18)
-									global_tui_state["gcr_viewer_state"] = {
-										"archive_name": m_panel["current_path"].split("//")[-1],
-										"track": 18,
-										"scroll_offset": 0,
-										"raw_stream": bytearray(td),
-										"vfs_handler": h_inst,
-									}
+									global_tui_state["gcr_viewer_state"] = GCRViewEngine.open(h_inst, m_panel["current_path"].split("//")[-1])
 									global_tui_state["menu_mode"] = "PYGAME_GCR"
 								continue
 							elif (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Create 1581 Partition" in items[i_idx]:
@@ -8165,11 +8176,12 @@ class TUIController:
 			stdscr.addstr(start_y + 1, start_x + 4, f" BATCH FILE TRANSFER INITIALIZATION GATEWAY ", curses.A_BOLD)
 			stdscr.addstr(start_y + 2, start_x + 2, "─" * (box_w - 4))
 			stdscr.addstr(start_y + 3, start_x + 4, f"Queue contains {selected_count} files. If duplicate names are found:")
-			stdscr.addstr(start_y + 5, start_x + 8, "[O] Overwrite Automatically   │   [A] Ask Individually", curses.A_REVERSE)
+			answers = "[O] Overwrite Automatically   │   [A] Ask Individually"
+			stdscr.addstr(start_y + 5, start_x + 8, answers, curses.A_REVERSE)
 			stdscr.attroff(curses.color_pair(4))
 			stdscr.refresh()
 
-			ch = stdscr.getch()
+			ch = EditorMouse.text_choice(stdscr, answers, start_x + 8, start_y + 5)
 			if ch in [ord('a'), ord('A')]:
 				return "ASK"
 			
@@ -8180,13 +8192,14 @@ class TUIController:
 					for r in range(box_h - 2):
 						stdscr.addstr(start_y + 1 + r, start_x + 1, " " * (box_w - 2))
 					
+					answers = "Confirm permanent replacement?   [Y] Yes   [N / ESC] No"
 					stdscr.addstr(start_y + 2, start_x + 4, "⚠️  CRITICAL DESTRUCTION WARNING!  ⚠️", curses.A_BOLD)
 					stdscr.addstr(start_y + 4, start_x + 4, "Overwrite ALL mode eliminates downstream safety prompts.")
-					stdscr.addstr(start_y + 5, start_x + 6, "Confirm permanent replacement action? (Y/N): ", curses.A_BOLD)
+					stdscr.addstr(start_y + 5, start_x + 6, answers, curses.A_BOLD)
 					stdscr.attroff(curses.color_pair(3))
 					stdscr.refresh()
 
-					warn_ch = stdscr.getch()
+					warn_ch = EditorMouse.text_choice(stdscr, answers, start_x + 6, start_y + 5)
 					if warn_ch in [ord('y'), ord('Y')]:
 						return "AUTO_OVERWRITE"
 					if warn_ch in [ord('n'), ord('N'), 27]:
@@ -8753,84 +8766,63 @@ class TUIDropDownMenu:
 # ----------------------------------------------------------------------------
 
 class TUIGCRViewerRenderer:
-	"""Centralized full-screen TUI rendering helper module that displays raw, unaligned 
-	GCR stream bytes with dynamic highlighting for hardware SYNC marks ($FF $FF).
-	Expanded to double the visible data density on screen.
-	"""
+	"""Draws the GCR viewer in text mode. GCRViewEngine decides what is shown."""
+	LIST_TOP = 5
+
 	@staticmethod
 	def paint_gcr_viewer_workspace(stdscr, ctx):
 		if not ctx:
 			return
-			
 		stdscr.erase()
 		max_y, max_x = stdscr.getmaxyx()
-		
-		archive_name = ctx.get("archive_name", "UNKNOWN CONTAINER")
-		track_num = ctx.get("track", 18)
-		scroll_off = ctx.get("scroll_offset", 0)
-		raw_stream = ctx.get("raw_stream", b"")
-		stream_len = len(raw_stream)
-
-		# 1. Paint Top Dashboard Control Rows
-		stdscr.addstr(1, 2, f"LOW-LEVEL MAGNETIC GCR TRACK STREAM VIEWER  |  CONTAINER: {archive_name[:35]}", curses.A_BOLD)
-		
-		# FIXED: Formats track_num safely as a float string layout property to cleanly showcase .5 entries!
-		track_str = f"{track_num:.1f}"
-		stdscr.addstr(2, 2, f"PHYSICAL TRACK: {track_str:>4} | STREAM SIZE: {stream_len:<5} Bytes | VIEW OFFSET: ${scroll_off:04X} / {scroll_off}", curses.A_NORMAL)
-		stdscr.addstr(3, 2, "=" * (max_x - 4))
-		
-		# Column index guide layout line
-		stdscr.addstr(4, 2, "Addr   00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F   ASCII", curses.A_UNDERLINE)
-
-		# empty data stream guard display check
-		if stream_len == 0:
-			stdscr.addstr(6, 4, f"NOTICE: No GCR magnetic track data exists for Track {track_str} inside this image.", curses.A_BOLD | curses.A_DIM)
-			stdscr.addstr(max_y - 2, 4, "CONTROLS: ARROWS/WASD = Scroll | +/- = Shift Tracks | Q/ESC = Exit", curses.A_DIM)
+		if max_y < 16 or max_x < 80:
+			stdscr.addstr(0, 0, "The GCR viewer needs a window of at least 80x16 characters. [ESC] Exit"[: max_x - 1])
 			stdscr.refresh()
 			return
-		# FIXED: Expanded view height boundaries calculation! 
-		# Instead of capping strictly at 16 rows, this dynamically calculates available 
-		# canvas lines up to 32 rows or more, maximizing visual density on large monitors.
-		view_height = min(36, max_y - 8)
-		
-		for row in range(view_height):
-			row_addr = scroll_off + (row * 16)
-			if row_addr >= stream_len:
-				break
-
-			# Print absolute address label column
-			stdscr.addstr(5 + row, 2, f"{row_addr:04X}: ")
-			
-			# Build 16-byte layout records row-by-row
-			for col in range(16):
-				byte_idx = row_addr + col
-				if byte_idx < stream_len:
-					b_val = raw_stream[byte_idx]
-					curr_x = 9 + (col * 3)
-					
-					# Highlighting logic flags 0xFF as a hardware magnetic SYNC block
-					is_sync = (b_val == 0xFF)
-					attr = curses.A_REVERSE if is_sync else curses.A_NORMAL
-					
-					stdscr.addstr(5 + row, curr_x, f"{b_val:02X}", attr)
-					stdscr.addstr(5 + row, curr_x + 2, " ")
-					
-					# Build ASCII translation character cell
-					if 32 <= b_val <= 126:
-						ascii_char = chr(b_val)
-					else:
-						ascii_char = "."
-					stdscr.addstr(5 + row, 59 + col, ascii_char)
-				else:
-					# Pad empty spacing trails
-					stdscr.addstr(5 + row, 9 + (col * 3), "   ")
-					stdscr.addstr(5 + row, 59 + col, " ")
-
-		# 3. Print Help Instructions Footer Line
-		stdscr.addstr(max_y - 2, 2, "ARROWS/WASD = Scroll | PGUP/PGDN = Jump | +/- = Shift Tracks | Q/ESC = Exit", curses.A_DIM)
+		colors = {
+			"text": curses.color_pair(2), "dim": curses.color_pair(2) | curses.A_DIM, "bad": curses.color_pair(6) | curses.A_BOLD,
+			"good": curses.color_pair(7), "warn": curses.color_pair(8), "head": curses.color_pair(9),
+		}
+		top = TUIGCRViewerRenderer.LIST_TOP
+		view = GCRViewEngine.screen(ctx, max_y - top - 5)
+		room = max_x - 4
+		stdscr.addstr(0, 2, view["title"][:room], colors["text"] | curses.A_BOLD)
+		stdscr.addstr(1, 2, "-" * room, colors["dim"])
+		stdscr.addstr(2, 2, view["headings"][0][:room], colors["warn"])
+		stdscr.addstr(4, 2, view["headings"][1][:room], colors["text"] | curses.A_BOLD)
+		for index, (text, color, marked) in enumerate(view["rows"]):
+			if marked:
+				stdscr.addstr(top + index, 2, text[:room].ljust(room), curses.color_pair(3))
+			else:
+				stdscr.addstr(top + index, 2, text[:room], colors[color])
+		stdscr.addstr(max_y - 4, 2, view["status"][:room], colors["warn"])
+		for index, line in enumerate(view["footer"]):
+			stdscr.addstr(max_y - 3 + index, 2, line[:room], colors["text"])
+		ctx["click_lines"] = [(max_y - 3 + index, line) for index, line in enumerate(view["footer"])]
 		stdscr.refresh()
 
+	@staticmethod
+	def key_name(code):
+		"""The name GCRViewEngine uses for a key of curses, or an empty text."""
+		names = {
+			curses.KEY_UP: "UP", curses.KEY_DOWN: "DOWN", curses.KEY_LEFT: "LEFT", curses.KEY_RIGHT: "RIGHT", curses.KEY_PPAGE: "PGUP", curses.KEY_NPAGE: "PGDN",
+			curses.KEY_HOME: "HOME", curses.KEY_END: "END", curses.KEY_BACKSPACE: "BACK", 8: "BACK", 127: "BACK", 10: "ENTER", 13: "ENTER", 343: "ENTER", 27: "ESC",
+		}
+		return names.get(code) or (chr(code) if 32 < code < 127 else "")
 
+	@staticmethod
+	def mouse(ctx, x, y, bstate):
+		"""Handles the mouse. Returns the name of a key if an option was clicked, or an empty text."""
+		for kind in EditorMouse.text_kinds(bstate):
+			if kind in ("wheel_up", "wheel_down"):
+				GCRViewEngine.wheel(ctx, 1 if kind == "wheel_down" else -1)
+			elif kind == "press":
+				for row, line in ctx.get("click_lines", []):
+					if y == row:
+						return GCRViewEngine.line_key(ctx, line, x - 2)
+				if 0 <= y - TUIGCRViewerRenderer.LIST_TOP < ctx["rows"]:
+					GCRViewEngine.click(ctx, y - TUIGCRViewerRenderer.LIST_TOP)
+		return ""
 
 # ----------------------------------------------------------------------------
 # MODULE: src/01_core/04_tuirenderer.py
@@ -8846,6 +8838,11 @@ class TUIRenderer:
 		curses.init_pair(3, curses.COLOR_BLACK, curses.COLOR_CYAN)
 		curses.init_pair(4, curses.COLOR_WHITE, curses.COLOR_BLUE)
 		curses.init_pair(5, curses.COLOR_YELLOW, curses.COLOR_BLUE)
+		# For the GCR viewer
+		curses.init_pair(6, curses.COLOR_RED, curses.COLOR_BLACK)
+		curses.init_pair(7, curses.COLOR_GREEN, curses.COLOR_BLACK)
+		curses.init_pair(8, curses.COLOR_YELLOW, curses.COLOR_BLACK)
+		curses.init_pair(9, curses.COLOR_CYAN, curses.COLOR_BLACK)
 
 	@staticmethod
 	def draw_top_menubar(stdscr, max_cols):
@@ -15730,11 +15727,12 @@ def tui_prompt_overwrite(stdscr, filename):
 	stdscr.addstr(sy + box_h - 1, sx, "└" + "─" * (box_w - 2) + "┘")
 	stdscr.addstr(sy + 1, sx + 2, f"DUPLICATE FILE: '{filename[:32]}'", curses.A_BOLD)
 	stdscr.addstr(sy + 3, sx + 2, "File already exists in destination panel.")
-	stdscr.addstr(sy + 5, sx + 2, " [R] Replace   [S] Skip   [ESC/C] Cancel ", curses.A_REVERSE)
+	answers = " [R] Replace   [S] Skip   [ESC/C] Cancel "
+	stdscr.addstr(sy + 5, sx + 2, answers, curses.A_REVERSE)
 	stdscr.attroff(curses.color_pair(4))
 	stdscr.refresh()
 	while True:
-		k = stdscr.getch()
+		k = EditorMouse.text_choice(stdscr, answers, sx + 2, sy + 5)
 		if k in (ord('r'), ord('R')): return "REPLACE"
 		if k in (ord('s'), ord('S')): return "SKIP"
 		if k in (27, ord('c'), ord('C')): return "CANCEL"
@@ -15773,11 +15771,12 @@ def tui_confirm_delete(stdscr, prompt_text, title=None):
 	stdscr.addstr(sy + 1, sx + 2, title, curses.A_BOLD)
 	for idx_l, l_txt in enumerate(lines):
 		stdscr.addstr(sy + 3 + idx_l, sx + 2, l_txt[:box_w - 4])
-	stdscr.addstr(sy + 4 + len(lines), sx + 2, " [Y] Yes      [N / ESC] No ", curses.A_REVERSE)
+	answers = " [Y] Yes      [N / ESC] No "
+	stdscr.addstr(sy + 4 + len(lines), sx + 2, answers, curses.A_REVERSE)
 	stdscr.attroff(curses.color_pair(4))
 	stdscr.refresh()
 	while True:
-		k = stdscr.getch()
+		k = EditorMouse.text_choice(stdscr, answers, sx + 2, sy + 4 + len(lines))
 		if k in (ord('y'), ord('Y')): return True
 		if k in (27, ord('n'), ord('N')): return False
 
@@ -16934,6 +16933,7 @@ def main_orchestration_loop(stdscr):
 
 	import textwrap
 	while True:
+		PanelSync.run(app_state)
 		# --- NATIVE TUI TEXT FILE CONTENT PAGER CONTROLLER (AUTHENTIC ORIGINAL EXTRACTION) ---
 		if app_state.get("menu_mode") == "VIEWER":
 			v_ctx = app_state.get("viewer_runtime_context", {})
@@ -17558,6 +17558,13 @@ def main_orchestration_loop(stdscr):
 				_, mx, my, _, bstate = curses.getmouse()
 			except Exception:
 				continue
+			if app_state["menu_mode"] == "GCR_VIEWER":
+				clicked = TUIGCRViewerRenderer.mouse(app_state.get("gcr_viewer_state") or {}, mx, my, bstate)
+				if clicked and not GCRViewEngine.key(app_state["gcr_viewer_state"], clicked):
+					app_state["menu_mode"] = "PANELS"
+					app_state["command_buffer"] = "Returned from the GCR viewer."
+					stdscr.clear()
+				continue
 			kinds = EditorMouse.text_kinds(bstate)
 			if app_state["menu_mode"] == "BAM_EDITOR":
 				option = None
@@ -18042,75 +18049,15 @@ def main_orchestration_loop(stdscr):
 					stdscr.clear()
 				continue
 				
-		# --- NATIVE FULLSCREEN CURSES GCR TRACK STREAM VIEWER INTERCEPT ---
+		# --- GCR VIEWER: THE ENGINE HANDLES ALL KEYS ---
 		if app_state.get("menu_mode") == "GCR_VIEWER":
-			ctx = app_state.get("gcr_viewer_state", {})
-			if not ctx:
+			ctx = app_state.get("gcr_viewer_state")
+			name = TUIGCRViewerRenderer.key_name(key_stroke) if isinstance(key_stroke, int) and key_stroke > 0 else ""
+			if not ctx or (name and not GCRViewEngine.key(ctx, name)):
 				app_state["menu_mode"] = "PANELS"
-				continue
-
-			active_handler = ctx.get("vfs_handler")
-			cur_track = ctx.get("track", 18)
-			scroll_offset = ctx.get("scroll_offset", 0)
-			raw_gcr_len = len(ctx.get("raw_stream", b""))
-
-			try:
-				key_char = chr(key_stroke) if isinstance(key_stroke, int) and 32 <= key_stroke <= 126 else ""
-			except Exception:
-				key_char = ""
-
-			# Q or ESC returns to the dual-pane workspace panels view
-			if key_stroke == ord('q') or key_stroke == ord('Q') or key_stroke == 27:
-				app_state["menu_mode"] = "PANELS"
-				app_state["command_buffer"] = "Returned cleanly from Low-Level GCR Bitstream Viewer."
-				continue
-
-			# Page Down / Arrow Down - Scroll text stream forward
-			elif key_stroke == curses.KEY_DOWN or key_stroke == ord('s') or key_stroke == ord('S'):
-				if scroll_offset + 16 < raw_gcr_len:
-					ctx["scroll_offset"] += 16
-				continue
-				
-			# Page Up / Arrow Up - Scroll text stream backward
-			elif key_stroke == curses.KEY_UP or key_stroke == ord('w') or key_stroke == ord('W'):
-				if scroll_offset - 16 >= 0:
-					ctx["scroll_offset"] -= 16
-				continue	
-				
-			# Page Down keys - Skip forward by a full expanded screen block
-			elif key_stroke == curses.KEY_NPAGE:
-				# 32 rows * 16 bytes per row = 512 bytes per screen jump block pass
-				if scroll_offset + 512 < raw_gcr_len:
-					ctx["scroll_offset"] += 512
-				continue
-
-			# Page Up keys - Skip backward by a full expanded screen block
-			elif key_stroke == curses.KEY_PPAGE:
-				if scroll_offset - 512 >= 0:
-					ctx["scroll_offset"] -= 512
-				else:
-					ctx["scroll_offset"] = 0
-				continue
-
-			# Plus Key (+) - Increment target position by a 0.5 physical half-track step
-			elif key_stroke in (ord('+'), ord('=')):
-				if cur_track < 42.5:
-					ctx["track"] = cur_track + 0.5
-					if active_handler and hasattr(active_handler, "get_raw_gcr_track_stream"):
-						track_data, _ = active_handler.get_raw_gcr_track_stream(ctx["track"])
-						ctx["raw_stream"] = bytearray(track_data)
-					ctx["scroll_offset"] = 0
-				continue
-
-			# Minus Key (-) - Decrement target position by a 0.5 physical half-track step
-			elif key_stroke in (ord('-'), ord('_')):
-				if cur_track > 1.0:
-					ctx["track"] = cur_track - 0.5
-					if active_handler and hasattr(active_handler, "get_raw_gcr_track_stream"):
-						track_data, _ = active_handler.get_raw_gcr_track_stream(ctx["track"])
-						ctx["raw_stream"] = bytearray(track_data)
-					ctx["scroll_offset"] = 0
-				continue
+				app_state["command_buffer"] = "Returned from the GCR viewer."
+				stdscr.clear()
+			continue
 
 		# FIXED: Core Event Router — Handles ESC for menus/directories, passes Q/F10 to native code rows
 		if key_stroke == ord('q') or key_stroke == ord('Q') or key_stroke == 27:
@@ -18239,21 +18186,7 @@ def main_orchestration_loop(stdscr):
 						handler_instance = menu_panel.get("vfs_handler")
 						
 						if menu_panel.get("is_in_container") and getattr(handler_instance, "format_type", "") == "G64":
-							# Capture raw binary track 18 data stream immediately upon entry
-							start_track = 18
-							if hasattr(handler_instance, "get_raw_gcr_track_stream"):
-								track_data, _ = handler_instance.get_raw_gcr_track_stream(start_track)
-								raw_bytes = bytearray(track_data)
-							else:
-								raw_bytes = bytearray()
-							
-							app_state["gcr_viewer_state"] = {
-								"archive_name": menu_panel["current_path"].split("//")[-1],
-								"track": start_track,
-								"scroll_offset": 0,
-								"raw_stream": raw_bytes,
-								"vfs_handler": handler_instance
-							}
+							app_state["gcr_viewer_state"] = GCRViewEngine.open(handler_instance, menu_panel["current_path"].split("//")[-1])
 							app_state["menu_mode"] = "GCR_VIEWER"
 							continue
 					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Create Image" in items[i_idx]:
@@ -18455,11 +18388,12 @@ def main_orchestration_loop(stdscr):
 								for r_e in range(7):
 									stdscr.addstr(by_e + r_e, bx_e, ("+" + "-" * 50 + "+") if r_e in (0, 6) else ("|" + " " * 50 + "|"))
 								stdscr.addstr(by_e + 1, bx_e + 3, "EXPORT 1541 PARTITION FORMAT", curses.A_BOLD)
-								stdscr.addstr(by_e + 3, bx_e + 3, " [D] Standard .D64   |   [G] GCR .G64   |   [ESC] ")
+								answers = " [D] Standard .D64   |   [G] GCR .G64   |   [ESC] "
+								stdscr.addstr(by_e + 3, bx_e + 3, answers)
 								stdscr.attroff(curses.color_pair(4))
 								stdscr.refresh()
 								while True:
-									ke = stdscr.getch()
+									ke = EditorMouse.text_choice(stdscr, answers, bx_e + 3, by_e + 3)
 									if ke == 27:
 										exp_fmt = "CANCEL"
 										break
@@ -19256,6 +19190,11 @@ class FileCopyEngine:
 					ev = pg.event.wait()
 					if ev.type == pg.QUIT:
 						return "CANCEL"
+					if ev.type == pg.MOUSEBUTTONDOWN and ev.button == 1 and by + 122 <= ev.pos[1] < by + 122 + font.get_linesize():
+						column = (ev.pos[0] - bx - 20) * len(msg3) // font.size(msg3)[0]
+						answer = {ord("y"): "CONVERT", ord("n"): "RAW", 27: "CANCEL"}.get(EditorMouse.choice_at(msg3, column))
+						if answer:
+							return answer
 					if ev.type == pg.KEYDOWN:
 						if ev.key in (pg.K_y, pg.K_RETURN):
 							return "CONVERT"
@@ -19279,10 +19218,11 @@ class FileCopyEngine:
 				win.addstr(1, 2, " GEOS DISK CONVERSION ", cs.A_BOLD)
 				win.addstr(2, 2, msg1[: bw - 4])
 				win.addstr(3, 2, msg2[: bw - 4])
-				win.addstr(5, 2, "[Y] Convert  [N] No Convert  [Esc] Cancel"[: bw - 4], cs.A_BOLD)
+				answers = "[Y] Convert  [N] No Convert  [Esc] Cancel"[: bw - 4]
+				win.addstr(5, 2, answers, cs.A_BOLD)
 				win.refresh()
 				while True:
-					ch = win.getch()
+					ch = EditorMouse.text_choice(win, answers, bx + 2, by + 5)
 					if ch in (ord("y"), ord("Y"), 10, 13):
 						return "CONVERT"
 					if ch in (ord("n"), ord("N")):
@@ -27116,6 +27056,754 @@ class DirectoryOrder:
 					pygame.event.clear()
 					return message
 			pygame.time.wait(15)
+
+# ----------------------------------------------------------------------------
+# MODULE: src/07_app_runtime/17_panel_sync.py
+# ----------------------------------------------------------------------------
+
+class PanelSync:
+	"""Keeps both panels up to date when they show the same folder or the same disk image.
+
+	Each panel holds its own copy of a mounted image. If one was changed and the other was not told, the other would
+	not only show old files, but also save its old copy over the changed image the next time something is written there."""
+
+	@staticmethod
+	def _outer_first(panel):
+		"""The images a panel has open, from the file on the computer to the innermost one."""
+		chain = [panel["vfs_handler"]]
+		while True:
+			parent = getattr(chain[0], "parent_dhd_handler", None) or getattr(chain[0], "parent_vfs_handler", None)
+			if not parent or parent in chain:
+				return chain
+			chain.insert(0, parent)
+
+	@staticmethod
+	def _image_path(panel):
+		"""The file on the computer that holds the image open in a panel, or an empty text."""
+		if not (panel.get("is_in_container") and panel.get("vfs_handler")):
+			return ""
+		name = getattr(PanelSync._outer_first(panel)[0], "archive_name", "") or ""
+		if name and not os.path.isabs(name):
+			name = os.path.join(panel.get("backed_host_path", ""), os.path.basename(name))
+		return os.path.normcase(os.path.abspath(name)) if name else ""
+
+	@staticmethod
+	def _stamp(path):
+		try:
+			info = os.stat(path)
+			return (info.st_mtime_ns, info.st_size)
+		except OSError:
+			return None
+
+	@staticmethod
+	def run(app_state):
+		"""Called before each redraw. Looks for a change in one panel that the other one must show too."""
+		left, right = app_state["left"], app_state["right"]
+		seen = app_state.setdefault("_panel_sync", {})
+		try:
+			PanelSync._sync_images(left, right, seen)
+			for panel, other, key in ((left, right, "left"), (right, left, "right")):
+				# A new list means that the panel was just read again
+				if panel.get("file_list") is not seen.get(key) and not panel.get("is_in_container"):
+					PanelSync._sync_folder(app_state, panel, other, seen)
+		except Exception as err: # Never lose the program over this: the panels can still be rescanned by hand
+			app_state["command_buffer"] = f"ALERT: The other panel could not be refreshed ({err}). Rescan it before changing anything there."
+		seen["left"], seen["right"] = left.get("file_list"), right.get("file_list")
+		for key, panel in (("left_image", left), ("right_image", right)):
+			path = PanelSync._image_path(panel)
+			if seen.get(key, ("",))[0] != path:
+				seen[key] = (path, bool(path) and os.path.isfile(path))
+
+	# ------------------------------------------------------------------ folders on the computer
+
+	@staticmethod
+	def _reload(panel):
+		"""Reads a panel again, but keeps the highlighted row and the selected files."""
+		files, row = panel.get("file_list") or [], panel.get("highlight_index", 0)
+		current = files[row].get("name") if 0 <= row < len(files) else None
+		selected = {item.get("name") for item in files if item.get("selected")}
+		FileCopyEngine._refresh_panel_view(panel)
+		names = [item.get("name") for item in panel["file_list"]]
+		for item in panel["file_list"]:
+			if item.get("name") in selected:
+				item["selected"] = True
+		if not (row < len(names) and names[row] == current):
+			row = names.index(current) if current in names else max(0, min(row, len(names) - 1))
+		panel["highlight_index"] = row
+		panel["top_visible_row"] = min(panel.get("top_visible_row", 0), row)
+		panel.pop("_sel_anchor", None)
+
+	@staticmethod
+	def _nearest_folder(path):
+		while path and not os.path.isdir(path) and os.path.dirname(path) != path:
+			path = os.path.dirname(path)
+		return path
+
+	@staticmethod
+	def _sync_folder(app_state, panel, other, seen):
+		here = panel.get("current_path", "")
+		if other.get("is_in_container"):
+			path, was_there = seen.get("left_image" if other is app_state["left"] else "right_image", ("", False))
+			if was_there and path == PanelSync._image_path(other) and not os.path.isfile(path):
+				# Its image was deleted, renamed or moved. Saving from that panel would bring the old file back
+				other["backed_host_path"] = PanelSync._nearest_folder(other.get("backed_host_path", ""))
+				SharedVFSController.leave_container(other)
+				app_state["command_buffer"] = f"{app_state.get('command_buffer', '')} The other panel closed '{os.path.basename(path)}', which is gone."
+			return
+		there = other.get("current_path", "")
+		if there != "DRIVES://" and not os.path.isdir(there):
+			other["current_path"] = other["backed_host_path"] = there = PanelSync._nearest_folder(there)
+			PanelSync._reload(other)
+		elif os.path.isdir(here) and os.path.isdir(there) and os.path.samefile(here, there) and other.get("file_list") is seen.get("left" if other is app_state["left"] else "right"):
+			PanelSync._reload(other)
+
+	# ------------------------------------------------------------------ the same image in both panels
+
+	@staticmethod
+	def _sync_images(left, right, seen):
+		path = PanelSync._image_path(left)
+		if not path or path != PanelSync._image_path(right):
+			seen["shared"] = None
+			return
+		shared = (path, PanelSync._stamp(path))
+		if shared == seen.get("shared") or shared[1] is None:
+			return
+		seen["shared"] = shared
+		mine, yours = (FileCopyEngine._handler_bytes(PanelSync._outer_first(panel)[0]) for panel in (left, right))
+		if mine is yours or mine is None or yours is None or mine == yours:
+			return
+		# The file tells which panel made the change. If neither copy matches it, another program wrote the file
+		if FileCopyEngine._host_file_matches(path, mine):
+			PanelSync._take_over(right, mine)
+		elif FileCopyEngine._host_file_matches(path, yours):
+			PanelSync._take_over(left, yours)
+
+	@staticmethod
+	def _replace(handler, data):
+		"""Gives an open image new contents, without leaving the folder it shows."""
+		handler = getattr(handler, "cbm_handler", handler)
+		if isinstance(handler.payload, bytearray):
+			handler.payload[:] = data
+		else:
+			handler.payload = bytearray(data)
+		for name in ("virtual_sector_cache_pool", "track_geometry_offset_map", "sector_reports", "sector_header_ids", "problem_reads"):
+			if hasattr(handler, name):
+				getattr(handler, name).clear()
+		handler.mount()
+		PanelSync._leave_deleted_folder(handler)
+		files = handler.list_directory()
+		if isinstance(files, list):
+			handler.file_list = files
+
+	@staticmethod
+	def _leave_deleted_folder(handler):
+		"""Goes back up if the subdirectory or 1581 partition being shown was deleted in the other panel."""
+		inner = getattr(handler, "dnp_h", None)
+		if inner is not None:
+			place, visited = (inner.current_track, inner.current_sector), set()
+			while place != (1, 1) and place not in visited:
+				visited.add(place)
+				header = inner.read_virtual_sector(*place)
+				parent = (header[34], header[35]) if header and len(header) > 35 else (0, 0)
+				entries = TUIController.mine_dnp_entries(inner, *parent) if parent[0] else []
+				if not any(
+					item.get("is_directory") and item.get("name") != ".."
+					and ((item.get("vfs_meta") or {}).get("track"), (item.get("vfs_meta") or {}).get("sector")) == place for item in entries
+				):
+					inner.current_track = inner.current_sector = 1
+					inner.current_path = ""
+					inner.history_stack = []
+					handler.mount()
+					return
+				place = parent
+		elif getattr(handler, "directory_history_stack", None):
+			places = handler.directory_history_stack + [handler.current_dir_track]
+			for depth in range(len(places) - 1):
+				handler.current_dir_track = places[depth]
+				if not any(
+					(item.get("vfs_meta") or {}).get("is_1581_partition") and item["vfs_meta"].get("track") == places[depth + 1]
+					for item in handler.list_directory()
+				):
+					handler.directory_history_stack = places[:depth]
+					return
+			handler.current_dir_track = places[-1]
+
+	@staticmethod
+	def _contents_in_parent(handler, parent):
+		"""The bytes of a nested image in its changed parent, or None if it is no longer there."""
+		if getattr(handler, "parent_dhd_handler", None) is parent:
+			part = parent.partitions_registry.get(getattr(handler, "parent_partition_id", None))
+			if not part:
+				return None
+			# The image types with a fixed size can be a little smaller than their partition
+			inner = getattr(handler, "cbm_handler", handler)
+			size = part["byte_length"] if hasattr(inner, "dnp_h") else len(FileCopyEngine._handler_bytes(inner))
+			return bytes(parent.payload[part["byte_start"] : part["byte_start"] + size]).ljust(size, b"\x00")
+		name = str(getattr(handler, "parent_vfs_name", "")).strip().upper()
+		# Saving a nested image writes it as a new file, so it can start somewhere else now
+		for item in getattr(parent, "file_list", None) or []:
+			if str(item.get("name", "")).strip().upper() == name and not item.get("is_directory") and item.get("vfs_meta"):
+				getattr(handler, "cbm_handler", handler).parent_vfs_meta = item["vfs_meta"]
+				return bytes(parent.extract_file_bytes(item["vfs_meta"]))
+		return None
+
+	@staticmethod
+	def _take_over(panel, data):
+		"""Brings a panel's own copies of the open images up to date with the other panel's."""
+		chain = PanelSync._outer_first(panel)
+		PanelSync._replace(chain[0], data)
+		for depth in range(1, len(chain)):
+			old_type = getattr(chain[depth], "parent_dhd_handler", None) and chain[depth - 1].partitions_registry.get(getattr(chain[depth], "parent_partition_id", None))
+			contents = PanelSync._contents_in_parent(chain[depth], chain[depth - 1])
+			if contents is None or (old_type and PanelSync._is_other_type(chain[depth], old_type)):
+				PanelSync._go_up_to(panel, chain[depth - 1])
+				return
+			PanelSync._replace(chain[depth], contents)
+		PanelSync._reload(panel)
+
+	@staticmethod
+	def _is_other_type(handler, part):
+		"""True if a partition number is now used for another kind of partition than the one that is open."""
+		wanted = {"NAT": "DNP", "41": "D64", "71": "D71", "81": "D81", "C81": "D81"}.get(str(part.get("type_string", "")).strip())
+		shown = getattr(getattr(handler, "cbm_handler", handler), "format_type", "")
+		return bool(wanted) and shown != wanted
+
+	@staticmethod
+	def _go_up_to(panel, handler):
+		"""Leaves an image that is gone, the same way as with the '..' entry."""
+		view = {"panel": panel}
+		for _ in range(64):
+			if panel.get("vfs_handler") is handler or not panel.get("is_in_container"):
+				break
+			panel["highlight_index"] = 0
+			if not (panel.get("file_list") and panel["file_list"][0].get("name") == ".."):
+				panel["file_list"] = [{"name": "..", "is_directory": True, "type_display": "UP-DIR"}]
+			SharedVFSController._activate_entry(view, "panel")
+		if panel.get("vfs_handler") is not handler:
+			SharedVFSController.leave_container(panel)
+		else:
+			PanelSync._reload(panel)
+
+# ----------------------------------------------------------------------------
+# MODULE: src/07_app_runtime/18_gcr_view_engine.py
+# ----------------------------------------------------------------------------
+
+class GCRTrack:
+	"""One track of a G64 image, taken apart the way a 1541 sees it. Nothing here changes the image."""
+	SYNC = 10 # A 1541 sees a sync mark after ten 1 bits
+	DATA_BYTES = 258 # Mark, 256 bytes and checksum
+	HEADER_BYTES = 6 # Mark, checksum, sector, track and the two ID characters
+
+	def __init__(self, handler, number):
+		self.number = number
+		raw, speed = handler.get_raw_gcr_track_stream(number)
+		self.raw = bytes(raw)
+		self.bits = "".join(format(byte, "08b") for byte in self.raw)
+		self.density = self._density(handler, speed, len(self.raw))
+		self.blocks = self._find_blocks()
+		self.sectors = {} # Sector -> (True if good, what is wrong)
+		self._name_blocks()
+
+	@staticmethod
+	def _density(handler, speed, length):
+		"""The speed zones used: one number from 0 to 3, or several if the image has a speed for every byte."""
+		if speed <= 3:
+			return [speed]
+		zones = handler.payload[speed : speed + (length + 3) // 4]
+		return sorted({(byte >> shift) & 3 for byte in zones for shift in (0, 2, 4, 6)}) or [0]
+
+	@staticmethod
+	def usual_density(track):
+		return 3 if track < 18 else 2 if track < 25 else 1 if track < 31 else 0
+
+	@staticmethod
+	def usual_sectors(track):
+		return ImageGeometryRegistry.get_sectors_in_track("G64", int(track))
+
+	def _find_blocks(self):
+		"""Everything between two sync marks is a block. A track is a loop, so the last one can go on at the start."""
+		total, blocks = len(self.bits), []
+		if not total:
+			return blocks
+		syncs = [found.span() for found in re.finditer("1{%d,}" % self.SYNC, self.bits * 2) if found.start() < total]
+		if syncs and syncs[0][0] == 0 and self.bits[-1] == "1" and len(syncs) > 1:
+			syncs.pop(0) # Only the rest of the sync mark at the end of the track
+		if not syncs or syncs[0][1] - syncs[0][0] >= total:
+			return [{"sync_at": 0, "sync": 0 if not syncs else total, "start": 0, "size": total}]
+		ends = [start for start, _ in syncs[1:]] + [syncs[0][0] + total]
+		for (start, end), next_sync in zip(syncs, ends):
+			blocks.append({"sync_at": start, "sync": end - start, "start": end % total, "size": next_sync - end})
+		return blocks
+
+	def block_bits(self, block, count=None):
+		size = block["size"] if count is None else min(count, block["size"])
+		first = self.bits[block["start"] : block["start"] + size]
+		return first + self.bits[: size - len(first)]
+
+	def _name_blocks(self):
+		"""Tells headers from data, and which data belongs to which header. The rules are those of the G64 driver."""
+		decode = G64FileSystemPlugin._decode_gcr_text
+		for block in self.blocks:
+			mark = decode(self.block_bits(block, 80))
+			block.update(kind="OTHER", sector=None, good=True, note="", used=0, head=mark)
+			if block["sync"] and mark[:1] == [0x08]:
+				block.update(kind="HEADER", used=min(80, block["size"]))
+				if len(mark) < 6 or None in mark[1:6] or mark[1] ^ mark[2] ^ mark[3] ^ mark[4] ^ mark[5]:
+					block.update(good=False, note="damaged" if len(mark) < 6 or None in mark[1:6] else "bad checksum")
+				elif mark[3] != int(self.number):
+					block.update(good=False, note=f"says track {mark[3]}")
+				block["sector"] = mark[2] if len(mark) >= 6 else None
+			elif block["sync"] and mark[:1] == [0x07]:
+				block.update(kind="DATA", used=min(self.DATA_BYTES * 10, block["size"]), note="no header", good=False)
+		found = {}
+		header = None
+		for block in self.blocks * 2: # Twice, because the first data block can belong to the last header
+			if block["kind"] == "HEADER":
+				if header:
+					self._offer(found, header, False, "no data")
+				header = block if block["sector"] is not None else None
+			elif header and block["head"][:1] in ([0x07], [0xF1]):
+				good, note = self._check_data(block)
+				block.update(kind="DATA", sector=header["sector"], good=good, note=note, used=min(self.DATA_BYTES * 10, block["size"]))
+				self._offer(found, header, good and header["good"], header["note"] and f"header {header['note']}" or note)
+				header = None
+		self.sectors = found
+
+	@staticmethod
+	def _offer(found, header, good, note):
+		if header["sector"] not in found or good:
+			found[header["sector"]] = (good, "" if good else note)
+
+	def _check_data(self, block):
+		data = G64FileSystemPlugin._decode_gcr_text(self.block_bits(block, self.DATA_BYTES * 10))
+		if len(data) < self.DATA_BYTES:
+			return False, "too short"
+		bad, checksum = data.count(None), 0
+		if bad:
+			return False, f"{bad} bad GCR"
+		for byte in data[1:257]:
+			checksum ^= byte
+		if data[0] != 0x07:
+			return False, "wrong mark"
+		return (True, "") if checksum == data[257] else (False, "bad checksum")
+
+	def angle(self, sector):
+		"""Where the header of a sector starts, right after its sync mark, in degrees from the start of the track, or None."""
+		for block in self.blocks:
+			if block["kind"] == "HEADER" and block["sector"] == sector:
+				return block["start"] * 360 / len(self.bits)
+		return None
+
+	def remarks(self):
+		"""What stands out on this track, as (text, True if it may be an error, None if it is harmless)."""
+		out, usual = [], self.usual_sectors(self.number)
+		if all(not block["sync"] for block in self.blocks):
+			return [("no sync marks", False)]
+		if self.blocks and self.blocks[0]["sync"] == len(self.bits):
+			return [("one long sync mark (killer track)", False)]
+		bad = [(sector, note) for sector, (good, note) in sorted(self.sectors.items()) if not good]
+		if len(bad) > 2:
+			out.append((f"{len(bad)} bad sectors, such as {bad[0][0]}: {bad[0][1]}", True))
+		else:
+			out += [(f"sector {sector}: {note}", True) for sector, note in bad]
+		if self.number == int(self.number) and self.number <= 35:
+			missing = [sector for sector in range(usual) if sector not in self.sectors]
+			if len(self.sectors) != usual and self.sectors:
+				out.append((f"usually {usual} sectors", False))
+			elif not self.sectors:
+				out.append(("no sectors", True))
+			elif missing:
+				out.append((f"sector {missing[0]} missing", True))
+		if self.density != [self.usual_density(self.number)]:
+			out.append((f"usual density is {self.usual_density(self.number)}", False))
+		others = [block["size"] for block in self.blocks if block["kind"] == "OTHER"]
+		if len(others) == 1 and others[0] < 1600: # Usually what was left where the end of a track met its start
+			out.append(("1 short extra block", None))
+		elif others:
+			out.append((f"{len(others)} unknown block{'s' * (len(others) > 1)}", False))
+		return out
+
+
+class GCRViewEngine:
+	"""The GCR viewer of both interfaces. It only looks at the image, and never writes to it.
+
+	screen() gives the lines to draw with a color name for each, and key() handles a key. So text mode and Pygame
+	show the same, and each only needs to draw and to pass on its keys and mouse clicks."""
+	TITLES = {"TRACKS": "TRACK OVERVIEW", "BLOCKS": "BLOCKS", "BLOCK": "BLOCK", "CODE": "DISASSEMBLY", "MAP": "ALIGNMENT MAP", "RAW": "WHOLE TRACK"}
+	MAP_WIDTH = 45
+
+	@classmethod
+	def open(cls, handler, name):
+		"""Returns the state of a newly opened viewer."""
+		tracks = [half / 2 for half in range(2, 86) if handler.get_raw_gcr_track_stream(half / 2)[0]]
+		return {
+			"vfs_handler": handler, "archive_name": name, "tracks": tracks, "read": {}, "mode": "TRACKS", "track": tracks[0] if tracks else 1.0,
+			"block": 0, "sector": 0, "address": 0, "at": {"TRACKS": 0}, "top": {}, "rows": 16, "ask": None, "notice": "",
+		}
+
+	# ------------------------------------------------------------------ what is shown
+
+	@classmethod
+	def track(cls, ctx, number=None):
+		number = ctx["track"] if number is None else number
+		if number not in ctx["read"]:
+			ctx["read"][number] = GCRTrack(ctx["vfs_handler"], number)
+		return ctx["read"][number]
+
+	@staticmethod
+	def _measure(bits):
+		"""A length in bytes, with the bits that are left over: 325+3"""
+		return f"{bits // 8}+{bits % 8}" if bits % 8 else str(bits // 8)
+
+	@staticmethod
+	def _hex(values):
+		return " ".join("--" if value is None else f"{value:02X}" for value in values)
+
+	@staticmethod
+	def _pack(bits):
+		return [int(bits[at : at + 8].ljust(8, "0"), 2) for at in range(0, len(bits), 8)]
+
+	@classmethod
+	def _track_row(cls, ctx, number):
+		track = cls.track(ctx, number)
+		good = sum(state[0] for state in track.sectors.values())
+		remarks = track.remarks()
+		color = "bad" if any(error for _, error in remarks) else "warn" if any(error is False for _, error in remarks) else "good"
+		density = str(track.density[0]) if len(track.density) == 1 else "mix"
+		syncs = sum(block["sync"] > 0 for block in track.blocks)
+		sectors = f"{good}/{len(track.sectors)}" if track.sectors else "-"
+		text = "; ".join(text for text, _ in remarks) or "ok"
+		return (f"{number:>5g}  {density:>4}  {len(track.raw):>6}  {syncs:>5}  {sectors:>7}  {text}", color)
+
+	@classmethod
+	def _block_label(cls, block):
+		if block["kind"] == "OTHER":
+			return "?" if block["sync"] else "no sync"
+		where = "" if block["sector"] is None else f" {block['sector']:>2}"
+		return f"{block['kind']:<6}{where}{',' if where else ''} {block['note'] or 'ok'}"
+
+	@classmethod
+	def _block_row(cls, ctx, index):
+		track = cls.track(ctx)
+		block = track.blocks[index]
+		bits = track.block_bits(block, 60)
+		gap = cls._measure(block["size"] - block["used"]) if block["used"] else "-"
+		color = ("bad" if not block["good"] else "head" if block["kind"] == "HEADER" else "good" if block["kind"] == "DATA" else "warn")
+		return (
+			f"{block['sync_at']:>6} {block['sync']:>5} {cls._measure(block['size']):>7} {gap:>6}  {cls._hex(cls._pack(bits[:40])):<14}  "
+			f"{cls._hex(block['head'][:4]):<11}  {cls._block_label(block)}", color,
+		)
+
+	@classmethod
+	def _bytes_row(cls, ctx, index):
+		"""Ten GCR bytes and the eight bytes they stand for."""
+		track = cls.track(ctx)
+		block = track.blocks[ctx["block"]]
+		bits = track.block_bits(block)[index * 80 : (index + 1) * 80]
+		data = G64FileSystemPlugin._decode_gcr_text(bits)
+		used = (block["used"] or block["size"]) // 10
+		first = index * 8
+		inside = data[: max(0, used - first)]
+		text = "".join(cls._letter(value) for value in data)
+		color = "dim" if first >= used else "bad" if None in inside else "text"
+		return (f"${first:03X}  {cls._hex(cls._pack(bits)):<29}  {cls._hex(data):<23}  {text}", color)
+
+	@classmethod
+	def _code(cls, ctx):
+		"""The disassembled block. For a data block only the 256 bytes of the sector."""
+		key = (ctx["track"], ctx["block"], ctx["address"])
+		if ctx.get("code_key") != key:
+			track = cls.track(ctx)
+			block = track.blocks[ctx["block"]]
+			data = G64FileSystemPlugin._decode_gcr_text(track.block_bits(block))
+			data = data[1:257] if block["kind"] == "DATA" else data[: block["used"] // 10] if block["used"] else data
+			ctx["code_key"], ctx["code_bad"] = key, data.count(None)
+			ctx["code"] = Disassembler6502.lines(bytes(value or 0 for value in data), ctx["address"])
+		return ctx["code"]
+
+	@classmethod
+	def _map_row(cls, ctx, index):
+		angles = cls._angles(ctx)
+		number, angle = angles[index]
+		if angle is None:
+			return (f"{number:>5g}  {'':>5}  {'':>6}  |{'.' * cls.MAP_WIDTH}|", "dim")
+		before = next((old for _, old in reversed(angles[:index]) if old is not None), None)
+		step = "" if before is None else f"{round(angle - before) % 360:>+5}"
+		spot = min(cls.MAP_WIDTH - 1, int(angle * cls.MAP_WIDTH / 360))
+		return (f"{number:>5g}  {angle:>5.1f}  {step:>6}  |{'.' * spot}#{'.' * (cls.MAP_WIDTH - 1 - spot)}|", "text")
+
+	@classmethod
+	def _angles(cls, ctx):
+		if ctx.get("angle_key") != ctx["sector"]:
+			ctx["angle_key"] = ctx["sector"]
+			ctx["angles"] = [(number, cls.track(ctx, number).angle(ctx["sector"])) for number in ctx["tracks"] if number == int(number)]
+		return ctx["angles"]
+
+	@classmethod
+	def _map_summary(cls, ctx):
+		"""Tells if the tracks follow a pattern, going by the step from each track to the next."""
+		found = [(number, angle) for number, angle in cls._angles(ctx) if angle is not None]
+		steps = [(new - old) % 360 for (one, old), (two, new) in zip(found, found[1:]) if two - one == 1]
+		if len(steps) < 3:
+			return "Too few tracks have this sector to see a pattern."
+		apart = lambda one, two: min((one - two) % 360, (two - one) % 360)
+		best = max(steps, key=lambda step: sum(apart(step, other) <= 5 for other in steps))
+		alike = sum(apart(best, other) <= 5 for other in steps)
+		if alike * 2 < len(steps):
+			return "No pattern: the step from track to track keeps changing."
+		step = "in line with the one before" if apart(best, 0) <= 5 else f"{round(best) % 360} deg after the one before"
+		return f"{alike} of {len(steps)} tracks: {step}."
+
+	@staticmethod
+	def _letter(value):
+		"""One decoded byte as text. Shifted C64 letters are shown as small ones, and ? is not valid GCR."""
+		if value is None:
+			return "?"
+		if 32 <= value <= 126:
+			return chr(value)
+		return chr((value & 0x7F) + 32) if 193 <= value <= 218 else "."
+
+	@classmethod
+	def _raw_text(cls, track):
+		"""The text of each row of the whole track. Decoding starts again after every sync mark, as that is where the bytes begin."""
+		if not hasattr(track, "raw_text"):
+			total, syncs, letters = len(track.bits), set(), []
+			for block in track.blocks:
+				syncs.update(at // 8 % len(track.raw) for at in range(block["sync_at"], block["sync_at"] + block["sync"]))
+				data = G64FileSystemPlugin._decode_gcr_text(track.block_bits(block)) if block["sync"] < total else []
+				letters += [((block["start"] + place * 10) % total, cls._letter(value)) for place, value in enumerate(data)]
+			rows = [""] * ((len(track.raw) + 15) // 16)
+			for at, letter in sorted(letters + [(byte * 8, "=") for byte in syncs]):
+				rows[at // 128] += letter
+			track.raw_text, track.sync_rows = rows, {byte // 16 for byte in syncs}
+		return track.raw_text
+
+	@classmethod
+	def _raw_row(cls, ctx, index):
+		track = cls.track(ctx)
+		text = cls._raw_text(track)[index]
+		return (f"${index * 16:04X}  {cls._hex(track.raw[index * 16 : index * 16 + 16]):<47}  {text}", "good" if index in track.sync_rows else "text")
+
+	@classmethod
+	def _count(cls, ctx):
+		"""How many rows the current list has."""
+		mode = ctx["mode"]
+		if mode == "TRACKS":
+			return len(ctx["tracks"])
+		if mode == "MAP":
+			return len(cls._angles(ctx))
+		if mode == "BLOCKS":
+			return len(cls.track(ctx).blocks)
+		if mode == "CODE":
+			return len(cls._code(ctx))
+		if mode == "RAW":
+			return (len(cls.track(ctx).raw) + 15) // 16
+		blocks = cls.track(ctx).blocks
+		return (blocks[ctx["block"]]["size"] + 79) // 80 if blocks else 0
+
+	@classmethod
+	def _headings(cls, ctx):
+		"""Two lines above the list: what is shown, and the names of the columns."""
+		mode, track = ctx["mode"], cls.track(ctx)
+		density = "/".join(str(zone) for zone in track.density)
+		about = f"TRACK {ctx['track']:g}, density {density}, {len(track.raw)} bytes"
+		if mode == "TRACKS":
+			return f"{len(ctx['tracks'])} tracks with data", "TRACK  DENS   BYTES  SYNCS  SECTORS  REMARKS"
+		if mode == "MAP":
+			return f"Where SECTOR {ctx['sector']} starts. {cls._map_summary(ctx)}", f"TRACK    DEG    STEP  0{'180':>{cls.MAP_WIDTH // 2 + 2}}{'360':>{cls.MAP_WIDTH // 2}}"
+		if mode == "RAW":
+			return f"{about}, as stored in the image", "BYTE   GCR AS STORED                                    TEXT (= is SYNC)"
+		if mode == "BLOCKS":
+			return f"{about}. Position and sync in bits", "    AT  SYNC   BYTES    GAP  GCR             DECODED      BLOCK"
+		block = track.blocks[ctx["block"]]
+		label = " ".join(cls._block_label(block).split())
+		about = f"TRACK {ctx['track']:g}, block {ctx['block'] + 1} of {len(track.blocks)}: {label}"
+		if mode == "CODE":
+			lines, bad = cls._code(ctx), ctx["code_bad"]
+			return about + (f" ({bad} unreadable shown as 00)" if bad else ""), "ADDR   BYTES      CODE"
+		return f"{about}, sync {block['sync']} bits, {cls._measure(block['size'])} bytes", "BYTE  GCR                            DECODED                  TEXT"
+
+	FOOTERS = {
+		"TRACKS": ("[ENTER] Blocks | [M] Alignment Map | [R] Whole Track | [G] Go to Track", "UP/DOWN = Move | [ESC] Exit | View only"),
+		"BLOCKS": ("[ENTER] Open Block | [M] Alignment Map | [R] Whole Track | [G] Go to Track", "UP/DOWN = Move | [-] [+] Track | [ESC] Back | [Q] Exit"),
+		"BLOCK": ("[D] Disassemble | [R] Whole Track | [G] Go to Track", "UP/DOWN = Scroll | [<] [>] Block | [-] [+] Track | [ESC] Back | [Q] Exit"),
+		"CODE": ("[A] Start Address | [D] Bytes | [G] Go to Track", "UP/DOWN = Scroll | [<] [>] Block | [-] [+] Track | [ESC] Back | [Q] Exit"),
+		"MAP": ("[<] [>] Sector | [ENTER] Blocks of This Track", "UP/DOWN = Move | [ESC] Back | [Q] Exit"),
+		"RAW": ("[B] Blocks | [M] Alignment Map | [G] Go to Track", "UP/DOWN = Scroll | [-] [+] Track | [ESC] Back | [Q] Exit"),
+	}
+
+	@classmethod
+	def _has_cursor(cls, ctx):
+		return ctx["mode"] in ("TRACKS", "BLOCKS", "MAP")
+
+	@classmethod
+	def screen(cls, ctx, rows):
+		"""Returns the title, two heading lines, the visible rows as (text, color, True if highlighted) and three lines for the bottom."""
+		ctx["rows"] = rows = max(1, rows)
+		mode = ctx["mode"]
+		title = f"GCR VIEWER: {cls.TITLES[mode]} | {ctx['archive_name']}"
+		if not ctx["tracks"]:
+			return {"title": title, "headings": ("This image has no tracks with data.", ""), "rows": [], "footer": ("", "[ESC] Exit"), "status": ""}
+		total, at = cls._count(ctx), ctx["at"].get(mode, 0)
+		at = ctx["at"][mode] = max(0, min(at, total - 1))
+		top = ctx["top"].get(mode, 0)
+		if cls._has_cursor(ctx):
+			top = min(max(top, at - rows + 1), at)
+		else:
+			top = at = ctx["at"][mode] = min(at, max(0, total - rows))
+		top = ctx["top"][mode] = max(0, min(top, total - rows))
+		make = {"TRACKS": lambda row: cls._track_row(ctx, ctx["tracks"][row]), "BLOCKS": lambda row: cls._block_row(ctx, row), "MAP": lambda row: cls._map_row(ctx, row),
+			"RAW": lambda row: cls._raw_row(ctx, row), "BLOCK": lambda row: cls._bytes_row(ctx, row), "CODE": lambda row: (cls._code(ctx)[row], "text")}[mode]
+		shown = [(*make(row), cls._has_cursor(ctx) and row == at) for row in range(top, min(total, top + rows))]
+		ask = ctx["ask"]
+		if ask:
+			status = f"{ask['title']}: {ask['text']}_   (ENTER = OK, ESC = Cancel)"
+		else:
+			status = ctx["notice"] or f"{top + 1 if total else 0}-{min(total, top + rows)} of {total}"
+		return {"title": title, "headings": cls._headings(ctx), "rows": shown, "footer": cls.FOOTERS[mode], "status": status}
+
+	# ------------------------------------------------------------------ keys and mouse
+
+	@classmethod
+	def _set_mode(cls, ctx, mode):
+		ctx["mode"] = mode
+		if mode not in ("TRACKS", "BLOCKS", "MAP"):
+			ctx["at"][mode] = 0
+		if mode in ("TRACKS", "MAP"): # These lists have the track that was being looked at highlighted
+			numbers = ctx["tracks"] if mode == "TRACKS" else [number for number, _ in cls._angles(ctx)]
+			if numbers:
+				ctx["at"][mode] = min(range(len(numbers)), key=lambda row: abs(numbers[row] - ctx["track"]))
+		elif mode == "BLOCKS":
+			ctx["at"][mode] = ctx["block"]
+
+	@classmethod
+	def _set_track(cls, ctx, number):
+		ctx["track"], ctx["block"] = number, 0
+		if ctx["mode"] in ("BLOCK", "CODE", "RAW", "BLOCKS"):
+			ctx["at"][ctx["mode"]] = 0
+
+	@classmethod
+	def _answer(cls, ctx):
+		"""Uses what was typed for the start address or the track."""
+		ask, ctx["ask"] = ctx["ask"], None
+		if not ask["text"]:
+			return
+		if ask["what"] == "address":
+			ctx["address"] = int(ask["text"], 16)
+			ctx["at"]["CODE"] = 0
+			return
+		try:
+			number = float(ask["text"])
+		except ValueError:
+			number = 0
+		if number not in ctx["tracks"]:
+			ctx["notice"] = f"There is no data for track {ask['text']} in this image."
+			return
+		cls._set_track(ctx, number)
+		if ctx["mode"] in ("TRACKS", "MAP"):
+			cls._set_mode(ctx, ctx["mode"])
+
+	@classmethod
+	def key(cls, ctx, key):
+		"""Handles a key: UP, DOWN, LEFT, RIGHT, PGUP, PGDN, HOME, END, ENTER, ESC, BACK or a character. False closes the viewer."""
+		ask, mode = ctx["ask"], ctx["mode"]
+		ctx["notice"] = ""
+		if ask:
+			if key == "ENTER":
+				cls._answer(ctx)
+			elif key == "ESC":
+				ctx["ask"] = None
+			elif key == "BACK":
+				ask["text"] = ask["text"][:-1]
+			elif len(key) == 1 and key.upper() in ask["allowed"] and len(ask["text"]) < 4:
+				ask["text"] += key.upper()
+			return True
+		key = {"<": "LEFT", ">": "RIGHT"}.get(key, key.upper())
+		if key == "Q" or (key == "ESC" and mode == "TRACKS") or (not ctx["tracks"] and key == "ESC"):
+			return False
+		if not ctx["tracks"]:
+			return True
+		moves = {"UP": -1, "DOWN": 1, "PGUP": -ctx["rows"], "PGDN": ctx["rows"], "HOME": -10 ** 6, "END": 10 ** 6}
+		if key in moves:
+			ctx["at"][mode] = max(0, min(ctx["at"].get(mode, 0) + moves[key], cls._count(ctx) - 1))
+			cls._follow_cursor(ctx)
+		elif key == "ESC":
+			cls._set_mode(ctx, "BLOCKS" if mode in ("BLOCK", "CODE") else "TRACKS")
+		elif key == "ENTER" and mode in ("TRACKS", "MAP"):
+			cls._set_mode(ctx, "BLOCKS")
+		elif key == "ENTER" and mode == "BLOCKS":
+			cls._set_mode(ctx, "BLOCK")
+		elif key == "B" and mode != "BLOCKS":
+			cls._set_mode(ctx, "BLOCKS")
+		elif key == "M" and mode != "MAP":
+			cls._set_mode(ctx, "MAP")
+		elif key == "R" and mode != "RAW":
+			cls._set_mode(ctx, "RAW")
+		elif key == "D" and mode in ("BLOCK", "CODE"):
+			cls._set_mode(ctx, "CODE" if mode == "BLOCK" else "BLOCK")
+		elif key == "A" and mode == "CODE":
+			ctx["ask"] = {"what": "address", "title": "Start address in hex", "text": "", "allowed": "0123456789ABCDEF"}
+		elif key == "G":
+			ctx["ask"] = {"what": "track", "title": "Go to track (such as 18 or 18.5)", "text": "", "allowed": "0123456789."}
+		elif key in ("+", "=", "-", "_") and mode != "MAP":
+			row = ctx["tracks"].index(ctx["track"]) + (1 if key in "+=" else -1)
+			if 0 <= row < len(ctx["tracks"]):
+				cls._set_track(ctx, ctx["tracks"][row])
+				if mode == "TRACKS":
+					ctx["at"][mode] = row
+		elif key in ("LEFT", "RIGHT"):
+			step = 1 if key == "RIGHT" else -1
+			if mode == "MAP":
+				ctx["sector"] = max(0, min(20, ctx["sector"] + step))
+			elif mode in ("BLOCK", "CODE"):
+				ctx["block"] = (ctx["block"] + step) % len(cls.track(ctx).blocks)
+				ctx["at"][mode] = 0
+		return True
+
+	@classmethod
+	def _follow_cursor(cls, ctx):
+		row = ctx["at"][ctx["mode"]]
+		if ctx["mode"] == "TRACKS":
+			cls._pick_track(ctx, ctx["tracks"][row])
+		elif ctx["mode"] == "MAP":
+			cls._pick_track(ctx, cls._angles(ctx)[row][0])
+		elif ctx["mode"] == "BLOCKS":
+			ctx["block"] = row
+
+	@staticmethod
+	def _pick_track(ctx, number):
+		if ctx["track"] != number:
+			ctx["track"], ctx["block"] = number, 0
+
+	@classmethod
+	def click(cls, ctx, row):
+		"""A click on a row of the list. A second click on the highlighted row opens it."""
+		if ctx["ask"] or not ctx["tracks"] or not cls._has_cursor(ctx):
+			return
+		row += ctx["top"].get(ctx["mode"], 0)
+		if not 0 <= row < cls._count(ctx):
+			return
+		if row == ctx["at"].get(ctx["mode"], 0):
+			cls.key(ctx, "ENTER")
+		else:
+			ctx["at"][ctx["mode"]] = row
+			cls._follow_cursor(ctx)
+
+	@classmethod
+	def wheel(cls, ctx, step):
+		for _ in range(3):
+			if not ctx["ask"]:
+				cls.key(ctx, "DOWN" if step > 0 else "UP")
+
+	@classmethod
+	def line_key(cls, ctx, line, column):
+		"""The key for a click on one of the two lines at the bottom, or an empty text."""
+		if ctx.get("ask"):
+			return "" # A letter would be typed into the question
+		for found in re.finditer(r"\[([-+<>])\]", line): # These share one name, so the key itself must be clicked
+			if found.start() <= column < found.end():
+				return found.group(1)
+		return EditorMouse.label_key(line, column) or ""
 
 # ----------------------------------------------------------------------------
 # MODULE: src/07_app_runtime/99_main_entry.py

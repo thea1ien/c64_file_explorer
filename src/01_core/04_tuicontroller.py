@@ -70,11 +70,12 @@ class TUIController:
 			stdscr.addstr(start_y + 1, start_x + 4, f" BATCH FILE TRANSFER INITIALIZATION GATEWAY ", curses.A_BOLD)
 			stdscr.addstr(start_y + 2, start_x + 2, "─" * (box_w - 4))
 			stdscr.addstr(start_y + 3, start_x + 4, f"Queue contains {selected_count} files. If duplicate names are found:")
-			stdscr.addstr(start_y + 5, start_x + 8, "[O] Overwrite Automatically   │   [A] Ask Individually", curses.A_REVERSE)
+			answers = "[O] Overwrite Automatically   │   [A] Ask Individually"
+			stdscr.addstr(start_y + 5, start_x + 8, answers, curses.A_REVERSE)
 			stdscr.attroff(curses.color_pair(4))
 			stdscr.refresh()
 
-			ch = stdscr.getch()
+			ch = EditorMouse.text_choice(stdscr, answers, start_x + 8, start_y + 5)
 			if ch in [ord('a'), ord('A')]:
 				return "ASK"
 			
@@ -85,13 +86,14 @@ class TUIController:
 					for r in range(box_h - 2):
 						stdscr.addstr(start_y + 1 + r, start_x + 1, " " * (box_w - 2))
 					
+					answers = "Confirm permanent replacement?   [Y] Yes   [N / ESC] No"
 					stdscr.addstr(start_y + 2, start_x + 4, "⚠️  CRITICAL DESTRUCTION WARNING!  ⚠️", curses.A_BOLD)
 					stdscr.addstr(start_y + 4, start_x + 4, "Overwrite ALL mode eliminates downstream safety prompts.")
-					stdscr.addstr(start_y + 5, start_x + 6, "Confirm permanent replacement action? (Y/N): ", curses.A_BOLD)
+					stdscr.addstr(start_y + 5, start_x + 6, answers, curses.A_BOLD)
 					stdscr.attroff(curses.color_pair(3))
 					stdscr.refresh()
 
-					warn_ch = stdscr.getch()
+					warn_ch = EditorMouse.text_choice(stdscr, answers, start_x + 6, start_y + 5)
 					if warn_ch in [ord('y'), ord('Y')]:
 						return "AUTO_OVERWRITE"
 					if warn_ch in [ord('n'), ord('N'), 27]:

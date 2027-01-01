@@ -1,6 +1,6 @@
 class ConfigurationManager:
 	"""Handles robust JSON configuration file operations with version matrix matching."""
-	VERSION = "2.3.2" # Fixed importing a .g64 image into a CMD 1541 partition, which failed in 2.3.1
+	VERSION = "2.4.0" # New GCR viewer for G64 images, and both panels stay up to date when they show the same folder or disk image
 	FILE_NAME = "c64_file_explorer_config.json"
 	DEFAULT_CONFIG = {
 		"version": VERSION,

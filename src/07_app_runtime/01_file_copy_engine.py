@@ -259,6 +259,11 @@ class FileCopyEngine:
 					ev = pg.event.wait()
 					if ev.type == pg.QUIT:
 						return "CANCEL"
+					if ev.type == pg.MOUSEBUTTONDOWN and ev.button == 1 and by + 122 <= ev.pos[1] < by + 122 + font.get_linesize():
+						column = (ev.pos[0] - bx - 20) * len(msg3) // font.size(msg3)[0]
+						answer = {ord("y"): "CONVERT", ord("n"): "RAW", 27: "CANCEL"}.get(EditorMouse.choice_at(msg3, column))
+						if answer:
+							return answer
 					if ev.type == pg.KEYDOWN:
 						if ev.key in (pg.K_y, pg.K_RETURN):
 							return "CONVERT"
@@ -282,10 +287,11 @@ class FileCopyEngine:
 				win.addstr(1, 2, " GEOS DISK CONVERSION ", cs.A_BOLD)
 				win.addstr(2, 2, msg1[: bw - 4])
 				win.addstr(3, 2, msg2[: bw - 4])
-				win.addstr(5, 2, "[Y] Convert  [N] No Convert  [Esc] Cancel"[: bw - 4], cs.A_BOLD)
+				answers = "[Y] Convert  [N] No Convert  [Esc] Cancel"[: bw - 4]
+				win.addstr(5, 2, answers, cs.A_BOLD)
 				win.refresh()
 				while True:
-					ch = win.getch()
+					ch = EditorMouse.text_choice(win, answers, bx + 2, by + 5)
 					if ch in (ord("y"), ord("Y"), 10, 13):
 						return "CONVERT"
 					if ch in (ord("n"), ord("N")):

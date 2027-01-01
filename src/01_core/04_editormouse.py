@@ -4,7 +4,7 @@ class EditorMouse:
 	The code that draws an editor notes where things are, in the units the mouse is reported in
 	(text cells or pixels). The clicks are looked up there, so both always agree.
 	"""
-	EDITOR_MODES = ("EDITOR", "BAM_EDITOR")
+	EDITOR_MODES = ("EDITOR", "BAM_EDITOR", "GCR_VIEWER")
 	DOUBLE_CLICK = 0.5 # Most seconds between the two clicks
 	_normal_interval = None
 
@@ -250,6 +250,24 @@ class EditorMouse:
 		"""Like label_key, but gives the key as the number that curses uses."""
 		key = EditorMouse.label_key(line, x)
 		return {None: -1, "ESC": 27, "ENTER": 10, "TAB": 9}.get(key) or ord(key.lower())
+
+	@staticmethod
+	def choice_at(line, column):
+		"""Returns the key of the answer at a place in a line such as "[Y] Yes   [N / ESC] No", as the number that curses uses, or -1."""
+		for part in re.finditer(r"\[(\w+)[^\]]*\][^\[│|]*", line):
+			if part.start() <= column < part.start() + len(part.group().rstrip()):
+				key = part.group(1).lower()
+				return 27 if key == "esc" else ord(key[0])
+		return -1
+
+	@staticmethod
+	def text_choice(window, line, left, top):
+		"""Waits for a key in a question box. A click on an answer gives its key. The line with the answers is at this place on the screen."""
+		key = EditorMouse.text_getch(window)
+		if key != getattr(curses, "KEY_MOUSE", 409):
+			return key
+		x, y = EditorMouse.text_click() or (-1, -1)
+		return EditorMouse.choice_at(line, x - left) if y == top else -1
 
 	@staticmethod
 	def text_kinds(bstate):

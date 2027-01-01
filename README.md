@@ -1,4 +1,4 @@
-C64_File_Explorer - A Python program to perform various functions on C64 disk images and files! (v2.3.2)
+C64_File_Explorer - A Python program to perform various functions on C64 disk images and files! (v2.4.0)
 
 Users may now download and run a standalone executable instead of installing Python.
 Check out the releases page on the right side of the main repo page for executables for Windows x64, Linux x64, macOS Intel and macOS Silicon
@@ -80,6 +80,17 @@ Currently working functions:
 	through the sectors. The options at the bottom (Toggle, Reverse, Write, Exit) can be clicked too. The BAM display even supports DNP images. I'm not aware of another utility that does this)
 	I've also added a new option to reverse/inverse the current BAM. Any easy way to either mark a completely empty
 	BAM to being almost full, or if you accidently confused the USED and FREE sectors.
+	
+	A GCR viewer for .G64 images ("View GCR Stream" in the Left and Right menus) - Shows how the disk is really recorded. It only
+	looks at the image and never changes it.
+	Track overview: the density, length, sync marks and good or bad sectors of every track, with half-tracks and anything unusual
+	Blocks: everything between two sync marks, with its position and sync length in bits, the size of the gap after it, and if it
+	is the header or the data of a sector. A bad checksum or bad GCR can be deliberate, as part of a copy protection
+	Block: the GCR bytes next to what they decode to, or disassembled at a start address of your choice
+	Alignment map: where a sector starts on each track, and if the tracks are lined up with each other
+	Whole track: all bytes as they are stored in the image, with the sync marks
+	
+	If both panels show the same folder or the same disk image, a change made in one of them shows up in the other one too.
 	
 	A validate disk option - Unlike a normal disk valiation, this safely cleans up unclosed "splat" files and
 	rebuilds accurate BAM bitmaps while protecting GEOS border/info blocks, REL side-sector chains, VLIR records, 

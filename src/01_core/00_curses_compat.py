@@ -43,6 +43,9 @@ except ImportError:
 		def getch(self):
 			return self._parent.getch()
 
+		def getch_or_wheel(self, buttons=False):
+			return self._parent.getch_or_wheel(buttons)
+
 	class _MouseRecord(ctypes.Structure):
 		_fields_ = [("x", ctypes.c_short), ("y", ctypes.c_short), ("buttons", ctypes.c_uint32), ("control", ctypes.c_uint32), ("flags", ctypes.c_uint32)]
 

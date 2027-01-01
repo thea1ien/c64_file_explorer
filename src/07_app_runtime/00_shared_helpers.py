@@ -81,11 +81,12 @@ def tui_prompt_overwrite(stdscr, filename):
 	stdscr.addstr(sy + box_h - 1, sx, "└" + "─" * (box_w - 2) + "┘")
 	stdscr.addstr(sy + 1, sx + 2, f"DUPLICATE FILE: '{filename[:32]}'", curses.A_BOLD)
 	stdscr.addstr(sy + 3, sx + 2, "File already exists in destination panel.")
-	stdscr.addstr(sy + 5, sx + 2, " [R] Replace   [S] Skip   [ESC/C] Cancel ", curses.A_REVERSE)
+	answers = " [R] Replace   [S] Skip   [ESC/C] Cancel "
+	stdscr.addstr(sy + 5, sx + 2, answers, curses.A_REVERSE)
 	stdscr.attroff(curses.color_pair(4))
 	stdscr.refresh()
 	while True:
-		k = stdscr.getch()
+		k = EditorMouse.text_choice(stdscr, answers, sx + 2, sy + 5)
 		if k in (ord('r'), ord('R')): return "REPLACE"
 		if k in (ord('s'), ord('S')): return "SKIP"
 		if k in (27, ord('c'), ord('C')): return "CANCEL"
@@ -124,11 +125,12 @@ def tui_confirm_delete(stdscr, prompt_text, title=None):
 	stdscr.addstr(sy + 1, sx + 2, title, curses.A_BOLD)
 	for idx_l, l_txt in enumerate(lines):
 		stdscr.addstr(sy + 3 + idx_l, sx + 2, l_txt[:box_w - 4])
-	stdscr.addstr(sy + 4 + len(lines), sx + 2, " [Y] Yes      [N / ESC] No ", curses.A_REVERSE)
+	answers = " [Y] Yes      [N / ESC] No "
+	stdscr.addstr(sy + 4 + len(lines), sx + 2, answers, curses.A_REVERSE)
 	stdscr.attroff(curses.color_pair(4))
 	stdscr.refresh()
 	while True:
-		k = stdscr.getch()
+		k = EditorMouse.text_choice(stdscr, answers, sx + 2, sy + 4 + len(lines))
 		if k in (ord('y'), ord('Y')): return True
 		if k in (27, ord('n'), ord('N')): return False
 
@@ -1285,6 +1287,7 @@ def main_orchestration_loop(stdscr):
 
 	import textwrap
 	while True:
+		PanelSync.run(app_state)
 		# --- NATIVE TUI TEXT FILE CONTENT PAGER CONTROLLER (AUTHENTIC ORIGINAL EXTRACTION) ---
 		if app_state.get("menu_mode") == "VIEWER":
 			v_ctx = app_state.get("viewer_runtime_context", {})
@@ -1909,6 +1912,13 @@ def main_orchestration_loop(stdscr):
 				_, mx, my, _, bstate = curses.getmouse()
 			except Exception:
 				continue
+			if app_state["menu_mode"] == "GCR_VIEWER":
+				clicked = TUIGCRViewerRenderer.mouse(app_state.get("gcr_viewer_state") or {}, mx, my, bstate)
+				if clicked and not GCRViewEngine.key(app_state["gcr_viewer_state"], clicked):
+					app_state["menu_mode"] = "PANELS"
+					app_state["command_buffer"] = "Returned from the GCR viewer."
+					stdscr.clear()
+				continue
 			kinds = EditorMouse.text_kinds(bstate)
 			if app_state["menu_mode"] == "BAM_EDITOR":
 				option = None
@@ -2393,75 +2403,15 @@ def main_orchestration_loop(stdscr):
 					stdscr.clear()
 				continue
 				
-		# --- NATIVE FULLSCREEN CURSES GCR TRACK STREAM VIEWER INTERCEPT ---
+		# --- GCR VIEWER: THE ENGINE HANDLES ALL KEYS ---
 		if app_state.get("menu_mode") == "GCR_VIEWER":
-			ctx = app_state.get("gcr_viewer_state", {})
-			if not ctx:
+			ctx = app_state.get("gcr_viewer_state")
+			name = TUIGCRViewerRenderer.key_name(key_stroke) if isinstance(key_stroke, int) and key_stroke > 0 else ""
+			if not ctx or (name and not GCRViewEngine.key(ctx, name)):
 				app_state["menu_mode"] = "PANELS"
-				continue
-
-			active_handler = ctx.get("vfs_handler")
-			cur_track = ctx.get("track", 18)
-			scroll_offset = ctx.get("scroll_offset", 0)
-			raw_gcr_len = len(ctx.get("raw_stream", b""))
-
-			try:
-				key_char = chr(key_stroke) if isinstance(key_stroke, int) and 32 <= key_stroke <= 126 else ""
-			except Exception:
-				key_char = ""
-
-			# Q or ESC returns to the dual-pane workspace panels view
-			if key_stroke == ord('q') or key_stroke == ord('Q') or key_stroke == 27:
-				app_state["menu_mode"] = "PANELS"
-				app_state["command_buffer"] = "Returned cleanly from Low-Level GCR Bitstream Viewer."
-				continue
-
-			# Page Down / Arrow Down - Scroll text stream forward
-			elif key_stroke == curses.KEY_DOWN or key_stroke == ord('s') or key_stroke == ord('S'):
-				if scroll_offset + 16 < raw_gcr_len:
-					ctx["scroll_offset"] += 16
-				continue
-				
-			# Page Up / Arrow Up - Scroll text stream backward
-			elif key_stroke == curses.KEY_UP or key_stroke == ord('w') or key_stroke == ord('W'):
-				if scroll_offset - 16 >= 0:
-					ctx["scroll_offset"] -= 16
-				continue	
-				
-			# Page Down keys - Skip forward by a full expanded screen block
-			elif key_stroke == curses.KEY_NPAGE:
-				# 32 rows * 16 bytes per row = 512 bytes per screen jump block pass
-				if scroll_offset + 512 < raw_gcr_len:
-					ctx["scroll_offset"] += 512
-				continue
-
-			# Page Up keys - Skip backward by a full expanded screen block
-			elif key_stroke == curses.KEY_PPAGE:
-				if scroll_offset - 512 >= 0:
-					ctx["scroll_offset"] -= 512
-				else:
-					ctx["scroll_offset"] = 0
-				continue
-
-			# Plus Key (+) - Increment target position by a 0.5 physical half-track step
-			elif key_stroke in (ord('+'), ord('=')):
-				if cur_track < 42.5:
-					ctx["track"] = cur_track + 0.5
-					if active_handler and hasattr(active_handler, "get_raw_gcr_track_stream"):
-						track_data, _ = active_handler.get_raw_gcr_track_stream(ctx["track"])
-						ctx["raw_stream"] = bytearray(track_data)
-					ctx["scroll_offset"] = 0
-				continue
-
-			# Minus Key (-) - Decrement target position by a 0.5 physical half-track step
-			elif key_stroke in (ord('-'), ord('_')):
-				if cur_track > 1.0:
-					ctx["track"] = cur_track - 0.5
-					if active_handler and hasattr(active_handler, "get_raw_gcr_track_stream"):
-						track_data, _ = active_handler.get_raw_gcr_track_stream(ctx["track"])
-						ctx["raw_stream"] = bytearray(track_data)
-					ctx["scroll_offset"] = 0
-				continue
+				app_state["command_buffer"] = "Returned from the GCR viewer."
+				stdscr.clear()
+			continue
 
 		# FIXED: Core Event Router — Handles ESC for menus/directories, passes Q/F10 to native code rows
 		if key_stroke == ord('q') or key_stroke == ord('Q') or key_stroke == 27:
@@ -2590,21 +2540,7 @@ def main_orchestration_loop(stdscr):
 						handler_instance = menu_panel.get("vfs_handler")
 						
 						if menu_panel.get("is_in_container") and getattr(handler_instance, "format_type", "") == "G64":
-							# Capture raw binary track 18 data stream immediately upon entry
-							start_track = 18
-							if hasattr(handler_instance, "get_raw_gcr_track_stream"):
-								track_data, _ = handler_instance.get_raw_gcr_track_stream(start_track)
-								raw_bytes = bytearray(track_data)
-							else:
-								raw_bytes = bytearray()
-							
-							app_state["gcr_viewer_state"] = {
-								"archive_name": menu_panel["current_path"].split("//")[-1],
-								"track": start_track,
-								"scroll_offset": 0,
-								"raw_stream": raw_bytes,
-								"vfs_handler": handler_instance
-							}
+							app_state["gcr_viewer_state"] = GCRViewEngine.open(handler_instance, menu_panel["current_path"].split("//")[-1])
 							app_state["menu_mode"] = "GCR_VIEWER"
 							continue
 					if (m_idx == 0 or m_idx == 4) and 0 <= i_idx < len(items) and "Create Image" in items[i_idx]:
@@ -2806,11 +2742,12 @@ def main_orchestration_loop(stdscr):
 								for r_e in range(7):
 									stdscr.addstr(by_e + r_e, bx_e, ("+" + "-" * 50 + "+") if r_e in (0, 6) else ("|" + " " * 50 + "|"))
 								stdscr.addstr(by_e + 1, bx_e + 3, "EXPORT 1541 PARTITION FORMAT", curses.A_BOLD)
-								stdscr.addstr(by_e + 3, bx_e + 3, " [D] Standard .D64   |   [G] GCR .G64   |   [ESC] ")
+								answers = " [D] Standard .D64   |   [G] GCR .G64   |   [ESC] "
+								stdscr.addstr(by_e + 3, bx_e + 3, answers)
 								stdscr.attroff(curses.color_pair(4))
 								stdscr.refresh()
 								while True:
-									ke = stdscr.getch()
+									ke = EditorMouse.text_choice(stdscr, answers, bx_e + 3, by_e + 3)
 									if ke == 27:
 										exp_fmt = "CANCEL"
 										break
